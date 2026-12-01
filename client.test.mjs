@@ -6,9 +6,14 @@ import vm from 'node:vm';
 const source = await readFile(new URL('./client.js', import.meta.url), 'utf8');
 let client;
 const React = { createElement: (type, props, ...children) => ({ type, props, children }) };
+const now = new Date(2026, 5, 15, 12).getTime();
+class FixedDate extends Date {
+  constructor(...args) { super(...(args.length ? args : [now])); }
+  static now() { return now; }
+}
 vm.runInNewContext(source.replace('exports.apply = apply;', 'exports.QuotaProviderCard = QuotaProviderCard; exports.humanizeReset = humanizeReset; exports.apply = apply;'), {
   window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
-  Date,
+  Date: FixedDate,
 });
 function text(tree) {
   if (tree == null || tree === false) return '';
@@ -29,5 +34,5 @@ test('GLM cards remain compatible without account fields', () => {
   assert.match(text(client.QuotaProviderCard({ p: { id: 'glm', label: 'GLM', status: 'error', error: 'offline' } })), /offline/);
 });
 test('cached reset uses absolute reset time instead of stale remaining seconds', () => {
-  assert.equal(client.humanizeReset(604800, Date.now() + 3600000), '1.0 小时后重置');
+  assert.equal(client.humanizeReset(604800, now + 3600000), '1.0 小时后重置 · 06-15 13:00');
 });

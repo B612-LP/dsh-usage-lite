@@ -735,7 +735,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         if (headers.origin !== origin.origin || !["http:", "https:"].includes(origin.protocol)) throw new Error();
       } catch { throw new AccountSwitchError("拒绝跨来源请求", 403); }
     }
-    // WebServer admits the request and supplies the authenticated Peer.
+    // Older WebServer versions omit the Peer: use the Host's own admission
+    // checks in that case. Never replace a Peer supplied by the carrier.
+    if (peer == null) {
+      const admission = ctx.get?.("connection")?.admit?.(req);
+      if (admission?.rejection === 403) throw new AccountSwitchError("拒绝跨来源请求", 403);
+      peer = admission?.peer;
+    }
     if (peer == null) throw new AccountSwitchError("请先登录 DSH", 401);
     if (peer.principal?.kind !== "owner") throw new AccountSwitchError("仅 DSH 所有者可访问账号额度", 403);
   }
