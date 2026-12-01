@@ -61,10 +61,9 @@ function ok({ status, body }) {
 
 test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }, async (t) => {
   assert.equal(JSON.parse(await readFile(manifestPath, "utf8")).name, "@deepseek-ai/dsh");
-  const [{ Context }, { WebServer }, { LocalCredentialProvider }, connection, desktopAuth] = await Promise.all([
+  const [{ Context }, { WebServer }, { LocalCredentialProvider }, connection] = await Promise.all([
     importHostPackage("cordis"), importHostPackage("dsh-host-webserver"),
     importHostPackage("dsh-credentials-local"), importHostPackage("dsh-client-connection"),
-    importHostPackage("dsh-host-authentication-desktop"),
   ]);
 
   const ctx = new Context();
@@ -84,8 +83,24 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
   await ctx.plugin(WebServer, { host: "127.0.0.1", port: 0, compression: "none" }).await();
   await ctx.plugin(LocalCredentialProvider, { path: credentialsPath, dshHome: profile, watch: false }).await();
   await ctx.plugin(connection, { trustedHosts: [proxyHost] }).await();
-  const secret = randomBytes(32).toString("base64url");
-  await ctx.plugin(desktopAuth, { readSecret: () => secret }).await();
+  // Use only the isolated Host's generated authentication, never a live Desktop session.
+  let cookie;
+  if (typeof ctx.connection.authorizeIndex === "function" && typeof ctx.connection.authenticatedUrl === "function") {
+    const url = new URL(ctx.connection.authenticatedUrl(`http://${proxyHost}/`));
+    let status, setCookie;
+    ctx.connection.authorizeIndex({ method: "GET", url: `/${url.search}`, headers: { host: proxyHost } }, {
+      writeHead(code, headers) { status = code; setCookie = headers?.["set-cookie"]; },
+      end() {},
+    });
+    assert.equal(status, 303);
+    assert.equal(typeof setCookie, "string");
+    cookie = setCookie.split(";", 1)[0];
+  } else {
+    const desktopAuth = await importHostPackage("dsh-host-authentication-desktop");
+    const secret = randomBytes(32).toString("base64url");
+    await ctx.plugin(desktopAuth, { readSecret: () => secret }).await();
+    cookie = `dsh-desktop-session=${secret}`;
+  }
 
   const requests = [];
   let refreshTokensCalls = 0;
@@ -102,9 +117,9 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
     renewalEnabled: false,
   }).await();
 
+  const initialCredentials = await readFile(credentialsPath, "utf8");
   const port = ctx.webServer.port;
   assert.ok(Number.isInteger(port) && port > 0);
-  const cookie = `dsh-desktop-session=${secret}`;
   await t.test("owner GET /quotas without Origin", async (t) => {
     const data = ok(await hit(t, port, "/quotas", { cookie }));
     assert.equal(data.canRenew, false);
@@ -123,9 +138,16 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
       url: "https://open.bigmodel.cn/api/monitor/usage/quota/limit", headers: [`Authorization: Bearer ${fakeKey}`],
     }]);
     assert.equal(refreshTokensCalls, 0);
-    assert.equal(await readFile(credentialsPath, "utf8"), credentialsDocument);
+    assert.ok((await readFile(credentialsPath, "utf8")) === initialCredentials, "quota refresh must not write credentials");
   });
-  await t.test("no Desktop cookie returns 401", async (t) => {
+  await t.test("owner mutations still require explicit action confirmation", async (t) => {
+    for (const path of ["/quotas/renew", "/accounts/switch"]) {
+      const reply = await hit(t, port, path, { method: "POST", cookie });
+      assert.equal(reply.status, 403, reply.body);
+      assert.equal(JSON.parse(reply.body).error, "缺少明确操作确认请求头");
+    }
+  });
+  await t.test("no session cookie returns 401", async (t) => {
     const reply = await hit(t, port, "/quotas");
     assert.equal(reply.status, 401, reply.body);
   });
