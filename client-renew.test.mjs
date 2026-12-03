@@ -20,6 +20,8 @@ function deferred() {
   return { promise, resolve };
 }
 
+const slots = [];
+let slot = 0;
 function setup({ data = snapshot, fetch = async () => response(), confirm = () => true } = {}) {
   let client;
   let state = { data, busy: false, renewing: false, error: null, switching: null, notice: null };
@@ -33,9 +35,16 @@ function setup({ data = snapshot, fetch = async () => response(), confirm = () =
   const calls = [];
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
-    useState: () => [state, (update) => { updates++; state = typeof update === 'function' ? update(state) : update; }],
+    // 第一个 useState 槽位固定是 QuotaSection 的 state；后续槽位（如折叠组）各自独立。
+    useState: (initial) => {
+      const i = slot++;
+      if (i === 0) return [state, (update) => { updates++; state = typeof update === 'function' ? update(state) : update; }];
+      if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
+      return [slots[i], (update) => { updates++; slots[i] = typeof update === 'function' ? update(slots[i]) : update; }];
+    },
     useRef: (value) => refs[cursor++] ?? (refs[cursor - 1] = { current: value }),
-    useEffect: (callback) => { effect = callback; },
+    // 只记录 QuotaSection 自己的 effect（第一个）；折叠组内的 effect 没有清理函数，不应覆盖它。
+    useEffect: (callback) => { if (effect === undefined) effect = callback; },
     useCallback: (fn) => fn,
   };
   vm.runInNewContext(source, {
@@ -45,9 +54,11 @@ function setup({ data = snapshot, fetch = async () => response(), confirm = () =
     setTimeout: (callback, delay) => { timers.set(++nextTimer, { callback, delay }); return nextTimer; },
     clearTimeout: (id) => timers.delete(id),
   });
-  const render = () => { cursor = 0; return client.QuotaSection(); };
+  const render = () => { cursor = 0; slot = 0; return client.QuotaSection(); };
   return {
     render, calls, timers,
+    expand: () => { slots[1] = true; },
+    reset: () => { slots.length = 0; },
     mount: () => { render(); cleanup = effect(); },
     unmount: () => { assert.equal(typeof cleanup, 'function'); cleanup(); },
     get state() { return state; },
@@ -61,17 +72,25 @@ function setup({ data = snapshot, fetch = async () => response(), confirm = () =
   };
 }
 
+// 展开函数式组件时把它当作 QuotaSection 之后的第一个 useState 调用者（slot 1），
+// 与 render() 内的调用顺序一致；否则折叠组会拿到一个空槽位而显示为收起态。
+function invoke(tree) {
+  const prev = slot;
+  slot = 1;
+  try { return tree.type(tree.props); } finally { slot = prev; }
+}
 function nodes(tree, predicate) {
   if (tree == null || typeof tree !== 'object') return [];
   if (Array.isArray(tree)) return tree.flatMap((item) => nodes(item, predicate));
-  if (typeof tree.type === 'function') return nodes(tree.type(tree.props), predicate);
+  // 函数节点本身也先过一遍 predicate（例如按 props.p / props.onSwitch 找卡片），再展开其渲染结果。
+  if (typeof tree.type === 'function') return [...(predicate(tree) ? [tree] : []), ...nodes(invoke(tree), predicate)];
   return [...(predicate(tree) ? [tree] : []), ...nodes(tree.children, predicate)];
 }
 function text(tree) {
   if (tree == null || typeof tree === 'boolean') return '';
   if (Array.isArray(tree)) return tree.map(text).join(' ');
   if (typeof tree !== 'object') return String(tree);
-  return typeof tree.type === 'function' ? text(tree.type(tree.props)) : text(tree.children);
+  return typeof tree.type === 'function' ? text(invoke(tree)) : text(tree.children);
 }
 const query = (app) => nodes(app.render(), (n) => n.type === 'button')[0];
 const paths = ({ calls }) => calls.map(({ url }) => url.split('?')[0]);
@@ -134,6 +153,7 @@ test('server-driven progress is read-only, never overlaps polls, and stops on co
     if (url === status) return ++statusCount === 1 ? pendingStatus.promise : response({ renewing: false });
     throw new Error('unexpected dispatch');
   } });
+  app.expand(); // 备胎卡默认折叠，展开后才能断言它的切换按钮状态
   const click = query(app).props.onClick;
   const operation = click();
   await click();
@@ -269,12 +289,13 @@ test('the stale card preserves windows and last success time; canSwitch false hi
     providers: [{ ...current, status: 'stale', staleAt: 1_700_000_000_000, error: '更新额度失败', windows: [{ label: '5 小时', usedPercent: 20 }] }, target],
   };
   const app = setup({ data, confirm: () => { prompts++; return true; } });
+  app.expand();
   const tree = app.render();
   assert.match(text(tree), /更新额度失败/);
   assert.match(text(tree), /上次成功于/);
   assert.match(text(tree), /5 小时.*已用 20%/);
   assert.equal(nodes(tree, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 0);
-  const card = tree.children.at(-1).children[0].find((item) => item.props.p.id === target.id);
+  const card = nodes(tree, (n) => n.props?.p?.id === target.id)[0];
   await card.props.onSwitch(target);
   assert.equal(prompts, 0);
   assert.deepEqual(paths(app), []);

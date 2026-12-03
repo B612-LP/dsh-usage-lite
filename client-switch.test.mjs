@@ -12,13 +12,28 @@ function setup({ data = snapshot, confirm = () => true, fetch = async () => ({ o
   let state = { data, busy: false, error: null, switching: null, notice: null };
   const calls = [];
   const refs = [];
+  const slots = [];
+  const effects = [];
   let cursor = 0;
+  let slot = 0;
   const React = {
-    createElement: (type, props, ...children) => ({ type, props, children }),
-    useState: () => [state, (update) => { state = typeof update === 'function' ? update(state) : update; }],
+    // 折叠组是纯布局包装，直接展开让内部卡片出现在树里；卡片组件本身保留为元素，
+    // 这样用例仍能通过 props.p / props.onSwitch 找到它们（与折叠前一致）。
+    createElement: (type, props, ...children) => (type?.name === 'CodexAccountGroup'
+      ? type({ ...props, children })
+      : { type, props, children }),
+    // 第一个 useState 槽位固定是 QuotaSection 的 state；后续槽位（如折叠组）各自独立。
+    useState: (initial) => {
+      const i = slot++;
+      if (i === 0) return [state, (update) => { state = typeof update === 'function' ? update(state) : update; }];
+      if (!(i in slots)) slots[i] = typeof initial === 'function' ? initial() : initial;
+      return [slots[i], (update) => { slots[i] = typeof update === 'function' ? update(slots[i]) : update; }];
+    },
     useRef: (value) => refs[cursor++] ?? (refs[cursor - 1] = { current: value }),
     useCallback: (fn) => fn,
-    useEffect() {},
+    // effect 只记录不执行（QuotaSection 的 mount effect 会发请求、改 requestVersion）；
+    // runEffects() 只跑最后一次渲染注册的最后一个 effect —— 即折叠组自己的收起逻辑。
+    useEffect: (callback) => { effects.push(callback); },
   };
   vm.runInNewContext(source.replace('exports.apply = apply;', 'exports.QuotaSection = QuotaSection; exports.QuotaProviderCard = QuotaProviderCard; exports.apply = apply;'), {
     window: { confirm, __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
@@ -27,16 +42,22 @@ function setup({ data = snapshot, confirm = () => true, fetch = async () => ({ o
   return {
     get state() { return state; }, calls,
     card: (props) => client.QuotaProviderCard(props),
-    render: () => { cursor = 0; return client.QuotaSection(); },
+    render: () => { cursor = 0; slot = 0; effects.length = 0; return client.QuotaSection(); },
+    expand: () => { slots[1] = true; },
+    runEffects: () => { effects.pop()?.(); },
   };
 }
 const switched = { ok: true, activeAccountTag: 'opaque-beta-tag', providers: [{ ...current, account: { ...current.account, active: false } }, { ...target, account: { ...target.account, active: true } }] };
+// 函数节点本身先过 predicate（保留 props.p / props.onSwitch），再展开其渲染结果，
+// 这样卡片内部的切换按钮也能被找到。
 function nodes(tree, predicate) {
   if (tree == null || typeof tree !== 'object') return [];
   if (Array.isArray(tree)) return tree.flatMap((n) => nodes(n, predicate));
+  if (typeof tree.type === 'function') return [...(predicate(tree) ? [tree] : []), ...nodes(tree.type(tree.props), predicate)];
   return [...(predicate(tree) ? [tree] : []), ...nodes(tree.children, predicate)];
 }
-function handler(app) { return nodes(app.render(), (n) => n.props?.p?.id === target.id)[0].props.onSwitch; }
+// 多账号默认折叠，备胎卡只在展开时渲染；这些用例测的是切换动作本身，所以先展开。
+function handler(app) { app.expand(); return nodes(app.render(), (n) => n.props?.p?.id === target.id)[0].props.onSwitch; }
 
 test('inactive saved Codex cards expose switch action; current, fallback and GLM do not', () => {
   const app = setup();
@@ -133,3 +154,55 @@ test('server rejection and mismatched active identity never claim success', asyn
     assert.equal(app.state.switching, null);
   }
 });
+
+// ── 多账号折叠组：默认只露当前号，展开后三卡齐全；单账号不折叠 ──────────────
+const third = { id: 'openai-codex:gamma', providerId: 'openai-codex', account: { label: 'gamma', active: false, switchable: true } };
+const glm = { id: 'zai-coding-cn', providerId: 'zai-coding-cn', label: 'GLM', status: 'ok', windows: [] };
+function codexIds(tree) { return nodes(tree, (n) => n.props?.p?.providerId === 'openai-codex').map((n) => n.props.p.id); }
+function toggle(tree) { return nodes(tree, (n) => n.type === 'button' && /个账号|收起/.test(n.children.join('')))[0]; }
+
+test('multiple Codex accounts collapse to the active card with an expand toggle; GLM stays flat', () => {
+  const app = setup({ data: { ...snapshot, providers: [current, target, third, glm] } });
+  const tree = app.render();
+  assert.deepEqual(codexIds(tree), [current.id]);
+  const t = toggle(tree);
+  assert.equal(t.props['aria-expanded'], false);
+  assert.match(t.children.join(''), /另外 2 个账号/);
+  assert.ok(nodes(tree, (n) => n.props?.p?.id === glm.id).length === 1);
+});
+
+test('expanding reveals every account with the active one first; collapsing returns to one card', () => {
+  const app = setup({ data: { ...snapshot, providers: [target, third, current] } });
+  toggle(app.render()).props.onClick();
+  const open = app.render();
+  assert.deepEqual(codexIds(open), [current.id, target.id, third.id]);
+  assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 1);
+  assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 alpha').length, 0);
+  const t = toggle(open);
+  assert.equal(t.props['aria-expanded'], true);
+  assert.match(t.children.join(''), /收起其他账号/);
+  t.props.onClick();
+  assert.deepEqual(codexIds(app.render()), [current.id]);
+});
+
+test('a single Codex account renders flat with no toggle', () => {
+  const app = setup({ data: { ...snapshot, providers: [current, glm] } });
+  const tree = app.render();
+  assert.deepEqual(codexIds(tree), [current.id]);
+  assert.equal(toggle(tree), undefined);
+});
+
+test('expanded group collapses again once a switch finishes', async () => {
+  const app = setup();
+  app.expand();
+  assert.deepEqual(codexIds(app.render()), [current.id, target.id]);
+  const pending = handler(app)(target);
+  app.render(); app.runEffects(); // 切换中那帧：effect 记下 wasSwitching = true
+  await pending;
+  await flush();
+  assert.equal(app.state.switching, null);
+  app.render(); app.runEffects(); // 切换结束那帧：switching 回到 null → 收起
+  // 切换后服务端快照里 beta 成为当前号，组自动收起，只露新的当前号。
+  assert.deepEqual(codexIds(app.render()), [target.id]);
+});
+const flush = () => new Promise((resolve) => setImmediate(resolve));

@@ -155,6 +155,9 @@ window.__ModuleLoader__.load({
 				background: ratio >= 0.9 ? "#e05252" : ratio >= 0.7 ? "#e08e2b" : "var(--dsw-alias-brand-primary, #4b7bec)",
 			}),
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
+			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10 },
+			codexGroupGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
+			codexGroupToggle: { alignSelf: "flex-start", fontSize: 12 },
 		};
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
@@ -282,6 +285,32 @@ window.__ModuleLoader__.load({
 
 		function activeCodex(data) {
 			return data?.providers?.find((p) => p.providerId === "openai-codex" && p.account?.active === true);
+		}
+
+		// 多个 Codex 账号默认折叠：只显示当前使用的那张卡，其余收进一行可展开的开关里。
+		// 单账号时直接平铺原卡；展开状态只是组件内临时状态，不持久化，切号成功后自动收起。
+		function CodexAccountGroup({ cards, onSwitch, switching = null, disabled = false, canSwitch = true, renderCard }) {
+			const [expanded, setExpanded] = React.useState(false);
+			// switching 从某账号 id 回到 null = 一次切换流程结束（无论成败），此时收起。
+			const wasSwitching = React.useRef(false);
+			React.useEffect(() => {
+				if (switching !== null) wasSwitching.current = true;
+				else if (wasSwitching.current) { wasSwitching.current = false; setExpanded(false); }
+			}, [switching]);
+			if (cards.length <= 1) return cards.map((p) => renderCard(p));
+			const active = cards.filter((p) => p.account?.active === true);
+			const others = cards.filter((p) => p.account?.active !== true);
+			const ordered = [...active, ...others];
+			const visible = expanded ? ordered : ordered.slice(0, Math.max(1, active.length));
+			return e("div", { style: css.codexGroup, "data-codex-group": expanded ? "expanded" : "collapsed" },
+				e("div", { style: css.codexGroupGrid }, visible.map((p) => renderCard(p))),
+				e("button", {
+					type: "button",
+					style: { ...css.button, ...css.codexGroupToggle, ...(disabled ? css.buttonDisabled : {}) },
+					disabled,
+					"aria-expanded": expanded,
+					onClick: () => setExpanded((prev) => !prev),
+				}, expanded ? "收起其他账号" : `另外 ${others.length} 个账号`));
 		}
 
 		async function readQuotaSnapshot() {
@@ -474,6 +503,10 @@ window.__ModuleLoader__.load({
 					? { expectedActiveId: active.id, expectedActiveAccountTag: tag } : null;
 				return refresh(renew);
 			};
+			const renderCard = (p) => e(QuotaProviderCard, {
+				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch,
+			});
+			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
 			return e("div", null,
 				e("div", { style: css.headRow },
 					e("div", { style: { ...css.sectionTitle, margin: 0 } }, "订阅额度"),
@@ -493,9 +526,8 @@ window.__ModuleLoader__.load({
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
 				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
 				e("div", { style: css.quotaGrid },
-					(state.data?.providers ?? []).map((p) => e(QuotaProviderCard, {
-						key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch,
-					}))));
+					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, disabled, canSwitch, renderCard }),
+					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map(renderCard)));
 		}
 
 		function StatsPage() {
