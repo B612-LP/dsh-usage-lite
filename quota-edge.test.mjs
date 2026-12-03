@@ -142,3 +142,54 @@ test("an owner can read and refresh without a writable Credentials service", asy
   assert.equal(h.refreshes.length, 0);
   assert.equal(f.store.calls, 0);
 });
+
+const minimaxReply = (overrides = {}) => ({ status: 200, timedOut: false, text: JSON.stringify({
+  model_remains: [{ model_name: "general", start_time: 1796279365324, end_time: 1796297365324, remains_time: 14011529,
+    current_interval_total_count: 0, current_interval_usage_count: 0, current_weekly_total_count: 0, current_weekly_usage_count: 0,
+    weekly_start_time: 1796279365324, weekly_end_time: 1796884165324, weekly_remains_time: 600811529,
+    current_interval_status: 1, current_interval_remaining_percent: 98, current_weekly_status: 1, current_weekly_remaining_percent: 99, ...overrides }],
+  base_resp: { status_code: 0, status_msg: "success" },
+}) });
+
+test("MiniMax M Plan quota exposes 5-hour and weekly windows as percentages", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.livePath, "refs:\n  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n", { mode: 0o600 });
+  const h = host(t, f, { quotaRequest: async (url, { headers }) => url.includes("minimax.cn") ? minimaxReply() : quotaReply() });
+  const data = await h.get(true);
+  const mm = data.providers.find((p) => p.id === "minimax-cn");
+  assert.deepEqual([mm.label, mm.plan, mm.status, mm.note], ["MiniMax M Plan", "M Plan", "ok", null]);
+  // 非 Codex 卡不带 account 字段，accountTag 对外剥离（与 GLM 卡一致）。
+  assert.equal(Object.hasOwn(mm, "account"), false);
+  assert.deepEqual(mm.windows, [
+    { label: "5 小时窗口", usedPercent: 2, detail: null, resetAfterSeconds: null, resetAt: 1796297365324 },
+    { label: "周窗口（7 天）", usedPercent: 1, detail: null, resetAfterSeconds: null, resetAt: 1796884165324 },
+  ]);
+  assert.deepEqual(h.requests.find((r) => r.url.includes("minimax.cn")),
+    { url: "https://www.minimax.cn/v1/token_plan/remains", headers: ["Authorization: Bearer FAKE-MM-KEY", "Content-Type: application/json"] });
+  // 凭据只走请求头，绝不进响应或落盘快照。
+  assert.doesNotMatch(JSON.stringify(data), /FAKE-MM-KEY/);
+  assert.doesNotMatch(await readFile(join(f.home, "usage-lite", "quotas.json"), "utf8"), /FAKE-MM-KEY/);
+});
+
+test("MiniMax card reports unconfigured without calling the network, and surfaces API or transport errors", async (t) => {
+  const f = await fixture(t);
+  await writeFile(f.livePath, "refs:\n  ZAI_CODING_CN_API_KEY: FAKE-GLM-KEY\n", { mode: 0o600 });
+  let unconfigured = host(t, f, { quotaRequest: async () => quotaReply() });
+  let data = await unconfigured.get(true);
+  let mm = data.providers.find((p) => p.id === "minimax-cn");
+  assert.deepEqual([mm.status, mm.windows], ["unconfigured", []]);
+  assert.match(mm.error, /MINIMAX_CN_API_KEY/);
+  assert.equal(unconfigured.requests.filter((r) => r.url.includes("minimax.cn")).length, 0);
+
+  await writeFile(f.livePath, "refs:\n  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n", { mode: 0o600 });
+  const rejected = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn")
+    ? { status: 200, timedOut: false, text: JSON.stringify({ base_resp: { status_code: 1004, status_msg: "login fail" } }) } : quotaReply() });
+  mm = (await rejected.get(true)).providers.find((p) => p.id === "minimax-cn");
+  assert.deepEqual([mm.status, mm.error], ["error", "MiniMax 接口：login fail"]);
+
+  const timedOut = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn") ? { status: 0, text: "", timedOut: true } : quotaReply() });
+  mm = (await timedOut.get(true)).providers.find((p) => p.id === "minimax-cn");
+  assert.deepEqual([mm.status, mm.error], ["error", "网络不通：请求超时（12s）"]);
+  // 上一次成功缓存（rejected 之前没有成功）→ 这里仍不应把错误覆盖成 ok。
+  assert.equal(mm.status, "error");
+});

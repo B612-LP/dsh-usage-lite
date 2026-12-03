@@ -430,6 +430,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   //     （credentials 记录 llm-pi-ai/openai-codex 的 access/accountId；必须走代理 + codex UA）
   //   * zai-coding-cn → GET open.bigmodel.cn/api/monitor/usage/quota/limit
   //     （credentials refs.ZAI_CODING_CN_API_KEY 的静态 key，国内直连）
+  //   * minimax-cn → GET www.minimax.cn/v1/token_plan/remains（M Plan 官方额度接口）
+  //     （credentials refs.MINIMAX_CN_API_KEY 的订阅 key，国内直连；只返回百分比，不返回次数）
   // 凭据每次查询现读、绝不落日志；打开面板可只读刷新，手动操作才允许续期。
   const QUOTA_VERSION = 3;
   const quotaFile = join(indexDir, "quotas.json");
@@ -576,6 +578,59 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     };
   }
 
+  async function queryMiniMaxQuota() {
+    const base = { plan: null, windows: [], note: null, error: null };
+    const key = refValue(await readCredentials(), "MINIMAX_CN_API_KEY");
+    if (!key) return { ...base, status: "unconfigured", error: "credentials refs 里没有 MINIMAX_CN_API_KEY" };
+    const { status, text, timedOut } = await quotaRequest("https://www.minimax.cn/v1/token_plan/remains", {
+      headers: [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
+    });
+    if (status === 0) return { ...base, status: "error", error: networkError(timedOut) };
+    let json;
+    try { json = JSON.parse(text); } catch {
+      return { ...base, status: "error", error: `HTTP ${status}，响应不是 JSON` };
+    }
+    if (json?.base_resp?.status_code !== 0) {
+      const msg = typeof json?.base_resp?.status_msg === "string" ? json.base_resp.status_msg : "";
+      return { ...base, status: "error", error: msg !== "" ? `MiniMax 接口：${msg}` : `HTTP ${status}` };
+    }
+    // M Plan 为固定窗口：interval=5 小时窗口、weekly=周窗口，两者都只给剩余百分比；
+    // 次数字段在订阅 key 下恒为 0，不展示。status 字段：1=正常，其他值多为已达上限/受限。
+    const entries = Array.isArray(json.model_remains) ? json.model_remains : [];
+    const general = entries.find((m) => m?.model_name === "general") ?? entries[0];
+    if (!general || typeof general !== "object") {
+      return { ...base, status: "error", error: "接口没有返回额度窗口" };
+    }
+    const windows = [];
+    // 5 小时窗口的起止是顶层 start_time/end_time；周窗口带 weekly_ 前缀。
+    const pushWindow = (label, percentKey, endTime, remainsMs) => {
+      const percent = general[percentKey];
+      if (typeof percent !== "number") return;
+      windows.push({
+        label,
+        usedPercent: Math.max(0, Math.min(100, Math.round(100 - percent))),
+        detail: null,
+        resetAfterSeconds: null,
+        resetAt: typeof endTime === "number" ? endTime
+          : typeof remainsMs === "number" ? Date.now() + remainsMs : null,
+      });
+    };
+    pushWindow("5 小时窗口", "current_interval_remaining_percent", general.end_time,
+      typeof general.remains_time === "number" ? general.remains_time * 1000 : null);
+    pushWindow("周窗口（7 天）", "current_weekly_remaining_percent", general.weekly_end_time,
+      typeof general.weekly_remains_time === "number" ? general.weekly_remains_time * 1000 : null);
+    const notes = [];
+    if (general.current_interval_status != null && general.current_interval_status !== 1) notes.push("5 小时窗口受限");
+    if (general.current_weekly_status != null && general.current_weekly_status !== 1) notes.push("周窗口受限");
+    return {
+      ...base,
+      status: "ok",
+      plan: "M Plan",
+      windows,
+      note: notes.length > 0 ? notes.join(" · ") : null,
+    };
+  }
+
   const dshHome = typeof dshHomePath === "function" ? dshHomePath("") : join(homedir(), ".dsh");
   const quotaBase = () => ({ status: "pending", plan: null, windows: [], note: null, error: null });
   const credentials = () => ctx.get?.("credentials");
@@ -617,6 +672,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const identities = [
       ...accounts.map((entry) => ({ ...publicAccount(entry), accountTag: accountTag(entry.payload?.accountId) })),
       { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null },
+      { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null },
     ];
     const switchable = canSwitch();
     return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: switchable, canRenew: await canRenew(),
@@ -689,6 +745,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       query: () => expected && entry.account.active ? queryActiveQuota(entry) : queryCodexQuota(entry.payload, entry.account),
     }));
     queries.push({ identity: { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null }, query: queryGlmQuota });
+    queries.push({ identity: { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null }, query: queryMiniMaxQuota });
     const results = await Promise.all(queries.map(async ({ query, identity }) => {
       try { return [identity, await query()]; }
       catch (error) {
