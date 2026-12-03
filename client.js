@@ -157,7 +157,6 @@ window.__ModuleLoader__.load({
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
 			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10 },
 			codexGroupGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
-			codexGroupToggle: { alignSelf: "flex-start", fontSize: 12 },
 		};
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
@@ -249,7 +248,9 @@ window.__ModuleLoader__.load({
 				e("div", { style: css.track }, e("div", { style: css.fill((pct ?? 0) / 100) })));
 		}
 
-		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true }) {
+		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, extra }) {
+			// extra 只接受 React 元素；防御 .map 回调把数组下标当第二参传进来的情况。
+			const chip = extra != null && typeof extra === "object" ? extra : null;
 			const account = p.account;
 			const windows = p.windows ?? [];
 			const stale = p.status === "stale";
@@ -258,6 +259,7 @@ window.__ModuleLoader__.load({
 					e("span", { style: css.providerName }, p.label ?? p.id),
 					p.plan ? e("span", { style: css.planChip }, p.plan) : null,
 					account?.active === true ? e("span", { style: css.planChip }, "DSH 当前使用") : null,
+					chip,
 					canSwitch !== false && p.providerId === "openai-codex" && account?.switchable === true && account.active !== true
 						? e("button", {
 							type: "button",
@@ -301,16 +303,21 @@ window.__ModuleLoader__.load({
 			const active = cards.filter((p) => p.account?.active === true);
 			const others = cards.filter((p) => p.account?.active !== true);
 			const ordered = [...active, ...others];
+			// 折叠开关就是当前号卡片标题行里的一颗 chip（与 prolite / DSH 当前使用 同款），
+			// 展开与收起是同一颗 chip 的两种状态，不另设独立按钮。
+			const toggle = e("button", {
+				type: "button",
+				style: { ...css.planChip, cursor: "pointer", background: "var(--dsw-alias-interactive-bg, transparent)", ...(disabled ? css.buttonDisabled : {}) },
+				disabled,
+				"aria-expanded": expanded,
+				onClick: () => setExpanded((prev) => !prev),
+			}, expanded ? "收起 ▴" : `+${others.length} 其他账号 ▾`);
 			const visible = expanded ? ordered : ordered.slice(0, Math.max(1, active.length));
 			return e("div", { style: css.codexGroup, "data-codex-group": expanded ? "expanded" : "collapsed" },
-				e("div", { style: css.codexGroupGrid }, visible.map((p) => renderCard(p))),
-				e("button", {
-					type: "button",
-					style: { ...css.button, ...css.codexGroupToggle, ...(disabled ? css.buttonDisabled : {}) },
-					disabled,
-					"aria-expanded": expanded,
-					onClick: () => setExpanded((prev) => !prev),
-				}, expanded ? "收起其他账号" : `另外 ${others.length} 个账号`));
+				e("div", { style: css.codexGroupGrid },
+					visible.map((p, i) => (i === 0 && active.length > 0) || (i === 0 && !expanded)
+						? renderCard(p, toggle)
+						: renderCard(p))));
 		}
 
 		async function readQuotaSnapshot() {
@@ -503,8 +510,8 @@ window.__ModuleLoader__.load({
 					? { expectedActiveId: active.id, expectedActiveAccountTag: tag } : null;
 				return refresh(renew);
 			};
-			const renderCard = (p) => e(QuotaProviderCard, {
-				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch,
+			const renderCard = (p, extra = null) => e(QuotaProviderCard, {
+				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, extra: extra?.type === "button" ? extra : null,
 			});
 			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
 			return e("div", null,
@@ -527,7 +534,7 @@ window.__ModuleLoader__.load({
 				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
 				e("div", { style: css.quotaGrid },
 					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, disabled, canSwitch, renderCard }),
-					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map(renderCard)));
+					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 
 		function StatsPage() {

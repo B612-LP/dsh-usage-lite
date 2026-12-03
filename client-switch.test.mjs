@@ -19,7 +19,7 @@ function setup({ data = snapshot, confirm = () => true, fetch = async () => ({ o
   const React = {
     // 折叠组是纯布局包装，直接展开让内部卡片出现在树里；卡片组件本身保留为元素，
     // 这样用例仍能通过 props.p / props.onSwitch 找到它们（与折叠前一致）。
-    createElement: (type, props, ...children) => (type?.name === 'CodexAccountGroup'
+    createElement: (type, props, ...children) => (typeof type === 'function' && type.name !== 'QuotaProviderCard'
       ? type({ ...props, children })
       : { type, props, children }),
     // 第一个 useState 槽位固定是 QuotaSection 的 state；后续槽位（如折叠组）各自独立。
@@ -159,7 +159,12 @@ test('server rejection and mismatched active identity never claim success', asyn
 const third = { id: 'openai-codex:gamma', providerId: 'openai-codex', account: { label: 'gamma', active: false, switchable: true } };
 const glm = { id: 'zai-coding-cn', providerId: 'zai-coding-cn', label: 'GLM', status: 'ok', windows: [] };
 function codexIds(tree) { return nodes(tree, (n) => n.props?.p?.providerId === 'openai-codex').map((n) => n.props.p.id); }
-function toggle(tree) { return nodes(tree, (n) => n.type === 'button' && /个账号|收起/.test(n.children.join('')))[0]; }
+// 开关是当前号卡片标题行里的一颗 chip（卡片元素的 props.extra），不是独立按钮。
+function toggle(tree) {
+  const cards = nodes(tree, (n) => n.props?.p?.providerId === 'openai-codex');
+  const chip = cards.map((c) => c.props.extra).find((x) => x?.type === 'button');
+  return chip;
+}
 
 test('multiple Codex accounts collapse to the active card with an expand toggle; GLM stays flat', () => {
   const app = setup({ data: { ...snapshot, providers: [current, target, third, glm] } });
@@ -167,8 +172,10 @@ test('multiple Codex accounts collapse to the active card with an expand toggle;
   assert.deepEqual(codexIds(tree), [current.id]);
   const t = toggle(tree);
   assert.equal(t.props['aria-expanded'], false);
-  assert.match(t.children.join(''), /另外 2 个账号/);
+  assert.match(t.children.join(''), /\+2 其他账号/);
   assert.ok(nodes(tree, (n) => n.props?.p?.id === glm.id).length === 1);
+  // 非 Codex 卡不能带任何 chip（防 .map 把数组下标当 extra 传进去渲染成 "0"/"1"）。
+  for (const c of nodes(tree, (n) => n.props?.p?.providerId === 'glm')) assert.equal(c.props.extra, null);
 });
 
 test('expanding reveals every account with the active one first; collapsing returns to one card', () => {
@@ -180,7 +187,7 @@ test('expanding reveals every account with the active one first; collapsing retu
   assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 alpha').length, 0);
   const t = toggle(open);
   assert.equal(t.props['aria-expanded'], true);
-  assert.match(t.children.join(''), /收起其他账号/);
+  assert.match(t.children.join(''), /^收起/);
   t.props.onClick();
   assert.deepEqual(codexIds(app.render()), [current.id]);
 });
