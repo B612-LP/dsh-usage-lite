@@ -80,6 +80,8 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
   await writeFile(credentialsPath, credentialsDocument, { mode: 0o600 });
   ctx.provide("dshHomePath", (...parts) => join(profile, ...parts));
   ctx.provide("sessionQuery", { listSessions: async () => [] });
+  ctx.provide("agentDefaultModel", { currentSelection: () => ({ provider: "openai-codex", model: "test-model" }) });
+  ctx.provide("agents", { list: () => [] });
   await ctx.plugin(WebServer, { host: "127.0.0.1", port: 0, compression: "none" }).await();
   await ctx.plugin(LocalCredentialProvider, { path: credentialsPath, dshHome: profile, watch: false }).await();
   await ctx.plugin(connection, { trustedHosts: [proxyHost] }).await();
@@ -123,6 +125,8 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
   await t.test("owner GET /quotas without Origin", async (t) => {
     const data = ok(await hit(t, port, "/quotas", { cookie }));
     assert.equal(data.canRenew, false);
+    assert.equal(data.autoSwitch.supported, true);
+    assert.equal(data.autoSwitch.mode, "off");
     assert.equal(data.providers.find(({ id }) => id === "zai-coding-cn")?.status, "pending");
     assert.equal(requests.length, 0);
   });
@@ -141,7 +145,7 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
     assert.ok((await readFile(credentialsPath, "utf8")) === initialCredentials, "quota refresh must not write credentials");
   });
   await t.test("owner mutations still require explicit action confirmation", async (t) => {
-    for (const path of ["/quotas/renew", "/accounts/switch"]) {
+    for (const path of ["/quotas/renew", "/accounts/switch", "/accounts/auto-switch"]) {
       const reply = await hit(t, port, path, { method: "POST", cookie });
       assert.equal(reply.status, 403, reply.body);
       assert.equal(JSON.parse(reply.body).error, "缺少明确操作确认请求头");

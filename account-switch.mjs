@@ -144,7 +144,8 @@ function snapshotBlock(payload) {
 }
 
 /** Preflight never installs a target until its authenticated quota request succeeds. */
-export async function switchCodexAccount({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal }) {
+export async function switchCodexAccount({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
+  expectedTargetAccountTag, allowRefresh = true, validateTarget, beforeCommit }) {
   if (!canModifyCodex(credentials)) fail("当前环境不支持安全切换 Codex 账号", 503);
   if (flights.has(dshHome)) fail("已有账号切换正在进行，请稍候", 409);
   flights.add(dshHome);
@@ -165,6 +166,7 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
     let targetText = readRegular(targetPath).text;
     let { fields } = codexRecord(targetText);
     const accountId = target.payload.accountId;
+    if (expectedTargetAccountTag !== undefined && accountTag(accountId) !== expectedTargetAccountTag) fail("目标账号已变化，未切换", 409);
     checkIdentity(fields, accountId);
     const assertTarget = () => {
       if (snapshotFolder(dshHome, target.account.label) !== dir || readRegular(targetPath).text !== targetText) fail("目标账号凭据已变化，请刷新后重试", 409);
@@ -186,19 +188,23 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
       });
     };
     const refreshed = !fields.access || accessExpired(fields, Date.now() + 10 * 60 * 1000);
-    if (refreshed) await refresh();
+    if (refreshed) {
+      if (!allowRefresh) fail("目标账号需要续期，未自动切换", 409);
+      await refresh();
+    }
     let quota = await queryQuota(fields, target.account);
-    // Unexpired but revoked access can still be recovered, once. Other errors
-    // (network/403/etc.) never cause a speculative refresh/installation.
-    if (quota?.unauthorized === true && !refreshed && fields.refresh) { await refresh(); quota = await queryQuota(fields, target.account); }
+    // Unexpired but revoked access can still be recovered, once, on the manual path only.
+    if (allowRefresh && quota?.unauthorized === true && !refreshed && fields.refresh) { await refresh(); quota = await queryQuota(fields, target.account); }
     if (quota?.status !== "ok") fail("目标账号额度验证失败，未切换；请检查登录或网络后重试", 502);
     checkIdentity(fields, accountId);
+    await validateTarget?.(fields, quota);
 
     // No quota network work in the final transaction. Save the freshest departure
     // grant (including a model rotation during preflight) under the DSH lock.
     const stored = await credentials.modifyRecord(CODEX_KEY, async (record) => {
       const current = assertCurrent(record);
       assertTarget();
+      beforeCommit?.(current);
       if (current) {
         const block = snapshotBlock(current);
         for (const entry of readdirSync(join(dshHome, "accounts"), { withFileTypes: true })) {

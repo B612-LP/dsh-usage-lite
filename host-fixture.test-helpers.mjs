@@ -62,6 +62,10 @@ export async function fixture(t) {
     beforeSave: null,
     notices,
     read: async () => parse(await readDocument()).record,
+    readRecord(name) {
+      assert.equal(name, key);
+      return store.read();
+    },
     modifyRecord(name, mutate) {
       assert.equal(name, key);
       store.calls++;
@@ -105,7 +109,13 @@ function trustedAuthority({ origin, host }) {
   } catch { return false; }
 }
 
-export function host(t, f, { quotaRequest = async () => assert.fail("unexpected quota request"), subscriptionRequest = async () => ({ status: 200, text: '{"active_until":null}' }), refreshTokens = async () => assert.fail("unexpected token refresh"), renewalEnabled = false, credentials = f.store, peer = owner } = {}) {
+export function host(t, f, {
+  quotaRequest = async () => assert.fail("unexpected quota request"),
+  subscriptionRequest = async () => ({ status: 200, text: '{"active_until":null}' }),
+  refreshTokens = async () => assert.fail("unexpected token refresh"),
+  renewalEnabled = false, credentials = f.store, peer = owner,
+  scheduleCodexAutoTick, agentDefaultModel, agents,
+} = {}) {
   let route;
   const cleanups = [];
   const logs = [];
@@ -116,6 +126,8 @@ export function host(t, f, { quotaRequest = async () => assert.fail("unexpected 
     get: (name) => ({
       dshHomePath: (...parts) => join(f.home, ...parts),
       credentials,
+      agentDefaultModel,
+      agents,
     })[name],
     logger: { warn: (...args) => logs.push(args.join(" ")), error: (...args) => logs.push(args.join(" ")) },
     sessionQuery: { listSessions: async () => [], readSession: async () => ({ events: [] }) },
@@ -131,10 +143,12 @@ export function host(t, f, { quotaRequest = async () => assert.fail("unexpected 
     },
     refreshTokens(...args) { refreshes.push(args); return refreshTokens(...args); },
     renewalEnabled,
+    scheduleCodexAutoTick,
   });
-  t.after(() => cleanups.forEach((fn) => fn()));
+  const dispose = () => cleanups.splice(0).forEach((fn) => fn());
+  t.after(dispose);
   return {
-    logs, requests, subscriptionRequests, refreshes,
+    logs, requests, subscriptionRequests, refreshes, dispose,
     get auth() { return route.auth; },
     async request(path, { method = "GET", body, headers = {}, socket = {} } = {}) {
       const req = Readable.from(body === undefined ? [] : [typeof body === "string" ? body : JSON.stringify(body)]);

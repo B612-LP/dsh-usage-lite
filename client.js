@@ -23,6 +23,7 @@ window.__ModuleLoader__.load({
 			{ id: "30d", label: "近 30 天" },
 		];
 		const QUOTA_AUTO_REFRESH_MS = 10 * 60 * 1000;
+		const AUTO_SWITCH_POLL_MS = 30_000;
 		const RENEWAL_POLL_MS = 400;
 		const RENEWAL_POLL_LIMIT = 75; // at most 30 seconds of status polling at the nominal cadence
 
@@ -157,6 +158,11 @@ window.__ModuleLoader__.load({
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
 			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10 },
 			codexGroupGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
+			autoSwitch: { display: "flex", flexDirection: "column", gap: 5, margin: "8px 0", padding: "9px 12px", borderRadius: 10,
+				border: "1px solid var(--dsw-alias-border-subtle)", background: "var(--dsw-alias-bg-layer-3)" },
+			autoActions: { display: "flex", flexWrap: "wrap", gap: 6 },
+			autoOptions: { border: 0, minWidth: 0, padding: 0, margin: "4px 0" },
+			autoOption: { display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%", overflowWrap: "anywhere" },
 		};
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
@@ -343,8 +349,100 @@ window.__ModuleLoader__.load({
 						: renderCard(p))));
 		}
 
-		async function readQuotaSnapshot() {
-			const response = await fetch(`/usage-lite/quotas?t=${Date.now()}`, { headers: { accept: "application/json" } });
+		function autoSwitchState(data) {
+			const auto = data?.autoSwitch;
+			return typeof auto?.supported === "boolean" && ["off", "on", "paused"].includes(auto.mode)
+				&& Array.isArray(auto.accountIds) && auto.accountIds.every((id) => typeof id === "string" && id) ? auto : null;
+		}
+
+		function eligibleAutoPlan(card) {
+			if (card?.providerId !== "openai-codex" || card.account?.switchable !== true || card.status !== "ok") return null;
+			if (card.plan === "plus") return "Plus";
+			if (card.plan === "prolite") return "Pro Lite";
+			return null;
+		}
+
+		const autoRosterKey = (ids) => JSON.stringify([...ids].sort());
+		const autoSwitchModes = { off: "未开启", on: "已开启", paused: "已暂停" };
+
+		function AutoSwitchControls({ auto, cards, activeId, disabled, operation, onChange }) {
+			const [draft, setDraft] = React.useState(null);
+			const rosterKey = autoRosterKey(auto.accountIds);
+			const from = `${auto.rosterTag}:${rosterKey}`;
+			const editing = auto.supported && draft?.from === from;
+			const chosen = editing ? draft.accountIds : auto.accountIds;
+			const cardsById = new Map(cards.map((p) => [p.id, p]));
+			const eligible = cards.filter(eligibleAutoPlan);
+			const options = [...new Set([...eligible.map((p) => p.id), ...chosen])];
+			const label = (id) => cardsById.get(id)?.account?.label ?? "无法确认的账号";
+			const engaged = auto.mode !== "off";
+			const modeLabel = autoSwitchModes[auto.mode];
+			const status = typeof auto.status === "string" ? auto.status.trim() : "";
+			const last = auto.lastSwitch;
+			const lastAt = Number.isFinite(last?.at) ? formatLocalDateTime(last.at) : null;
+			const lastSwitch = lastAt && typeof last.from === "string" && typeof last.to === "string"
+				? `上次自动换号：${last.from} → ${last.to} · ${lastAt}` : null;
+			const validSelected = chosen.every((id) => eligibleAutoPlan(cardsById.get(id)));
+			const selectionHint = !validSelected ? "部分已选账号的套餐无法确认或不符合条件。请先查询额度，或取消勾选。"
+				: eligible.length < 2 || !eligible.some((p) => eligibleAutoPlan(p) === "Plus")
+					? "可参与的账号不足。请先点「查询额度与权益」；至少需要两个 Plus / Pro Lite 账号，其中至少一个是 Plus。"
+					: chosen.length < 2 || !chosen.some((id) => eligibleAutoPlan(cardsById.get(id)) === "Plus")
+						? "请至少选择两个账号，其中至少一个是 Plus。" : null;
+			const needsActive = !chosen.includes(activeId);
+			const button = (text, onClick, unavailable = false, expanded) => e("button", {
+				type: "button", disabled: disabled || unavailable, onClick, "aria-expanded": expanded,
+				style: disabled || unavailable ? { ...css.button, ...css.buttonDisabled } : css.button,
+			}, text);
+			async function applyChange(next, ids) {
+				if (await onChange(next, ids)) setDraft(null);
+			}
+			return e("div", { style: css.autoSwitch, role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
+				e("div", { style: css.headRow },
+					e("span", { style: css.providerName }, "Codex 自动换号"),
+					e("span", { style: css.planChip, role: "status" }, auto.supported ? modeLabel : "不可用"),
+					e("div", { style: { flex: 1 } }),
+					auto.supported ? e("div", { style: css.autoActions },
+						button(editing ? "取消编辑" : engaged ? "管理参与账号" : "设置参与账号",
+							() => setDraft(editing ? null : { from, accountIds: [...auto.accountIds] }), false, editing),
+						auto.mode === "paused" ? button(operation === "resume" ? "恢复中…" : "恢复自动换号",
+							() => applyChange("resume")) : null,
+						engaged ? button(operation === "disable" ? "关闭中…" : "关闭自动换号",
+							() => applyChange("disable")) : null) : null),
+				auto.supported || !status ? e("div", { style: css.muted }, auto.supported
+					? "只在选中的已授权账号之间自动切换，影响所有 GPT 会话的新请求。"
+					: "当前环境不支持自动换号。") : null,
+				status && status !== modeLabel && status !== "自动换号未开启" ? e("div", { role: "status", style: css.muted }, status) : null,
+				!editing && auto.accountIds.length > 0 ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } },
+					`${engaged ? "参与账号" : "已保存账号"}：${auto.accountIds.map(label).join("、")}`) : null,
+				!editing && auto.supported && auto.mode === "paused" && needsActive ? e("div", { style: css.muted },
+					"当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
+				lastSwitch ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } }, lastSwitch) : null,
+				editing ? e("div", null,
+					e("div", { style: css.muted }, "Plus 的 5 小时额度用到 90% 后、达到上限前尝试换号；有可用 Plus 时会从 Pro Lite 切回。不因网络错误换号，不更改模型。手动换号会暂停自动换号。"),
+					e("fieldset", { style: css.autoOptions, disabled },
+						e("legend", { style: css.muted }, "选择参与账号（新账号不会自动加入）"),
+						e("div", { style: css.headRow }, options.map((id) => {
+							const plan = eligibleAutoPlan(cardsById.get(id));
+							return e("label", { key: id, style: css.autoOption },
+								e("input", { type: "checkbox", checked: chosen.includes(id), onChange: (event) => {
+									const checked = event.target.checked;
+									setDraft((prev) => ({ ...prev, accountIds: checked
+										? [...new Set([...prev.accountIds, id])] : prev.accountIds.filter((entry) => entry !== id) }));
+								} }),
+								e("span", null, `${label(id)} · ${plan ?? "不可参与"}${id === activeId ? " · 当前使用" : ""}`));
+						}))),
+					selectionHint ? e("div", { style: css.muted }, selectionHint)
+						: needsActive ? e("div", { style: css.muted }, "当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
+					e("div", { style: { ...css.autoActions, marginTop: 6 } },
+						button(operation === "enable" ? "保存中…" : auto.mode === "on" ? "保存参与账号"
+							: auto.mode === "paused" ? "保存并恢复" : "开启自动换号",
+							() => applyChange("enable", chosen), selectionHint !== null || (engaged && rosterKey === autoRosterKey(chosen))))) : null);
+		}
+
+		async function readQuotaSnapshot(signal) {
+			const response = await fetch(`/usage-lite/quotas?t=${Date.now()}`, {
+				headers: { accept: "application/json" }, mode: "same-origin", redirect: "error", cache: "no-store", signal,
+			});
 			if (!response.ok) throw new Error("quota snapshot unavailable");
 			const data = await response.json();
 			if (data?.ok !== true || !Array.isArray(data.providers)) throw new Error("invalid quota snapshot");
@@ -499,6 +597,61 @@ window.__ModuleLoader__.load({
 					}
 				}
 			};
+			const auto = autoSwitchState(state.data);
+			const configureAutoSwitch = async (operation, accountIds) => {
+				if (!mounted.current || operationLock.current || auto?.supported !== true) return false;
+				if (operation === "enable") {
+					if (!/^[a-f0-9]{64}$/.test(auto.rosterTag ?? "") || !Array.isArray(accountIds) || accountIds.length < 2 || new Set(accountIds).size !== accountIds.length) return false;
+					const selected = accountIds.map((id) => state.data.providers.find((p) => p.id === id));
+					if (!selected.every(eligibleAutoPlan) || !selected.some((p) => eligibleAutoPlan(p) === "Plus")) return false;
+					if (auto.mode !== "off" && autoRosterKey(accountIds) === autoRosterKey(auto.accountIds)) return false;
+					if (auto.mode !== "on" && !window.confirm(`确认开启 Codex 自动换号？\n\n参与账号：${selected.map((p) => p.account.label).join("、")}\n\n此功能只会在选中的账号之间自动切换，影响所有 GPT 会话后续的新请求。你可以在这里随时关闭。`)) return false;
+				} else if (operation === "resume") {
+					if (auto.mode !== "paused") return false;
+				} else if (operation !== "disable" || auto.mode === "off") return false;
+				operationLock.current = true;
+				const version = ++requestVersion.current;
+				const isCurrent = () => version === requestVersion.current;
+				setState((prev) => ({ ...prev, autoOperation: operation, error: null, notice: null }));
+				try {
+					const response = await fetch("/usage-lite/accounts/auto-switch", {
+						method: "POST", mode: "same-origin", redirect: "error",
+						headers: { accept: "application/json", "content-type": "application/json", "x-usage-lite-action": "auto-switch" },
+						body: JSON.stringify(operation === "enable" ? { operation, accountIds, rosterTag: auto.rosterTag } : { operation }),
+					});
+					if (!isCurrent()) return false;
+					if (response.status === 401 || response.status === 403) {
+						setState((prev) => ({ ...prev, error: "未获授权，请重新登录或刷新当前 DSH 页面后再设置自动换号。" }));
+						return false;
+					}
+					const data = await response.json();
+					if (!isCurrent()) return false;
+					if (!response.ok && [400, 409, 422].includes(response.status) && typeof data?.error === "string" && data.error.trim()) {
+						// A validation rejection can still update the host's view of eligibility.
+						const updated = response.status === 409 || response.status === 422 ? await readQuotaSnapshot().catch(() => null) : null;
+						if (isCurrent()) setState((prev) => ({ ...prev, data: updated ?? prev.data, error: data.error }));
+						return false;
+					}
+					const updated = autoSwitchState(data);
+					const applied = operation === "disable" ? updated?.mode === "off"
+						: updated?.mode !== "off" && (operation === "resume" || autoRosterKey(updated?.accountIds ?? []) === autoRosterKey(accountIds));
+					if (!response.ok || data?.ok !== true || !Array.isArray(data.providers) || !updated || !applied) throw new Error("auto-switch outcome not confirmed");
+					setState((prev) => ({ ...prev, data }));
+					return true;
+				} catch {
+					if (!isCurrent()) return false;
+					const data = await readQuotaSnapshot().catch(() => null);
+					if (isCurrent()) setState((prev) => ({
+						...prev, data: data ?? prev.data, error: "无法确认自动换号设置是否保存。请核对当前状态；未自动重试。",
+					}));
+					return false;
+				} finally {
+					if (isCurrent()) {
+						operationLock.current = false;
+						setState((prev) => ({ ...prev, autoOperation: null }));
+					}
+				}
+			};
 			React.useEffect(() => {
 				mounted.current = true;
 				const version = ++requestVersion.current;
@@ -522,8 +675,52 @@ window.__ModuleLoader__.load({
 					renewalPoll.current = null;
 				};
 			}, [refresh]);
+			const pollAutoSwitch = auto?.supported === true && auto.mode !== "off";
+			React.useEffect(() => {
+				if (!pollAutoSwitch || typeof document === "undefined") return;
+				let disposed = false;
+				let timer = null;
+				let inFlight = null;
+				const visible = () => document.visibilityState === "visible";
+				const schedule = (delay = AUTO_SWITCH_POLL_MS) => {
+					if (!disposed && visible()) timer = setTimeout(poll, delay);
+				};
+				async function poll() {
+					timer = null;
+					if (disposed || !visible()) return;
+					if (operationLock.current) { schedule(); return; }
+					const version = requestVersion.current;
+					const controller = inFlight = new AbortController();
+					try {
+						const data = await readQuotaSnapshot(controller.signal);
+						// An older status GET cannot override any foreground quota operation or notice.
+						const fresh = () => !controller.signal.aborted && version === requestVersion.current && !operationLock.current;
+						if (fresh()) setState((prev) => fresh() ? { ...prev, data } : prev);
+					} catch { /* Status polling never mutates credentials or surfaces transient errors. */ }
+					finally {
+						if (inFlight === controller) { inFlight = null; schedule(); }
+					}
+				}
+				const clear = () => {
+					clearTimeout(timer);
+					timer = null;
+					inFlight?.abort();
+					inFlight = null;
+				};
+				const onVisibility = () => {
+					if (!visible()) clear();
+					else if (timer === null && inFlight === null) schedule(0);
+				};
+				document.addEventListener("visibilitychange", onVisibility);
+				schedule();
+				return () => {
+					disposed = true;
+					document.removeEventListener("visibilitychange", onVisibility);
+					clear();
+				};
+			}, [pollAutoSwitch]);
 			const queriedAt = state.data?.queriedAt;
-			const disabled = state.busy || state.switching !== null;
+			const disabled = state.busy || state.switching !== null || state.autoOperation != null;
 			const canSwitch = state.data?.canSwitch !== false;
 			const queryOnClick = () => {
 				const active = activeCodex(state.data);
@@ -554,7 +751,9 @@ window.__ModuleLoader__.load({
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.error === null ? null : e("div", { role: "alert", style: css.error }, state.error),
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
-				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
+				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "手动切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
+				auto ? e(AutoSwitchControls, { auto, cards: codexCards, activeId: activeCodex(state.data)?.id, disabled,
+					operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
 				e("div", { style: css.quotaGrid },
 					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, disabled, canSwitch, renderCard }),
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));

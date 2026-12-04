@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { AccountSwitchError, switchCodexAccount } from "./account-switch.mjs";
+import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
 import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
 import { codexProxy, createQuotaTransport, createTokenRefresher } from "./quota-transport.mjs";
 
@@ -228,7 +229,20 @@ export async function discoverCodexAccounts(dshHome) {
 
 // ── 插件本体 ────────────────────────────────────────────────────────────────
 
-export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshTokens = createTokenRefresher(quotaRequest), renewalEnabled } = {}) {
+const CODEX_CLIENT_VERSION = "0.163.0";
+
+function codexAuthHeaders({ access, accountId }) {
+  return [`User-Agent: codex_cli_rs/${CODEX_CLIENT_VERSION}`, `Authorization: Bearer ${access}`, `chatgpt-account-id: ${accountId}`, "originator: pi"];
+}
+
+function scheduleCodexAuto(callback) {
+  const timer = setInterval(() => { void callback(); }, 60_000);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
+
+export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshTokens = createTokenRefresher(quotaRequest),
+  renewalEnabled, scheduleCodexAutoTick = scheduleCodexAuto } = {}) {
   const log = (level, message, error) => {
     const line = `[dsh-usage-lite] ${message}${error === void 0 ? "" : `: ${String(error?.stack ?? error)}`}`;
     try {
@@ -480,7 +494,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     return `${Math.round(sec / 86400)} 天窗口`;
   }
 
-  async function queryCodexQuota(payload, account) {
+  async function queryCodexQuota(payload, account, { strictIdentity = false } = {}) {
     const base = { plan: null, windows: [], note: null, error: null };
     const access = typeof payload?.access === "string" ? payload.access : null;
     const accountId = typeof payload?.accountId === "string" ? payload.accountId : null;
@@ -491,8 +505,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     if (!access || !accountId) {
       return { ...base, status: "unconfigured", error: "未找到 Codex 登录凭据，请到设置 → 模型登录" };
     }
+    const claimed = tokenAccountId(access);
+    if (strictIdentity && claimed !== undefined && claimed !== accountId) return { ...base, status: "error", error: "登录凭据与账号不一致，请重新登录" };
     const { status, text, timedOut } = await quotaRequest("https://chatgpt.com/backend-api/wham/usage", {
-      proxy: codexProxy(), headers: ["User-Agent: codex_cli_rs/0.163.0", `Authorization: Bearer ${access}`, `chatgpt-account-id: ${accountId}`, "originator: pi"],
+      proxy: codexProxy(), headers: codexAuthHeaders({ access, accountId }),
     });
     if (!status) return { ...base, status: "error", error: networkError(timedOut) };
     if (status === 401 || status === 403) {
@@ -514,10 +530,20 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     }
     const rl = json.rate_limit;
     const windows = [];
+    // Additional model-specific limits are not mapped to DSH selections. If
+    // present, their applicability is unknown and the automation must abstain.
+    const additional = json.additional_rate_limits;
+    let complete = rl.primary_window != null && (additional == null || (Array.isArray(additional) && additional.length === 0));
     for (const w of [rl.primary_window, rl.secondary_window]) {
-      if (!w || typeof w.used_percent !== "number") continue;
+      if (w == null) continue;
+      if (typeof w !== "object" || Array.isArray(w) || !Number.isFinite(w.used_percent)
+        || w.used_percent < 0 || w.used_percent > 100 || !Number.isSafeInteger(w.limit_window_seconds) || w.limit_window_seconds <= 0) {
+        complete = false;
+      }
+      if (!Number.isFinite(w.used_percent)) continue;
       windows.push({
         label: windowLabelFromSeconds(w.limit_window_seconds),
+        windowSeconds: Number.isSafeInteger(w.limit_window_seconds) ? w.limit_window_seconds : null,
         usedPercent: w.used_percent,
         detail: null,
         resetAfterSeconds: typeof w.reset_after_seconds === "number" ? w.reset_after_seconds : null,
@@ -533,8 +559,27 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       status: "ok",
       plan: typeof json.plan_type === "string" ? json.plan_type : null,
       windows,
+      complete,
+      allowed: typeof rl.allowed === "boolean" ? rl.allowed : null,
+      limitReached: typeof rl.limit_reached === "boolean" ? rl.limit_reached : null,
       note: notes.length > 0 ? notes.join(" · ") : null,
     };
+  }
+
+  // Account-scoped Codex catalog, never the configured or bundled model list.
+  // No inference, usage replay or permissive fallback when admission is unknown.
+  async function queryCodexCatalog(payload) {
+    if (!payload?.access || !payload?.accountId || accessExpired(payload)) return null;
+    const claimed = tokenAccountId(payload.access);
+    if (claimed !== undefined && claimed !== payload.accountId) return null;
+    const url = `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`;
+    try {
+      const { status, text } = await quotaRequest(url, { proxy: codexProxy(), headers: codexAuthHeaders(payload) });
+      if (status !== 200) return null;
+      const json = JSON.parse(text);
+      if (!Array.isArray(json?.models)) return null;
+      return json.models.filter((model) => model?.visibility === "list" && typeof model.slug === "string").map(({ slug }) => slug);
+    } catch { return null; }
   }
 
   // Only the top-level active_until from this account-scoped endpoint is used;
@@ -711,7 +756,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null },
     ];
     const switchable = canSwitch();
-    return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: switchable, canRenew: await canRenew(),
+    return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: switchable, canRenew: await canRenew(), autoSwitch: auto.view(accounts),
       activeAccountTag: activeTagOf(activeOf(accounts)), providers: identities.map(({ accountTag: tag, ...identity }) => {
         const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
         return { ...quotaBase(), ...cached, ...identity,
@@ -841,6 +886,40 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   let switchingAccount = false;
 
+  const runSwitch = (body) => switchCodexAccount({ dshHome, ...body, discover: discoverCodexAccounts,
+    queryQuota: queryCodexQuota, credentials: credentials(), refreshTokens, journal });
+
+  function updateCodexCard(identity, quota, updateQueriedAt = false) {
+    const time = Date.now();
+    const snapshot = quotaSnapshot ?? emptyQuotaSnapshot();
+    quotaSnapshot = { ...snapshot, ...(updateQueriedAt ? { queriedAt: time } : {}),
+      providers: [...snapshot.providers.filter((p) => p.id !== identity.id), cacheCard(identity, quota, time)] };
+  }
+
+  const auto = createCodexAuto({
+    statePath: join(indexDir, "codex-auto-switch.json"),
+    accounts: () => discoverCodexAccounts(dshHome),
+    credentials,
+    supported: () => canSwitch() && typeof credentials()?.readRecord === "function"
+      && typeof ctx.get?.("agentDefaultModel")?.currentSelection === "function" && typeof ctx.get?.("agents")?.list === "function",
+    models: () => codexModelsForHost(ctx),
+    queryQuota: (payload, account) => queryCodexQuota(payload, account, { strictIdentity: true }),
+    queryCatalog: queryCodexCatalog,
+    observeQuota: (entry, quota) => updateCodexCard({ ...publicAccount(entry), accountTag: accountTag(entry.payload?.accountId) }, quota),
+    trySwitch: async (body) => {
+      if (switchingAccount || manualFlight) return null;
+      switchingAccount = true;
+      try {
+        const result = await runSwitch(body);
+        // The selected target's result might not be the one from the first pass.
+        await quotaRefresh;
+        updateCodexCard({ id: result.id, accountTag: accountTag(result.accountId) }, result.quota);
+        await persistQuotas();
+        return result;
+      } finally { switchingAccount = false; }
+    },
+  });
+
   function authorizeOwner(req, peer) {
     const headers = req.headers ?? {};
     const site = headers["sec-fetch-site"];
@@ -879,6 +958,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   const validSwitchBody = (body) => matchesKeys(body, ["id", "expectedActiveId", "expectedActiveAccountTag", "confirmed"])
     && body.confirmed === true && validId(body.id) && ((body.expectedActiveId === null && body.expectedActiveAccountTag === null)
       || (validId(body.expectedActiveId) && validTag(body.expectedActiveAccountTag)));
+  const validAutoBody = (body) => (matchesKeys(body, ["operation"]) && ["disable", "resume"].includes(body.operation))
+    || (matchesKeys(body, ["operation", "accountIds", "rosterTag"]) && body.operation === "enable" && validTag(body.rosterTag)
+      && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= 20
+      && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length);
 
   function actionRequestBody(req, validate) {
     return new Promise((resolve, reject) => {
@@ -950,14 +1033,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     switchingAccount = true;
     try {
       await ensureQuotas();
-      const result = await switchCodexAccount({ dshHome, ...body, discover: discoverCodexAccounts,
-        queryQuota: queryCodexQuota, credentials: credentials(), refreshTokens, journal });
+      const result = await runSwitch({ ...body, beforeCommit: auto.pauseForManual });
       // Credentials are already committed. Cache writes remain best-effort.
       await quotaRefresh;
-      const queriedAt = Date.now();
       const identity = { id: result.id, accountTag: accountTag(result.accountId) };
-      const snapshot = quotaSnapshot ?? emptyQuotaSnapshot();
-      quotaSnapshot = { ...snapshot, queriedAt, providers: [ ...snapshot.providers.filter((p) => p.id !== result.id), cacheCard(identity, result.quota, queriedAt) ] };
+      updateCodexCard(identity, result.quota, true);
       await persistQuotas();
       const view = await currentQuotaSnapshot();
       if (view.activeAccountTag !== identity.accountTag || view.providers.find((p) => p.account?.active)?.id !== result.id) {
@@ -966,6 +1046,22 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       return jsonRoute(res, 200, { ok: true, message: result.message, ...view });
     } finally { switchingAccount = false; }
   }
+
+  async function codexAutoRoute(req, res) {
+    authorizeAction(req, "auto-switch");
+    const body = await actionRequestBody(req, validAutoBody);
+    await ensureQuotas();
+    await auto.configure(body);
+    return jsonRoute(res, 200, { ok: true, ...await currentQuotaSnapshot() });
+  }
+
+  ctx.effect(() => {
+    const unschedule = scheduleCodexAutoTick(async () => {
+      await ensureQuotas();
+      return auto.tick();
+    });
+    return () => { auto.stop(); unschedule(); };
+  }, "dsh-usage-lite: Codex auto switch lifecycle");
 
   ctx.effect(() => {
     // 装载：读快照并预热一次扫描，让首次打开页面就有数据。
@@ -990,13 +1086,14 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       }
       const path = url.pathname.slice(ROUTE_PREFIX.length);
       const key = `${req.method} ${path}`;
-      if (["GET /quotas", "GET /quotas/renewal-status", "POST /quotas/refresh", "POST /quotas/renew", "POST /accounts/switch"].includes(key)) {
+      if (["GET /quotas", "GET /quotas/renewal-status", "POST /quotas/refresh", "POST /quotas/renew", "POST /accounts/auto-switch", "POST /accounts/switch"].includes(key)) {
         try {
           authorizeOwner(req, peer);
           if (key === "GET /quotas") return await quotasRoute(res, url.searchParams.get("refresh") === "1");
           if (key === "GET /quotas/renewal-status") return jsonRoute(res, 200, { ok: true, renewing });
           if (key === "POST /quotas/refresh") return await quotasRoute(res, true);
           if (key === "POST /quotas/renew") return await manualQuotaRoute(req, res);
+          if (key === "POST /accounts/auto-switch") return await codexAutoRoute(req, res);
           return await accountSwitchRoute(req, res);
         } catch (error) {
           return jsonRoute(res, error instanceof AccountSwitchError ? error.status : 500, {

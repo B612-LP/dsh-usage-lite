@@ -1,0 +1,312 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFile } from 'node:fs/promises';
+
+const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8'))
+  .replace('exports.apply = apply;', 'exports.QuotaSection = QuotaSection; exports.apply = apply;');
+const route = '/usage-lite/accounts/auto-switch';
+const quota = '/usage-lite/quotas';
+const now = Date.now();
+const card = (alias, plan, opts = {}) => ({
+  id: `openai-codex:${alias}`, providerId: 'openai-codex', plan,
+  status: opts.status ?? 'ok', account: { label: alias, active: opts.active === true, switchable: opts.switchable ?? true },
+});
+const plus = card('alpha', 'plus', { active: true });
+const lite = card('beta', 'prolite');
+const spare = card('spare', 'plus');
+const roster = [plus.id, lite.id];
+const ineligible = [card('free', 'free'), card('pro', 'pro'), card('pending', null, { status: 'pending' }),
+  card('stale', 'plus', { status: 'stale' }), card('unsaved', 'plus', { switchable: false })];
+const snapshot = (mode, accountIds = [], more = {}) => ({
+  ok: true, queriedAt: now, activeAccountTag: 'tag-alpha', canRenew: true, providers: [plus, lite, ...ineligible],
+  autoSwitch: { supported: true, mode, accountIds, rosterTag: 'a'.repeat(64), status: '', lastSwitch: null }, ...more,
+});
+const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+};
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+// Test request/handler behavior and effect lifetimes using the same module-table stubs as the other client tests.
+function setup({ data = snapshot('off'), allow = () => true, fetch = async () => response(data), visibility = 'visible' } = {}) {
+  let client, hooks, cursor, phase, timerId = 0, mounted = false;
+  const sectionHooks = [{ value: { data, busy: false, renewing: false, error: null, switching: null, notice: null } }];
+  const controlHooks = [];
+  const timers = new Map();
+  const listeners = new Set();
+  const calls = [];
+  const prompts = [];
+  const document = {
+    visibilityState: visibility,
+    addEventListener: (type, callback) => { if (type === 'visibilitychange') listeners.add(callback); },
+    removeEventListener: (type, callback) => { if (type === 'visibilitychange') listeners.delete(callback); },
+  };
+  function slot(make) { const i = cursor++; return hooks[i] ??= make(); }
+  function invoke(type, props, slots) { hooks = slots; cursor = 0; return type(props); }
+  const same = (a, b) => a?.length === b?.length && a.every((value, i) => Object.is(value, b[i]));
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: (value) => {
+      const entry = slot(() => ({ value }));
+      return [entry.value, (next) => { entry.value = typeof next === 'function' ? next(entry.value) : next; }];
+    },
+    useRef: (current) => slot(() => ({ current })),
+    useCallback: (callback, deps) => {
+      const entry = slot(() => ({ callback, deps }));
+      if (!same(entry.deps, deps)) Object.assign(entry, { callback, deps });
+      return entry.callback;
+    },
+    useEffect: (callback, deps) => {
+      const entry = slot(() => ({}));
+      if (mounted && !same(entry.deps, deps)) phase.push(() => {
+        entry.cleanup?.();
+        entry.deps = deps;
+        entry.cleanup = callback();
+      });
+    },
+  };
+  vm.runInNewContext(source, {
+    window: {
+      confirm: (message) => { prompts.push(message); return allow(); },
+      __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } },
+    },
+    document, Date, AbortController,
+    fetch: async (url, opts) => { calls.push({ url, opts }); return fetch(url, opts); },
+    setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearTimeout: (id) => timers.delete(id),
+  });
+  function render() {
+    phase = [];
+    const tree = invoke(client.QuotaSection, null, sectionHooks);
+    for (const node of nodes(tree, (n) => n.type?.name === 'AutoSwitchControls')) node.children = [invoke(node.type, node.props, controlHooks)];
+    phase.forEach((effect) => effect());
+    return tree;
+  }
+  return {
+    render, calls, prompts, timers, listeners,
+    get state() { return sectionHooks[0].value; },
+    updateData: (next) => { sectionHooks[0].value = { ...sectionHooks[0].value, data: next }; },
+    mount: () => { mounted = true; render(); },
+    unmount: () => { sectionHooks.forEach((entry) => entry.cleanup?.()); mounted = false; },
+    setVisibility: (value) => { document.visibilityState = value; listeners.forEach((fn) => fn()); },
+    async tick(delay) {
+      const next = [...timers].find(([, timer]) => timer.delay === delay);
+      assert.ok(next, `no scheduled ${delay}ms timer`);
+      timers.delete(next[0]);
+      await next[1].callback();
+    },
+  };
+}
+
+function nodes(tree, predicate) {
+  if (!tree || typeof tree !== 'object') return [];
+  if (Array.isArray(tree)) return tree.flatMap((item) => nodes(item, predicate));
+  return [...(predicate(tree) ? [tree] : []), ...nodes(tree.children, predicate)];
+}
+function text(tree) {
+  if (tree == null || typeof tree === 'boolean') return '';
+  if (Array.isArray(tree)) return tree.map(text).join(' ');
+  return typeof tree === 'object' ? text(tree.children) : String(tree);
+}
+const button = (app, label) => nodes(app.render(), (n) => n.type === 'button' && text(n) === label)[0];
+const options = (app) => nodes(app.render(), (n) => n.type === 'label');
+const checkbox = (app, alias) => options(app).find((n) => text(n).trim().startsWith(`${alias} ·`))?.children[0];
+const choose = (app, alias, checked = true) => checkbox(app, alias).props.onChange({ target: { checked } });
+
+async function selectRoster(app) {
+  button(app, '设置参与账号').props.onClick();
+  choose(app, 'alpha');
+  choose(app, 'beta');
+}
+
+test('legacy snapshots have no controls; unsupported profiles show no writable control or poll', async () => {
+  for (const autoSwitch of [undefined, { supported: false, mode: 'off', accountIds: [], status: '此配置暂不可用' }]) {
+    const data = snapshot('off', [], { autoSwitch });
+    const app = setup({ data, fetch: async () => response(data) });
+    app.mount();
+    await settle();
+    assert.equal(Boolean(nodes(app.render(), (n) => n.props?.['aria-label'] === 'Codex 自动换号').length), Boolean(autoSwitch));
+    assert.equal(button(app, '设置参与账号'), undefined);
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.timers.size, 0);
+    app.unmount();
+  }
+});
+
+test('opt-in starts empty, excludes unknown and other plans, and cancellation sends no write', async () => {
+  const app = setup({ allow: () => false });
+  assert.match(text(app.render()), /未开启/);
+  assert.equal(options(app).length, 0);
+  button(app, '设置参与账号').props.onClick();
+  assert.equal(options(app).length, 2);
+  assert.equal(checkbox(app, 'alpha').props.checked, false);
+  assert.equal(checkbox(app, 'beta').props.checked, false);
+  choose(app, 'beta');
+  assert.equal(button(app, '开启自动换号').props.disabled, true);
+  choose(app, 'alpha');
+  assert.equal(button(app, '开启自动换号').props.disabled, false);
+  await button(app, '开启自动换号').props.onClick();
+  assert.equal(app.calls.length, 0);
+  assert.match(app.prompts[0], /参与账号：beta、alpha/);
+  assert.match(app.prompts[0], /所有 GPT 会话后续的新请求/);
+  assert.equal(app.state.data.autoSwitch.mode, 'off');
+});
+
+test('enabling sends exact selection, retains roster, and newcomers stay out until saved', async () => {
+  const accounts = [plus, lite, spare, ...ineligible];
+  const app = setup({ fetch: async (_url, opts) => response(snapshot('on', JSON.parse(opts.body).accountIds, { providers: accounts })) });
+  await selectRoster(app);
+  await button(app, '开启自动换号').props.onClick();
+  const [{ url, opts }] = app.calls;
+  assert.equal(url, route);
+  assert.equal(opts.method, 'POST');
+  assert.equal(opts.mode, 'same-origin');
+  assert.equal(opts.redirect, 'error');
+  assert.equal(opts.headers['content-type'], 'application/json');
+  assert.equal(opts.headers['x-usage-lite-action'], 'auto-switch');
+  assert.deepEqual(JSON.parse(opts.body), { operation: 'enable', accountIds: roster, rosterTag: 'a'.repeat(64) });
+  assert.match(text(app.render()), /参与账号：alpha、beta/);
+  button(app, '管理参与账号').props.onClick();
+  assert.equal(checkbox(app, 'alpha').props.checked, true);
+  assert.equal(checkbox(app, 'beta').props.checked, true);
+  assert.equal(checkbox(app, 'spare').props.checked, false);
+  assert.equal(button(app, '保存参与账号').props.disabled, true);
+  choose(app, 'spare');
+  await button(app, '保存参与账号').props.onClick();
+  assert.equal(app.prompts.length, 1);
+  assert.deepEqual(JSON.parse(app.calls[1].opts.body), { operation: 'enable', accountIds: [...roster, spare.id], rosterTag: 'a'.repeat(64) });
+});
+
+test('pending plans direct to the quota query; saved but ineligible accounts can be removed', () => {
+  const app = setup({ data: snapshot('on', [...roster, ineligible[3].id]) });
+  button(app, '管理参与账号').props.onClick();
+  assert.equal(checkbox(app, 'stale').props.checked, true);
+  assert.match(text(app.render()), /套餐无法确认或不符合条件/);
+  assert.equal(button(app, '保存参与账号').props.disabled, true);
+  choose(app, 'stale', false);
+  assert.equal(checkbox(app, 'stale'), undefined);
+  assert.equal(button(app, '保存参与账号').props.disabled, false);
+
+  const unknown = setup({ data: snapshot('off', [], { providers: ineligible }) });
+  button(unknown, '设置参与账号').props.onClick();
+  assert.match(text(unknown.render()), /请先点「查询额度与权益」/);
+  assert.equal(button(unknown, '开启自动换号').props.disabled, true);
+});
+
+test('paused reason and switch history are visible; resume and close send no confirmation', async () => {
+  const paused = snapshot('paused', roster);
+  paused.autoSwitch.status = '手动切换后已暂停';
+  paused.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now };
+  const app = setup({ data: paused, fetch: async (_url, opts) => response(snapshot(JSON.parse(opts.body).operation === 'resume' ? 'on' : 'off', roster)) });
+  assert.match(text(app.render()), /已暂停.*手动切换后已暂停.*上次自动换号：beta → alpha/);
+  await button(app, '恢复自动换号').props.onClick();
+  await button(app, '关闭自动换号').props.onClick();
+  assert.deepEqual(app.calls.map(({ opts }) => JSON.parse(opts.body)), [{ operation: 'resume' }, { operation: 'disable' }]);
+  assert.equal(app.prompts.length, 0);
+  assert.match(text(app.render()), /未开启.*已保存账号：alpha、beta/);
+});
+
+test('authorized validation reports the host reason; an unknown outcome reconciles without a retry', async () => {
+  const invalid = setup({ fetch: async () => response({ ok: false, error: '所选账号的套餐已变化' }, 400) });
+  await selectRoster(invalid);
+  await button(invalid, '开启自动换号').props.onClick();
+  assert.equal(invalid.calls.length, 1);
+  assert.match(text(invalid.render()), /套餐已变化/);
+  assert.equal(checkbox(invalid, 'alpha').props.checked, true);
+
+  const lost = setup({ fetch: async (_url, opts) => {
+    if (opts.method === 'POST') throw new Error('raw internal failure');
+    return response(snapshot('on', roster));
+  } });
+  await selectRoster(lost);
+  await button(lost, '开启自动换号').props.onClick();
+  assert.equal(lost.calls.length, 2);
+  assert.ok(lost.calls[1].url.startsWith(`${quota}?`));
+  assert.match(text(lost.render()), /已开启/);
+  assert.match(text(lost.render()), /未自动重试/);
+  assert.doesNotMatch(text(lost.render()), /raw internal failure/);
+});
+
+test('rejected roster eligibility reconciles from off, preserves the draft, and disables resubmit', async () => {
+  const changed = snapshot('off', [], { providers: [{ ...plus, plan: 'free' }, lite, spare] });
+  const app = setup({ fetch: async (url) => url === route
+    ? response({ ok: false, error: '名单只能包含已确认的 Plus 或 Pro Lite 账号' }, 422)
+    : response(changed) });
+  await selectRoster(app);
+  await button(app, '开启自动换号').props.onClick();
+  assert.deepEqual(app.calls.map(({ url }) => url.split('?')[0]), [route, quota]);
+  assert.equal(app.state.data, changed);
+  assert.match(text(app.render()), /部分已选账号的套餐无法确认或不符合条件/);
+  assert.equal(checkbox(app, 'alpha').props.checked, true);
+  assert.equal(checkbox(app, 'beta').props.checked, true);
+  assert.equal(checkbox(app, 'spare').props.checked, false);
+  assert.equal(button(app, '开启自动换号').props.disabled, true);
+  choose(app, 'alpha', false);
+  choose(app, 'spare');
+  assert.equal(button(app, '开启自动换号').props.disabled, false);
+});
+
+test('visible engaged polling uses cached GET, aborts on hide, and cleans up on unmount', async () => {
+  const on = snapshot('on', roster);
+  const switched = snapshot('paused', roster, { providers: [card('alpha', 'plus'), card('beta', 'prolite', { active: true })] });
+  const waiting = deferred();
+  let reads = 0;
+  const app = setup({ data: on, visibility: 'hidden', fetch: async () => {
+    reads++;
+    return reads === 1 ? response(on) : reads === 2 ? waiting.promise : response(switched);
+  } });
+  app.mount();
+  await settle();
+  assert.equal(app.calls.length, 1);
+  assert.equal(app.timers.size, 0);
+  app.setVisibility('visible');
+  const pending = app.tick(0);
+  const second = app.calls[1];
+  assert.equal(second.opts.method ?? 'GET', 'GET');
+  assert.match(second.url, /^\/usage-lite\/quotas\?t=\d+$/);
+  app.setVisibility('hidden');
+  assert.equal(second.opts.signal.aborted, true);
+  waiting.resolve(response(switched));
+  await pending;
+  assert.equal(app.state.data, on);
+  app.setVisibility('visible');
+  await app.tick(0);
+  assert.equal(app.state.data, switched);
+  assert.equal(app.timers.size, 1);
+  assert.equal(app.prompts.length, 0);
+  app.unmount();
+  assert.equal(app.timers.size, 0);
+  assert.equal(app.listeners.size, 0);
+});
+
+test('late status never overrides a foreground renewal or disable; polling skips a locked operation', async () => {
+  for (const action of ['查询额度与权益', '关闭自动换号']) {
+    const on = snapshot('on', roster);
+    const newer = snapshot(action === '关闭自动换号' ? 'off' : 'on', roster, { queriedAt: now + 1, message: '当前账号续期成功。' });
+    const oldStatus = deferred();
+    const actionPending = deferred();
+    let reads = 0;
+    const app = setup({ data: on, fetch: async (_url, opts) => opts.method === 'POST'
+      ? actionPending.promise : ++reads === 1 ? response(on) : oldStatus.promise });
+    app.mount();
+    await settle();
+    const late = app.tick(30_000);
+    const operation = button(app, action).props.onClick();
+    assert.equal(button(app, '管理参与账号').props.disabled, true);
+    oldStatus.resolve(response(snapshot('paused', roster)));
+    await late;
+    await app.tick(30_000); // still locked by the foreground operation: no overlapping status GET
+    assert.equal(app.calls.length, 3);
+    assert.equal(app.state.data, on);
+    actionPending.resolve(response(newer));
+    await operation;
+    app.render();
+    assert.equal(app.state.data, newer);
+    if (action === '查询额度与权益') assert.match(app.state.notice, /续期成功/);
+    else assert.equal(app.timers.size, 0);
+    app.unmount();
+  }
+});
