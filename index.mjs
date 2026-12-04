@@ -17,7 +17,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { AccountSwitchError, switchCodexAccount } from "./account-switch.mjs";
-import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex } from "./codex-renewal.mjs";
+import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
 import { codexProxy, createQuotaTransport, createTokenRefresher } from "./quota-transport.mjs";
 
 export const name = "dsh-usage-lite";
@@ -537,6 +537,41 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     };
   }
 
+  // Only the top-level active_until from this account-scoped endpoint is used;
+  // quota reset times, JWT claims and billing fields are not subscription expiry.
+  async function queryCodexSubscription(payload) {
+    const base = { activeUntil: null, lastSuccessAt: null };
+    const access = typeof payload?.access === "string" ? payload.access : null;
+    const accountId = typeof payload?.accountId === "string" ? payload.accountId : null;
+    if (!access || !accountId || accessExpired(payload)) return { ...base, status: "error" };
+    const claimed = tokenAccountId(access);
+    if (claimed !== undefined && claimed !== accountId) return { ...base, status: "error" };
+    const url = new URL("https://chatgpt.com/backend-api/subscriptions");
+    url.searchParams.set("account_id", accountId);
+    try {
+      const { status, text } = await quotaRequest(url.href, {
+        proxy: codexProxy(), headers: ["User-Agent: codex_cli_rs/0.163.0", `Authorization: Bearer ${access}`, `chatgpt-account-id: ${accountId}`, "originator: pi"],
+      });
+      if (status !== 200) return { ...base, status: "error" };
+      const json = JSON.parse(text);
+      if (!json || typeof json !== "object" || Array.isArray(json) || !Object.hasOwn(json, "active_until")) return { ...base, status: "error" };
+      if (json.active_until === null) return { ...base, status: "unavailable" };
+      const value = json.active_until;
+      // Accept only timestamp strings with an explicit time zone. Never forward arbitrary upstream text.
+      const match = typeof value === "string" && /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-](\d{2}):(\d{2}))$/i.exec(value);
+      if (!match) return { ...base, status: "error" };
+      const [, y, m, d, hour, minute, second, offsetHour, offsetMinute] = match;
+      if (Number(hour) > 23 || Number(minute) > 59 || Number(second) > 59 || Number(offsetHour ?? 0) > 23 || Number(offsetMinute ?? 0) > 59) return { ...base, status: "error" };
+      const year = Number(y), month = Number(m), day = Number(d);
+      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      const maxDay = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+      if (!maxDay || day < 1 || day > maxDay) return { ...base, status: "error" };
+      const time = Date.parse(value);
+      if (!Number.isFinite(time)) return { ...base, status: "error" };
+      return { status: "ok", activeUntil: new Date(time).toISOString(), lastSuccessAt: Date.now() };
+    } catch { return { ...base, status: "error" }; }
+  }
+
   async function queryGlmQuota() {
     const base = { plan: null, windows: [], note: null, error: null };
     const key = refValue(await readCredentials(), "ZAI_CODING_CN_API_KEY");
@@ -633,6 +668,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   const dshHome = typeof dshHomePath === "function" ? dshHomePath("") : join(homedir(), ".dsh");
   const quotaBase = () => ({ status: "pending", plan: null, windows: [], note: null, error: null });
+  const subscriptionBase = () => ({ status: "pending", activeUntil: null, lastSuccessAt: null });
   const credentials = () => ctx.get?.("credentials");
   const canSwitch = () => canModifyCodex(credentials());
   // Local opt-in only, after every legacy writer has been migrated or disabled.
@@ -678,7 +714,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: switchable, canRenew: await canRenew(),
       activeAccountTag: activeTagOf(activeOf(accounts)), providers: identities.map(({ accountTag: tag, ...identity }) => {
         const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
-        return { ...quotaBase(), ...cached, ...identity };
+        return { ...quotaBase(), ...cached, ...identity,
+          ...(identity.providerId === "openai-codex" ? { subscription: cached.subscription ?? subscriptionBase() } : {}) };
       }),
     };
   }
@@ -728,13 +765,23 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     return failedQuota(result.unauthorized || result.expired ? "额度补查失败，请稍后再查或到设置 → 模型重新登录" : result.error);
   }
 
-  function cacheCard(identity, result, time) {
+  function cacheCard(identity, result, time, subscription) {
     const { expired, unauthorized, ...safe } = result;
     const previous = cachedQuota(quotaSnapshot, identity.id, identity.accountTag);
-    if (safe.status === "ok") return { ...identity, ...safe, lastSuccessAt: time };
-    if (previous?.lastSuccessAt) return { ...identity, ...safe, status: "stale", plan: previous.plan,
+    let card;
+    if (safe.status === "ok") card = { ...identity, ...safe, lastSuccessAt: time };
+    else if (previous?.lastSuccessAt) card = { ...identity, ...safe, status: "stale", plan: previous.plan,
       windows: previous.windows, note: previous.note, lastSuccessAt: previous.lastSuccessAt, staleAt: previous.lastSuccessAt };
-    return { ...identity, ...safe };
+    else card = { ...identity, ...safe };
+    // Switch preflight updates only quota. Never discard the same account's subscription.
+    if (identity.id.startsWith("openai-codex:")) {
+      const prior = previous?.subscription;
+      card.subscription = subscription === undefined ? (prior ?? subscriptionBase())
+        : subscription.status !== "ok" && prior?.activeUntil && prior?.lastSuccessAt
+          ? { status: "stale", activeUntil: prior.activeUntil, lastSuccessAt: prior.lastSuccessAt, reason: subscription.status }
+          : subscription;
+    }
+    return card;
   }
 
   async function runQuotaBatch(expected = null) {
@@ -742,20 +789,34 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     if (expected && !sameActive(activeOf(accounts), expected)) throw new AccountSwitchError("当前 Codex 账号已变化，请刷新后重试", 409);
     const queries = accounts.map((entry) => ({
       identity: { ...publicAccount(entry), accountTag: accountTag(entry.payload?.accountId) },
-      query: () => expected && entry.account.active ? queryActiveQuota(entry) : queryCodexQuota(entry.payload, entry.account),
+      query: async () => {
+        if (expected && entry.account.active) {
+          // Renewal may rotate the access token. Re-discover and re-check identity
+          // before using it; never query another account under this card.
+          const quota = await queryActiveQuota(entry);
+          const active = activeOf(await discoverCodexAccounts(dshHome));
+          if (!sameActive(active, expected)) throw new AccountSwitchError("当前 Codex 账号已变化，请刷新后重试", 409);
+          return { quota, subscription: await queryCodexSubscription(active.payload) };
+        }
+        const [quota, subscription] = await Promise.all([
+          queryCodexQuota(entry.payload, entry.account).catch(() => failedQuota(genericQuotaError)),
+          queryCodexSubscription(entry.payload),
+        ]);
+        return { quota, subscription };
+      },
     }));
-    queries.push({ identity: { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null }, query: queryGlmQuota });
-    queries.push({ identity: { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null }, query: queryMiniMaxQuota });
+    queries.push({ identity: { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null }, query: async () => ({ quota: await queryGlmQuota() }) });
+    queries.push({ identity: { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null }, query: async () => ({ quota: await queryMiniMaxQuota() }) });
     const results = await Promise.all(queries.map(async ({ query, identity }) => {
       try { return [identity, await query()]; }
       catch (error) {
         if (error instanceof AccountSwitchError) throw error;
-        return [identity, failedQuota(genericQuotaError)];
+        return [identity, { quota: failedQuota(genericQuotaError), ...(identity.providerId === "openai-codex" ? { subscription: { ...subscriptionBase(), status: "error" } } : {}) }];
       }
     }));
     if (expected && !sameActive(activeOf(await discoverCodexAccounts(dshHome)), expected)) throw new AccountSwitchError("当前 Codex 账号已变化，请刷新后重试", 409);
     const queriedAt = Date.now();
-    quotaSnapshot = { version: QUOTA_VERSION, queriedAt, providers: results.map(([identity, quota]) => cacheCard(identity, quota, queriedAt)) };
+    quotaSnapshot = { version: QUOTA_VERSION, queriedAt, providers: results.map(([identity, { quota, subscription }]) => cacheCard(identity, quota, queriedAt, subscription)) };
     await persistQuotas();
   }
 

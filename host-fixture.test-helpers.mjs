@@ -105,11 +105,12 @@ function trustedAuthority({ origin, host }) {
   } catch { return false; }
 }
 
-export function host(t, f, { quotaRequest = async () => assert.fail("unexpected quota request"), refreshTokens = async () => assert.fail("unexpected token refresh"), renewalEnabled = false, credentials = f.store, peer = owner } = {}) {
+export function host(t, f, { quotaRequest = async () => assert.fail("unexpected quota request"), subscriptionRequest = async () => ({ status: 200, text: '{"active_until":null}' }), refreshTokens = async () => assert.fail("unexpected token refresh"), renewalEnabled = false, credentials = f.store, peer = owner } = {}) {
   let route;
   const cleanups = [];
   const logs = [];
   const requests = [];
+  const subscriptionRequests = [];
   const refreshes = [];
   apply({
     get: (name) => ({
@@ -121,13 +122,19 @@ export function host(t, f, { quotaRequest = async () => assert.fail("unexpected 
     webServer: { register: (entry) => { route = entry; } },
     effect: (fn) => { const cleanup = fn(); if (cleanup) cleanups.push(cleanup); },
   }, {
-    quotaRequest(url, options) { requests.push({ url, ...options }); return quotaRequest(url, options); },
+    quotaRequest(url, options) {
+      if (url.startsWith("https://chatgpt.com/backend-api/subscriptions?")) {
+        subscriptionRequests.push({ url, ...options });
+        return subscriptionRequest(url, options);
+      }
+      requests.push({ url, ...options }); return quotaRequest(url, options);
+    },
     refreshTokens(...args) { refreshes.push(args); return refreshTokens(...args); },
     renewalEnabled,
   });
   t.after(() => cleanups.forEach((fn) => fn()));
   return {
-    logs, requests, refreshes,
+    logs, requests, subscriptionRequests, refreshes,
     get auth() { return route.auth; },
     async request(path, { method = "GET", body, headers = {}, socket = {} } = {}) {
       const req = Readable.from(body === undefined ? [] : [typeof body === "string" ? body : JSON.stringify(body)]);

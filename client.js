@@ -237,6 +237,27 @@ window.__ModuleLoader__.load({
 			return `${rel} · ${abs}`;
 		}
 
+		// 权益截止与额度窗口重置是两个不同的时间；始终按浏览器本地时区展示。
+		function formatLocalDateTime(value) {
+			const d = new Date(value);
+			if (!Number.isFinite(d.getTime())) return null;
+			const p2 = (n) => String(n).padStart(2, "0");
+			return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+		}
+
+		function subscriptionText(subscription) {
+			const status = subscription?.status;
+			if (status === "pending" || subscription == null) return "权益有效至：尚未查询";
+			if (status === "error") return "权益有效至：查询失败";
+			if (status !== "ok" && status !== "stale") return "权益有效至：未知";
+			const date = typeof subscription.activeUntil === "string" && subscription.activeUntil
+				? formatLocalDateTime(subscription.activeUntil) : null;
+			const cachedAt = Number.isFinite(subscription.lastSuccessAt) ? formatLocalDateTime(subscription.lastSuccessAt) : null;
+			const staleWarning = subscription.reason === "unavailable" ? "本次未返回到期时间，旧数据可能过期" : subscription.reason === "error" ? "本次查询失败，旧数据可能过期" : "数据可能过期";
+			const staleNote = status === "stale" ? ` · ${staleWarning}，${cachedAt ? `上次查询于 ${cachedAt}` : "上次查询时间未知"}` : "";
+			return `权益有效至：${date ? `${date}（本地时间）` : "未知"}${staleNote}`;
+		}
+
 		function QuotaWindow({ w }) {
 			const pct = typeof w.usedPercent === "number" ? Math.max(0, Math.min(100, w.usedPercent)) : null;
 			const reset = humanizeReset(w.resetAfterSeconds ?? null, w.resetAt ?? null);
@@ -270,6 +291,8 @@ window.__ModuleLoader__.load({
 						}, switching === p.id ? "切换中…" : "切换使用") : null),
 				account ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
 					account.label) : null,
+				p.providerId === "openai-codex" ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere", fontVariantNumeric: "tabular-nums" } },
+					subscriptionText(p.subscription)) : null,
 				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
 				stale && Number.isFinite(p.staleAt) ? e("div", { style: { ...css.muted, marginTop: 6 } },
 					`上次成功于 ${new Date(p.staleAt).toLocaleString("zh-CN", { hour12: false })}`) : null,
@@ -527,7 +550,7 @@ window.__ModuleLoader__.load({
 						style: disabled ? { ...css.button, ...css.buttonDisabled } : css.button,
 						disabled,
 						onClick: queryOnClick,
-					}, state.busy ? "查询中…（几秒）" : "查询额度")),
+					}, state.busy ? "查询中…（几秒）" : "查询额度与权益")),
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.error === null ? null : e("div", { role: "alert", style: css.error }, state.error),
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),

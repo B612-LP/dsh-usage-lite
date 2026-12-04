@@ -114,7 +114,7 @@ test('mount never renews; only an old snapshot triggers the read-only refresh', 
 
 test('manual query sends exactly one guarded write only for an allowed and identified active Codex account', async () => {
   const app = setup({ fetch: async () => response({ ...snapshot, message: '当前账号续期成功。' }) });
-  assert.equal(text(query(app)), '查询额度');
+  assert.equal(text(query(app)), '查询额度与权益');
   await query(app).props.onClick();
   assert.deepEqual(paths(app), [renew]);
   const { options } = app.calls[0];
