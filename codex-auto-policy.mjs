@@ -8,18 +8,25 @@ const PRO_LITE = "prolite";
 
 // Read raw durations, never formatted labels or estimated reset times. `complete`
 // is the parser's assertion that no malformed provider windows were omitted.
-function openWindows(quota, plan) {
+function openWindows(quota, plan, { exhaustedPlusSource = false } = {}) {
   if ((plan !== PLUS && plan !== PRO_LITE) || quota?.plan !== plan
-      || quota.status !== "ok" || quota.complete !== true || quota.allowed !== true
-      || quota.limitReached !== false || !Array.isArray(quota.windows)) return null;
+      || quota.status !== "ok" || quota.complete !== true || !Array.isArray(quota.windows)) return null;
+  // Only the active Plus may be exhausted; flags must still be a coherent pair.
+  // An open pair at 100 is accepted because provider percentages may be rounded.
+  const open = quota.allowed === true && quota.limitReached === false;
+  const exhausted = exhaustedPlusSource && plan === PLUS
+    && quota.allowed === false && quota.limitReached === true;
+  if (!open && !exhausted) return null;
   const windows = new Map();
   for (const window of quota.windows) {
     const { windowSeconds: seconds, usedPercent: percent } = window ?? {};
+    const permittedExhaustion = exhaustedPlusSource && plan === PLUS && seconds === FIVE_HOURS && percent === 100;
     if (!Number.isSafeInteger(seconds) || seconds <= 0 || windows.has(seconds)
-        || !Number.isFinite(percent) || percent < 0 || percent >= 100) return null;
+        || !Number.isFinite(percent) || percent < 0 || (percent >= 100 && !permittedExhaustion)) return null;
     windows.set(seconds, percent);
   }
   if (!windows.has(SEVEN_DAYS) || (plan === PLUS && !windows.has(FIVE_HOURS))) return null;
+  if (exhausted && windows.get(FIVE_HOURS) !== 100) return null;
   return windows;
 }
 
@@ -30,7 +37,7 @@ export function codexAutoTargetEligible(quota, plan) {
 
 function activeDecision(quota) {
   const plan = quota?.plan;
-  const windows = openWindows(quota, plan);
+  const windows = openWindows(quota, plan, { exhaustedPlusSource: true });
   if (!windows) return "active-unavailable";
   if (plan === PRO_LITE) return "recovery";
   return windows.get(FIVE_HOURS) >= SWITCH_AT ? "threshold" : "unchanged";

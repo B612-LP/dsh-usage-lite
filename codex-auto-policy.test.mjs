@@ -42,6 +42,33 @@ test("only the exact Plus 5h window triggers at 90%, while the source is still o
   assert.deepEqual(pick(roundedExtra, [target]), noSwitch("unchanged"));
 });
 
+test("only a complete active Plus 5h exhaustion allows coherent blocked provider flags", () => {
+  const target = acct("available", plus());
+  for (const active of [plus(100), plus(100, 20, { allowed: false, limitReached: true })]) {
+    assert.equal(codexAutoIntent(active), "threshold");
+    assert.deepEqual(pick(active, [target]), { target, reason: "threshold" });
+    assert.equal(codexAutoTargetEligible(active, "plus"), false);
+  }
+  for (const active of [
+    plus(99.9, 20, { allowed: false, limitReached: true }),
+    plus(100, 20, { allowed: false, limitReached: false }),
+    plus(100, 20, { allowed: true, limitReached: true }),
+    plus(100, 20, { allowed: undefined, limitReached: true }),
+    plus(100, 20, { allowed: false, limitReached: undefined }),
+    plus(100, 20, { allowed: "false", limitReached: true }),
+    plus(100, 20, { complete: false, allowed: false, limitReached: true }),
+    plus(100, 20, { status: "error", allowed: false, limitReached: true }),
+    plus(100, 100, { allowed: false, limitReached: true }),
+    plus(101, 20, { allowed: false, limitReached: true }),
+    plus(100, 20, { windows: [five(100)], allowed: false, limitReached: true }),
+    plus(100, 20, { windows: [five(100), five(100), week(20)], allowed: false, limitReached: true }),
+    quota("prolite", [five(100), week(20)], { allowed: false, limitReached: true }),
+  ]) {
+    assert.equal(codexAutoIntent(active), null);
+    assert.deepEqual(pick(active, [target]), noSwitch("active-unavailable"));
+  }
+});
+
 test("threshold prefers another eligible Plus in allowlist order, then Pro Lite in allowlist order", () => {
   const active = plus(90);
   const excludedCurrent = acct("current", plus());
@@ -80,7 +107,6 @@ test("source failures, unsupported plans, hard limits, and missing identity neve
     plus(95, 20, { complete: false }),
     plus(95, 20, { allowed: false }),
     plus(95, 20, { limitReached: true }),
-    plus(100),
     plus(95, 100),
     proLite(100),
     proLite(30, { allowed: false }),

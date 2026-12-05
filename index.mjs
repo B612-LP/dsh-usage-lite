@@ -230,9 +230,11 @@ export async function discoverCodexAccounts(dshHome) {
 // ── 插件本体 ────────────────────────────────────────────────────────────────
 
 const CODEX_CLIENT_VERSION = "0.163.0";
+// The models endpoint filters its catalog by client version; old versions omit newer models.
+const CODEX_CATALOG_CLIENT_VERSION = "0.210.0";
 
-function codexAuthHeaders({ access, accountId }) {
-  return [`User-Agent: codex_cli_rs/${CODEX_CLIENT_VERSION}`, `Authorization: Bearer ${access}`, `chatgpt-account-id: ${accountId}`, "originator: pi"];
+function codexAuthHeaders({ access, accountId }, clientVersion = CODEX_CLIENT_VERSION) {
+  return [`User-Agent: codex_cli_rs/${clientVersion}`, `Authorization: Bearer ${access}`, `chatgpt-account-id: ${accountId}`, "originator: pi"];
 }
 
 function scheduleCodexAuto(callback) {
@@ -572,9 +574,9 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     if (!payload?.access || !payload?.accountId || accessExpired(payload)) return null;
     const claimed = tokenAccountId(payload.access);
     if (claimed !== undefined && claimed !== payload.accountId) return null;
-    const url = `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CLIENT_VERSION}`;
+    const url = `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CATALOG_CLIENT_VERSION}`;
     try {
-      const { status, text } = await quotaRequest(url, { proxy: codexProxy(), headers: codexAuthHeaders(payload) });
+      const { status, text } = await quotaRequest(url, { proxy: codexProxy(), headers: codexAuthHeaders(payload, CODEX_CATALOG_CLIENT_VERSION) });
       if (status !== 200) return null;
       const json = JSON.parse(text);
       if (!Array.isArray(json?.models)) return null;

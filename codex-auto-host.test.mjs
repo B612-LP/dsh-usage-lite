@@ -172,8 +172,57 @@ test("fresh 5-hour threshold is inclusive at 90; a Plus target wins over an earl
   assert.equal((await f.store.read()).payload.accountId, "b");
   assert.ok(quotaAccounts(h).includes("a") && quotaAccounts(h).includes("b"));
   assert.ok(catalogAccounts(h).includes("b"));
+  const catalogRequest = h.requests.find(({ url }) => url.startsWith(modelsUrl));
+  assert.equal(catalogRequest.url, `${modelsUrl}0.210.0`);
+  assert.ok(catalogRequest.headers.includes("User-Agent: codex_cli_rs/0.210.0"));
   assert.ok(!h.requests.some((request) => accountOf(request) === "omitted"), "never query accounts outside the roster");
   assert.equal(h.refreshes.length, 0);
+});
+
+test("fresh 89 to exhausted 100 switches only after source and target are each revalidated", async (t) => {
+  const { f, quota, open } = await accounts(t);
+  const h = open();
+  await h.get(true);
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(89);
+  h.requests.length = 0;
+  await h.tick();
+  assert.deepEqual(quotaAccounts(h), ["a"]);
+  assert.equal(f.store.writes, 0);
+  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
+  h.requests.length = 0;
+  await h.tick();
+  assert.equal(quotaAccounts(h).filter((account) => account === "a").length, 2);
+  assert.equal(quotaAccounts(h).filter((account) => account === "b").length, 2);
+  assert.deepEqual(catalogAccounts(h), ["b"]);
+  assert.equal(activeId(await h.get()), ids.beta);
+  assert.equal(f.store.writes, 1);
+  assert.equal((await f.store.read()).payload.accountId, "b");
+});
+
+test("exhausted source must still be valid on the second fresh check before commit", async (t) => {
+  for (const [name, secondReply] of [
+    ["recovered", plus(89)],
+    ["contradictory flags", plus(100, 14, { allowed: false, limit_reached: false })],
+    ["missing weekly window", plus(100, 14, { allowed: false, limit_reached: true, secondary_window: null })],
+    ["429", { ...plus(100), status: 429 }],
+  ]) await t.test(name, async (t) => {
+    const { f, quota, open, intercept } = await accounts(t);
+    const h = open();
+    await h.get(true);
+    await enable(h, ["alpha", "beta"]);
+    quota.a = plus(100, 14, { allowed: false, limit_reached: true });
+    let sourceChecks = 0;
+    intercept((url, account) => {
+      if (url === quotaUrl && account === "a" && ++sourceChecks === 2) quota.a = secondReply;
+    });
+    h.requests.length = 0;
+    await h.tick();
+    assert.equal(sourceChecks, 2);
+    assert.equal(quotaAccounts(h).filter((account) => account === "b").length, 2);
+    assert.equal(f.store.writes, 0);
+    assert.equal(activeId(await h.get()), ids.alpha);
+  });
 });
 
 test("failed fresh Plus eligibility falls back to Pro Lite, which returns only when Plus recovers", async (t) => {
@@ -224,10 +273,10 @@ test("fresh free, unknown, incomplete, and blocked target quotas cannot use a ca
       assert.equal(f.store.writes, 0);
     });
   }
-  quota.a = plus(100);
-  quota.b = plus(4);
+  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
+  quota.b = plus(100, 14, { allowed: false, limit_reached: true });
   await h.tick();
-  assert.equal(await f.live(), before, "fully exhausted active Plus is not a preventive-switch trigger");
+  assert.equal(await f.live(), before, "an exhausted Plus is never an eligible destination");
   assert.equal(f.store.writes, 0);
 });
 
