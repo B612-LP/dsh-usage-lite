@@ -39,9 +39,47 @@ export function codexModelsForHost(ctx) {
   return [...models].sort();
 }
 
-export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, trySwitch }) {
+// Diagnostic objects contain only allowlisted values; neither account labels nor
+// raw provider responses/errors are sent to the callback. Account pseudonyms are
+// the first 12 hex digits of the existing account identity hash.
+export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, trySwitch, onDiagnostic }) {
   const store = createCodexAutoStore(statePath);
   const viewKey = randomBytes(32);
+  const accountRef = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag) ? tag.slice(0, 12) : undefined;
+  const emit = (event) => {
+    try { Promise.resolve(onDiagnostic?.(event)).catch(() => {}); } catch { /* Diagnostics never affect decisions. */ }
+  };
+  const quotaEvent = (quota, id, phase) => ({
+    type: "quota", account: accountRef(id), phase,
+    status: quota == null ? "unavailable" : quota.unauthorized === true ? "unauthorized" : quota.status === "ok" ? "ok" : quota.status === "error" ? "error" : "other",
+    plan: quota?.plan === "plus" || quota?.plan === "prolite" ? quota.plan : quota?.plan == null ? "unknown" : "other",
+    complete: typeof quota?.complete === "boolean" ? quota.complete : null,
+    allowed: typeof quota?.allowed === "boolean" ? quota.allowed : null,
+    limitReached: typeof quota?.limitReached === "boolean" ? quota.limitReached : null,
+    windows: Array.isArray(quota?.windows) ? quota.windows.slice(0, 4).flatMap((window) =>
+      Number.isSafeInteger(window?.windowSeconds) && window.windowSeconds > 0 && window.windowSeconds <= 31536000
+        && Number.isFinite(window?.usedPercent) && window.usedPercent >= 0 && window.usedPercent <= 100
+        ? [{ windowSeconds: window.windowSeconds, usedPercent: window.usedPercent }] : []) : [],
+  });
+  // Explain the same checks as policy without participating in the decision.
+  const quotaReason = (quota, plan) => {
+    if (quota?.unauthorized === true) return "quota-unauthorized";
+    if (!quota || quota.status !== "ok") return "quota-unavailable";
+    if (quota.plan !== plan) return "plan-mismatch";
+    if (quota.complete !== true || !Array.isArray(quota.windows)) return "incomplete";
+    if (quota.allowed !== true || quota.limitReached !== false) return "blocked";
+    const seen = new Set();
+    for (const window of quota.windows) {
+      const seconds = window?.windowSeconds, percent = window?.usedPercent;
+      if (!Number.isSafeInteger(seconds) || seconds <= 0 || seen.has(seconds)
+          || !Number.isFinite(percent) || percent < 0) return "invalid-windows";
+      if (percent >= 100) return "exhausted";
+      seen.add(seconds);
+    }
+    if (!seen.has(604800) || (plan === "plus" && !seen.has(18000))) return "missing-window";
+    if (quota.windows.some((window) => window.windowSeconds === 18000 && window.usedPercent >= 90)) return "threshold";
+    return "quota-unavailable";
+  };
   const rosterTagFor = (entries) => createHmac("sha256", viewKey)
     .update(JSON.stringify(entries.filter(reviewable).map((entry) => [entry.id, tagOf(entry)]).sort())).digest("hex");
   let disposed = false;
@@ -72,12 +110,19 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       lastSwitch: state.lastSwitch };
   }
 
-  async function fresh(entry) {
+  async function fresh(entry, phase) {
     try {
       const quota = await queryQuota(entry.payload, entry.account);
       observeQuota(entry, quota);
+      if (phase) { try { emit(quotaEvent(quota, tagOf(entry), phase)); } catch {} }
       return quota;
-    } catch { return null; }
+    } catch {
+      if (phase) {
+        emit({ type: "error", phase, category: "quota-query", account: accountRef(tagOf(entry)) });
+        emit(quotaEvent(null, tagOf(entry), phase));
+      }
+      return null;
+    }
   }
 
   async function configure({ operation, accountIds, rosterTag }) {
@@ -131,19 +176,44 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const entries = await accounts();
     const active = entries.find((entry) => entry.account.active);
     const member = state.roster.find((authorized) => matches(active, authorized));
-    if (!member) return setNote(state, NOT_ENROLLED);
-    const currentQuota = await fresh(active);
+    if (!member) { setNote(state, NOT_ENROLLED); return "not-enrolled"; }
+    const currentQuota = await fresh(active, "active");
     assertOn(state);
     const intent = currentQuota?.plan === member.plan ? codexAutoIntent(currentQuota) : null;
-    if (!intent) return setNote(state, codexAutoTargetEligible(currentQuota, member.plan) && member.plan === "plus" ? HOLD : CHECK_FAILED);
+    if (!intent) {
+      const hold = codexAutoTargetEligible(currentQuota, member.plan) && member.plan === "plus";
+      setNote(state, hold ? HOLD : CHECK_FAILED);
+      return hold ? "hold" : "current-unavailable";
+    }
     const wanted = models();
-    if (!wanted?.length) return setNote(state, NO_MODELS);
+    if (!wanted?.length) { setNote(state, NO_MODELS); return "no-models"; }
+    for (const { id, plan, tag } of state.roster) {
+      if (id === active.id) continue;
+      if (intent !== "threshold" && plan !== "plus") {
+        emit({ type: "candidate-excluded", account: accountRef(tag), reason: "recovery-requires-plus" });
+      }
+    }
     const enrolled = state.roster.filter(({ id, plan }) => id !== active.id && (intent === "threshold" || plan === "plus"));
     const results = await Promise.all(enrolled.map(async (authorized) => {
       const entry = entries.find((candidate) => matches(candidate, authorized));
-      if (!entry || !entry.payload?.access || accessExpired(entry.payload, Date.now() + 10 * 60 * 1000)) return null;
-      const quota = await fresh(entry);
-      return codexAutoTargetEligible(quota, authorized.plan) ? { id: entry.id, quota, authorized, entry } : null;
+      if (!entry) {
+        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "identity-mismatch" });
+        return null;
+      }
+      if (!entry.payload?.access) {
+        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "missing-access" });
+        return null;
+      }
+      if (accessExpired(entry.payload, Date.now() + 10 * 60 * 1000)) {
+        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "access-expired" });
+        return null;
+      }
+      const quota = await fresh(entry, "candidate");
+      if (codexAutoTargetEligible(quota, authorized.plan)) return { id: entry.id, quota, authorized, entry };
+      let reason = "quota-unavailable";
+      try { reason = quotaReason(quota, authorized.plan); } catch {}
+      emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason });
+      return null;
     }));
     const candidates = results.filter(Boolean);
     while (candidates.length) {
@@ -155,18 +225,35 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       let validatedAt;
       let sourceAccess;
       let sourceExpires;
+      const ref = accountRef(authorized.tag);
+      emit({ type: "switch-attempt", account: ref, intent });
       try {
         const result = await trySwitch({ id: target.id, expectedActiveId: active.id, expectedActiveAccountTag: member.tag,
           expectedTargetAccountTag: authorized.tag, allowRefresh: false,
           validateTarget: async (targetPayload, quota) => {
             assertOn(state);
-            if (!codexAutoTargetEligible(quota, authorized.plan)) fail(NO_TARGET);
+            try { emit(quotaEvent(quota, authorized.tag, "validate-target")); } catch {}
+            if (!codexAutoTargetEligible(quota, authorized.plan)) {
+              let reason = "quota-unavailable";
+              try { reason = quotaReason(quota, authorized.plan); } catch {}
+              emit({ type: "candidate-excluded", account: ref, phase: "validate-target", reason });
+              fail(NO_TARGET);
+            }
             const startedAt = Date.now();
             const source = oauthPayload(await credentials().readRecord(CODEX_KEY));
-            if (accountTag(source?.accountId) !== member.tag) fail("当前账号已变化，未切换");
-            const [catalog, sourceQuota] = await Promise.all([queryCatalog(targetPayload), fresh({ ...active, payload: source })]);
-            if (!Array.isArray(catalog) || !wanted.every((model) => catalog.includes(model))) fail(NO_TARGET);
-            if (sourceQuota?.plan !== member.plan || codexAutoIntent(sourceQuota) !== intent) fail(CHECK_FAILED);
+            if (accountTag(source?.accountId) !== member.tag) {
+              emit({ type: "candidate-excluded", account: ref, reason: "source-changed" });
+              fail("当前账号已变化，未切换");
+            }
+            const [catalog, sourceQuota] = await Promise.all([queryCatalog(targetPayload), fresh({ ...active, payload: source }, "revalidation")]);
+            if (!Array.isArray(catalog) || !wanted.every((model) => catalog.includes(model))) {
+              emit({ type: "candidate-excluded", account: ref, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
+              fail(NO_TARGET);
+            }
+            if (sourceQuota?.plan !== member.plan || codexAutoIntent(sourceQuota) !== intent) {
+              emit({ type: "candidate-excluded", account: ref, reason: "source-changed" });
+              fail(CHECK_FAILED);
+            }
             assertOn(state);
             validatedAt = startedAt;
             sourceAccess = source.access;
@@ -178,32 +265,52 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
             if (validatedAt === undefined || Date.now() - validatedAt > MODEL_CATALOG_TTL_MS
               || current?.access !== sourceAccess || Number(current.expires) !== sourceExpires || !(sourceExpires > Date.now())
               || accessExpired(current) || !currentModels?.length || !currentModels.every((model) => wanted.includes(model))) {
+              emit({ type: "candidate-excluded", account: ref, phase: "commit", reason: "commit-precondition" });
               fail("模型或登录状态已变化，未切换");
             }
           },
         });
-        if (!result) return; // e.g. a manual operation took precedence
+        if (!result) { emit({ type: "switch-result", account: ref, outcome: "deferred" }); return "deferred"; }
       } catch (error) {
+        emit({ type: "error", phase: "check", account: ref, category: error instanceof AccountSwitchError ? "account-switch" : "unexpected" });
+        emit({ type: "switch-result", account: ref, outcome: "rejected" });
         if (!(error instanceof AccountSwitchError)) throw error;
         continue;
       }
+      // Credential transaction has already committed; report success even if
+      // saving the informational lastSwitch field subsequently fails.
+      emit({ type: "switch-result", account: ref, outcome: "switched" });
       if (!disposed) {
         const latest = requireState();
         // Preserve concurrent disable/resume decisions. The credential transaction
         // already committed, so reporting must never cause a second switch.
         save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
       }
-      return;
+      return "switched";
     }
     setNote(state, NO_TARGET);
+    return "no-target";
   }
 
   function tick() {
-    if (flight || disposed || configuring || !supported()) return flight;
+    if (flight || disposed || configuring) {
+      emit({ type: "check-skipped", reason: flight ? "busy" : disposed ? "disposed" : "configuring" });
+      return flight;
+    }
+    if (!supported()) { emit({ type: "check-skipped", reason: "unsupported" }); return flight; }
     let state;
-    try { state = store.read(); } catch { return; }
-    if (state.mode !== "on") return;
-    flight = run(state).catch(() => {
+    try { state = store.read(); } catch {
+      emit({ type: "error", phase: "check", category: "state-read" });
+      emit({ type: "check-skipped", reason: "state-unreadable" });
+      return;
+    }
+    if (state.mode !== "on") { emit({ type: "check-skipped", reason: state.mode === "paused" ? "mode-paused" : "mode-off" }); return; }
+    emit({ type: "check-start" });
+    flight = run(state).then((outcome) => {
+      emit({ type: "check-end", outcome });
+    }).catch(() => {
+      emit({ type: "error", phase: "check", category: "unexpected" });
+      emit({ type: "check-end", outcome: "failed" });
       if (!disposed) setNote(state, "本轮未能完成检查，请刷新用量面板核对");
     }).finally(() => { flight = null; });
     return flight;

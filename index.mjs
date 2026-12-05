@@ -18,6 +18,7 @@ import { join } from "node:path";
 import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { AccountSwitchError, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
+import { createCodexAutoLogger } from "./codex-auto-log.mjs";
 import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
 import { codexProxy, createQuotaTransport, createTokenRefresher } from "./quota-transport.mjs";
 
@@ -244,7 +245,7 @@ function scheduleCodexAuto(callback) {
 }
 
 export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshTokens = createTokenRefresher(quotaRequest),
-  renewalEnabled, scheduleCodexAutoTick = scheduleCodexAuto } = {}) {
+  renewalEnabled, diagnosticLogger, scheduleCodexAutoTick = scheduleCodexAuto } = {}) {
   const log = (level, message, error) => {
     const line = `[dsh-usage-lite] ${message}${error === void 0 ? "" : `: ${String(error?.stack ?? error)}`}`;
     try {
@@ -898,7 +899,15 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       providers: [...snapshot.providers.filter((p) => p.id !== identity.id), cacheCard(identity, quota, time)] };
   }
 
+  const autoLogger = diagnosticLogger ?? createCodexAutoLogger({ path: join(indexDir, "diagnostics", "codex-auto.log.jsonl") });
+  let lastDiagnosticWarning = 0;
   const auto = createCodexAuto({
+    onDiagnostic: async (event) => {
+      if (!await autoLogger.log(event) && Date.now() - lastDiagnosticWarning >= 300_000) {
+        lastDiagnosticWarning = Date.now();
+        log("warn", "Codex auto diagnostics unavailable; account switching continues");
+      }
+    },
     statePath: join(indexDir, "codex-auto-switch.json"),
     accounts: () => discoverCodexAccounts(dshHome),
     credentials,

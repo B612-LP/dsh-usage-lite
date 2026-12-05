@@ -1,0 +1,102 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createCodexAuto } from "./codex-auto.mjs";
+import { createCodexAutoStore } from "./codex-auto-state.mjs";
+import { accountTag } from "./codex-renewal.mjs";
+import { AccountSwitchError } from "./account-switch.mjs";
+
+const secret = "secret-token-user@example.com-raw-error";
+const quota = (five = 10, overrides = {}) => ({ status: "ok", plan: "plus", complete: true,
+  allowed: true, limitReached: false, windows: [
+    { windowSeconds: 18000, usedPercent: five, detail: secret },
+    { windowSeconds: 604800, usedPercent: 3, detail: secret },
+  ], error: secret, ...overrides });
+
+async function setup(t, overrides = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "auto-diagnostic-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const statePath = join(dir, "state.json");
+  const store = createCodexAutoStore(statePath);
+  const entries = ["source", "target"].map((id, i) => ({ id: `openai-codex:${id}`,
+    account: { active: i === 0, switchable: true, label: `${id}-${secret}` },
+    payload: { type: "oauth", accountId: id, access: secret, refresh: secret, expires: Date.now() + 3600000 } }));
+  store.write(store.read(), { mode: "on", roster: entries.map((entry) => ({ id: entry.id, tag: accountTag(entry.payload.accountId), plan: "plus" })), lastSwitch: null });
+  const events = [];
+  let targetQuota = quota();
+  let switches = 0;
+  const options = { statePath, accounts: async () => entries, supported: () => true,
+    credentials: () => ({ readRecord: async () => ({ kind: "grant", payload: entries[0].payload }) }),
+    models: () => ["model"], queryCatalog: async () => ["model"], observeQuota: () => {},
+    queryQuota: async (payload) => payload.accountId === "source" ? quota(95) : targetQuota,
+    trySwitch: async (opts) => { switches++; await opts.validateTarget(entries[1].payload, targetQuota); opts.beforeCommit(entries[0].payload); return {}; },
+    onDiagnostic: (event) => events.push(event), ...overrides };
+  const auto = createCodexAuto(options);
+  return { auto, events, entries, switches: () => switches, targetQuota: (value) => { targetQuota = value; } };
+}
+
+test("diagnostic callbacks report checks, safe usage, and successful switch without leaking inputs", async (t) => {
+  const { auto, events, switches } = await setup(t);
+  await auto.tick();
+  assert.equal(switches(), 1);
+  assert.deepEqual(events.filter((event) => event.type === "check-start"), [{ type: "check-start" }]);
+  assert.deepEqual(events.at(-1), { type: "check-end", outcome: "switched" });
+  assert.ok(events.some((event) => event.type === "quota" && event.phase === "active" && event.account === accountTag("source").slice(0, 12) && event.windows[0].usedPercent === 95));
+  assert.ok(events.some((event) => event.type === "quota" && event.phase === "validate-target"));
+  assert.ok(events.some((event) => event.type === "switch-result" && event.outcome === "switched" && event.account === accountTag("target").slice(0, 12)));
+  assert.ok(!JSON.stringify(events).includes(secret));
+  assert.ok(!JSON.stringify(events).includes("openai-codex:"));
+});
+
+test("diagnostics explain exclusion without changing the quota policy", async (t) => {
+  const { auto, events, targetQuota, switches } = await setup(t);
+  for (const [value, reason] of [
+    [quota(90), "threshold"], [quota(2, { status: "error", unauthorized: true }), "quota-unauthorized"], [quota(2, { plan: "free" }), "plan-mismatch"],
+    [quota(2, { complete: false }), "incomplete"], [quota(2, { allowed: false }), "blocked"],
+    [quota(2, { windows: [{ windowSeconds: 604800, usedPercent: 100 }] }), "exhausted"],
+    [quota(2, { windows: [] }), "missing-window"], [quota(2, { windows: [{ windowSeconds: 0, usedPercent: 2 }] }), "invalid-windows"],
+  ]) {
+    events.length = 0; targetQuota(value); await auto.tick();
+    assert.ok(events.some((event) => event.type === "candidate-excluded" && event.reason === reason), reason);
+    if (reason === "quota-unauthorized") assert.ok(events.some((event) => event.type === "quota" && event.status === "unauthorized"));
+    assert.deepEqual(events.at(-1), { type: "check-end", outcome: "no-target" });
+  }
+  assert.equal(switches(), 0);
+});
+
+test("query errors, failed switches, and throwing or rejecting diagnostics do not leak or alter decisions", async (t) => {
+  const { auto, events } = await setup(t, { trySwitch: async () => { throw new AccountSwitchError(secret); } });
+  await auto.tick();
+  assert.ok(events.some((event) => event.type === "error" && event.category === "account-switch"));
+  assert.ok(events.some((event) => event.type === "switch-result" && event.outcome === "rejected"));
+  assert.ok(!JSON.stringify(events).includes(secret));
+  for (const callback of [() => { throw Error(secret); }, () => Promise.reject(Error(secret))]) {
+    const next = await setup(t, { onDiagnostic: callback });
+    await next.auto.tick();
+    assert.equal(next.switches(), 1);
+  }
+  const failed = await setup(t, { queryQuota: async () => { throw Error(secret); } });
+  await failed.auto.tick();
+  assert.ok(failed.events.some((event) => event.type === "error" && event.category === "quota-query"));
+  assert.equal(failed.events.at(-1).outcome, "current-unavailable");
+  assert.ok(!JSON.stringify(failed.events).includes(secret));
+});
+
+test("diagnostics distinguish identity, credential expiry, and catalog exclusions", async (t) => {
+  const { auto, entries, events, switches } = await setup(t, { queryCatalog: async () => ["other"] });
+  entries[1].payload.accountId = "replacement";
+  await auto.tick();
+  assert.ok(events.some((event) => event.reason === "identity-mismatch"));
+  entries[1].payload.accountId = "target";
+  entries[1].payload.expires = 1;
+  events.length = 0;
+  await auto.tick();
+  assert.ok(events.some((event) => event.reason === "access-expired"));
+  entries[1].payload.expires = Date.now() + 3600000;
+  events.length = 0;
+  await auto.tick();
+  assert.ok(events.some((event) => event.reason === "model-unavailable" && event.phase === "catalog"));
+  assert.equal(switches(), 1);
+});

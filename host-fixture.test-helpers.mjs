@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { apply } from "./index.mjs";
+import { createCodexAutoLogger } from "./codex-auto-log.mjs";
 
 // All paths and credentials passed to Host are fixture-owned; no subprocess or HTTP server.
 export const key = "llm-pi-ai/openai-codex";
@@ -22,7 +23,11 @@ export function deferred() {
 
 export async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "usage-lite-host-"));
-  t.after(() => rm(home, { recursive: true, force: true }));
+  const diagnosticLoggers = [];
+  t.after(async () => {
+    await Promise.all(diagnosticLoggers.map((logger) => logger.flush()));
+    await rm(home, { recursive: true, force: true });
+  });
   const livePath = join(home, ".credentials.yaml");
   const live = () => readFile(livePath, "utf8");
   const current = async (fields, mode = 0o600, kind = "grant") => {
@@ -94,7 +99,7 @@ export async function fixture(t) {
       return run;
     },
   };
-  return { home, live, livePath, current, snapshot, saved, store };
+  return { home, live, livePath, current, snapshot, saved, store, diagnosticLoggers };
 }
 
 const owner = { principal: { kind: "owner" } };
@@ -122,6 +127,8 @@ export function host(t, f, {
   const requests = [];
   const subscriptionRequests = [];
   const refreshes = [];
+  const diagnosticLogger = createCodexAutoLogger({ path: join(f.home, "usage-lite", "diagnostics", "codex-auto.log.jsonl") });
+  f.diagnosticLoggers.push(diagnosticLogger);
   apply({
     get: (name) => ({
       dshHomePath: (...parts) => join(f.home, ...parts),
@@ -143,6 +150,7 @@ export function host(t, f, {
     },
     refreshTokens(...args) { refreshes.push(args); return refreshTokens(...args); },
     renewalEnabled,
+    diagnosticLogger,
     scheduleCodexAutoTick,
   });
   const dispose = () => cleanups.splice(0).forEach((fn) => fn());
