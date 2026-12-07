@@ -38,6 +38,21 @@ test("strict field, value and nested whitelists prevent leaking arbitrary data",
   assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
 });
 
+test("schedule logging accepts only a bounded timestamp and reason enum", async (t) => {
+  const { file } = await fixture(t);
+  const logger = createCodexAutoLogger({ path: file });
+  assert.equal(await logger.log({ type: "schedule", account: "abcdef123456", nextAt: 1800000000000, reason: "candidate-wait", token: "secret" }), true);
+  assert.equal(await logger.log({ type: "schedule", nextAt: "secret", reason: "secret" }), true);
+  assert.equal(await logger.log({ type: "schedule", nextAt: 1800000000000, reason: "rate-limit-server" }), true);
+  const [planned, invalid, limited] = await entries(file);
+  assert.equal(planned.nextAt, 1800000000000);
+  assert.equal(planned.reason, "candidate-wait");
+  assert.equal(Object.hasOwn(invalid, "nextAt"), false);
+  assert.equal(Object.hasOwn(invalid, "reason"), false);
+  assert.equal(limited.reason, "rate-limit-server");
+  assert.doesNotMatch(await fs.readFile(file, "utf8"), /secret/);
+});
+
 test("401 diagnostics retain only their explicit enum values", async (t) => {
   const { file } = await fixture(t);
   const logger = createCodexAutoLogger({ path: file });

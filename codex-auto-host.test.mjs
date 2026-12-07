@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { accountTag } from "./codex-renewal.mjs";
-import { deferred, fixture, grant, host } from "./host-fixture.test-helpers.mjs";
+import { deferred, fixture, grant, host, jwt } from "./host-fixture.test-helpers.mjs";
 
 const quotaUrl = "https://chatgpt.com/backend-api/wham/usage";
 const modelsUrl = "https://chatgpt.com/backend-api/codex/models?client_version=";
@@ -41,8 +41,13 @@ const quotaAccounts = (h) => h.requests.filter(({ url }) => url === quotaUrl).ma
 const catalogAccounts = (h) => h.requests.filter(({ url }) => url.startsWith(modelsUrl)).map(accountOf);
 
 async function accounts(t) {
+  // Legacy decision tests advance past the scheduler; cadence has dedicated tests.
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  t.after(() => { Date.now = realNow; });
   const f = await fixture(t);
-  const grants = Object.fromEntries(["a", "b", "z", "omitted", "replacement"].map((account) => [account, grant(account)]));
+  const grants = Object.fromEntries(["a", "b", "z", "omitted", "replacement"].map((account) => [account, grant(account, { access: jwt(account, Math.floor(now / 1000) + 7 * 86400), expires: now + 7 * 86400000 })]));
   await f.current(grants.a);
   for (const [label, account] of [["alpha", "a"], ["beta", "b"], ["backup", "z"], ["omitted", "omitted"]]) {
     await f.snapshot(label, grants[account]);
@@ -80,6 +85,7 @@ async function accounts(t) {
     return Object.assign(h, {
       tick({ required = true } = {}) {
         if (required) assert.equal(typeof tick, "function", "Host did not register the controllable poll");
+        now += 31 * 60000;
         return tick?.();
       },
       timerCounts: () => ({ schedules, disposals }),

@@ -58,7 +58,7 @@ test("diagnostics explain exclusion without changing the quota policy", async (t
     [quota(2, { windows: [{ windowSeconds: 604800, usedPercent: 100 }] }), "exhausted"],
     [quota(2, { windows: [] }), "missing-window"], [quota(2, { windows: [{ windowSeconds: 0, usedPercent: 2 }] }), "invalid-windows"],
   ]) {
-    events.length = 0; targetQuota(value); await auto.tick();
+    events.length = 0; targetQuota(value); auto.invalidateSchedule(); await auto.tick();
     assert.ok(events.some((event) => event.type === "candidate-excluded" && event.reason === reason), reason);
     if (reason === "quota-unauthorized") assert.ok(events.some((event) => event.type === "quota" && event.status === "unauthorized"));
     assert.deepEqual(events.at(-1), { type: "check-end", outcome: "no-target" });
@@ -92,11 +92,11 @@ test("diagnostics distinguish identity, credential expiry, and catalog exclusion
   entries[1].payload.accountId = "target";
   entries[1].payload.expires = 1;
   events.length = 0;
-  await auto.tick();
+  auto.invalidateSchedule(); await auto.tick();
   assert.ok(events.some((event) => event.reason === "access-expired"));
   entries[1].payload.expires = Date.now() + 3600000;
   events.length = 0;
-  await auto.tick();
+  auto.invalidateSchedule(); await auto.tick();
   assert.ok(events.some((event) => event.reason === "model-unavailable" && event.phase === "catalog"));
   assert.equal(switches(), 1);
 });

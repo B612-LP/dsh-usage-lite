@@ -3,9 +3,9 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-const TYPES = new Set(["check-start", "check-end", "check-skipped", "quota", "candidate-excluded", "switch-attempt", "switch-result", "error"]);
+const TYPES = new Set(["check-start", "check-end", "check-skipped", "quota", "candidate-excluded", "switch-attempt", "switch-result", "error", "schedule"]);
 const ENUMS = {
-  reason: new Set(["busy", "disposed", "configuring", "unsupported", "state-unreadable", "mode-off", "mode-paused", "not-enrolled", "hold", "current-unavailable", "no-models", "active-account", "recovery-requires-plus", "identity-mismatch", "missing-access", "access-expired", "quota-unavailable", "quota-unauthorized", "plan-mismatch", "incomplete", "blocked", "invalid-windows", "missing-window", "exhausted", "threshold", "catalog-unavailable", "model-unavailable", "source-changed", "state-changed", "commit-precondition", "no-target"]),
+  reason: new Set(["busy", "disposed", "configuring", "unsupported", "state-unreadable", "mode-off", "mode-paused", "not-enrolled", "hold", "current-unavailable", "no-models", "active-account", "recovery-requires-plus", "identity-mismatch", "missing-access", "access-expired", "quota-unavailable", "quota-unauthorized", "plan-mismatch", "incomplete", "blocked", "invalid-windows", "missing-window", "exhausted", "threshold", "catalog-unavailable", "model-unavailable", "source-changed", "state-changed", "commit-precondition", "no-target", "usage", "candidate-wait", "prolite", "auth", "rate_limit", "rate-limit-server", "network", "clock-rollback", "clock-invalid"]),
   phase: new Set(["active", "candidate", "revalidation", "validate-target", "catalog", "commit", "check"]),
   status: new Set(["ok", "error", "unavailable", "unauthorized", "other"]),
   plan: new Set(["plus", "prolite", "other", "unknown"]),
@@ -18,6 +18,7 @@ function safeEvent(event) {
   if (!event || typeof event !== "object" || !TYPES.has(event.type)) return null;
   const record = { at: new Date().toISOString(), type: event.type };
   if (typeof event.account === "string" && /^[a-f0-9]{12}$/.test(event.account)) record.account = event.account;
+  if (event.type === "schedule" && Number.isSafeInteger(event.nextAt) && event.nextAt >= 0 && event.nextAt <= 8640000000000000) record.nextAt = event.nextAt;
   for (const [key, values] of Object.entries(ENUMS)) if (values.has(event[key])) record[key] = event[key];
   for (const key of ["complete", "allowed", "limitReached"]) {
     if (typeof event[key] === "boolean" || event[key] === null) record[key] = event[key];

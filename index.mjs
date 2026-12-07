@@ -504,19 +504,24 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const relogin = account.active
       ? "当前账号登录凭据已过期或失效：可点「查询额度」尝试续期，或到设置 → 模型重新登录"
       : `账号「${account.label}」登录凭据已过期：请切换到此账号并重新登录后再查（额度查询不会刷新令牌）`;
-    if (accountId && accessExpired(payload)) return { ...base, status: "error", expired: true, error: relogin };
+    if (accountId && accessExpired(payload)) return { ...base, status: "error", expired: true, errorKind: "auth", error: relogin };
     if (!access || !accountId) {
       return { ...base, status: "unconfigured", error: "未找到 Codex 登录凭据，请到设置 → 模型登录" };
     }
     const claimed = tokenAccountId(access);
     if (strictIdentity && claimed !== undefined && claimed !== accountId) return { ...base, status: "error", error: "登录凭据与账号不一致，请重新登录" };
-    const { status, text, timedOut } = await quotaRequest("https://chatgpt.com/backend-api/wham/usage", {
-      proxy: codexProxy(), headers: codexAuthHeaders({ access, accountId }),
+    const { status, text, timedOut, errorKind, retryAfterMs } = await quotaRequest("https://chatgpt.com/backend-api/wham/usage", {
+      proxy: codexProxy(), headers: codexAuthHeaders({ access, accountId }), ...(strictIdentity ? { responseMetadata: true } : {}),
     });
-    if (!status) return { ...base, status: "error", error: networkError(timedOut) };
+    const failure = { errorKind: ["rate_limit", "auth", "server", "http", "timeout", "network"].includes(errorKind)
+      ? errorKind : status === 429 ? "rate_limit" : status === 401 || status === 403 ? "auth"
+        : status >= 500 ? "server" : status ? "http" : timedOut ? "timeout" : "network",
+      ...(status === 429 && Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? { retryAfterMs } : {}) };
+    if (!status) return { ...base, ...failure, status: "error", error: networkError(timedOut) };
     if (status === 401 || status === 403) {
       return {
         ...base,
+        ...failure,
         status: "error",
         ...(status === 401 ? { unauthorized: true } : {}),
         error: status === 401
@@ -526,10 +531,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     }
     let json;
     try { json = JSON.parse(text); } catch {
-      return { ...base, status: "error", error: `HTTP ${status}，响应不是 JSON（多半被代理/Cloudflare 拦截）` };
+      return { ...base, ...failure, status: "error", error: `HTTP ${status}，响应不是 JSON（多半被代理/Cloudflare 拦截）` };
     }
     if (status !== 200 || !json?.rate_limit || typeof json.rate_limit !== "object" || Array.isArray(json.rate_limit)) {
-      return { ...base, status: "error", error: `HTTP ${status}：额度接口查询失败` };
+      return { ...base, ...failure, status: "error", error: `HTTP ${status}：额度接口查询失败` };
     }
     const rl = json.rate_limit;
     const windows = [];
@@ -814,7 +819,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   }
 
   function cacheCard(identity, result, time, subscription) {
-    const { expired, unauthorized, ...safe } = result;
+    const { expired, unauthorized, errorKind, retryAfterMs, ...safe } = result;
     const previous = cachedQuota(quotaSnapshot, identity.id, identity.accountTag);
     let card;
     if (safe.status === "ok") card = { ...identity, ...safe, lastSuccessAt: time };
@@ -881,16 +886,17 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     res.end(JSON.stringify(payload));
   }
 
-  async function quotasRoute(res, force) {
+  async function quotasRoute(res, force, userRefresh = false) {
     await ensureQuotas();
     if (force) await runReadOnlyRefresh();
+    if (userRefresh) auto.invalidateSchedule();
     return jsonRoute(res, 200, { ok: true, ...await currentQuotaSnapshot() });
   }
 
   let switchingAccount = false;
 
-  const runSwitch = (body) => switchCodexAccount({ dshHome, ...body, discover: discoverCodexAccounts,
-    queryQuota: queryCodexQuota, credentials: credentials(), refreshTokens, journal });
+  const runSwitch = (body, queryQuota = queryCodexQuota) => switchCodexAccount({ dshHome, ...body, discover: discoverCodexAccounts,
+    queryQuota, credentials: credentials(), refreshTokens, journal });
 
   function updateCodexCard(identity, quota, updateQueriedAt = false) {
     const time = Date.now();
@@ -921,7 +927,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       if (switchingAccount || manualFlight) return null;
       switchingAccount = true;
       try {
-        const result = await runSwitch(body);
+        const result = await runSwitch(body, async (payload, account) => {
+          const quota = await queryCodexQuota(payload, account, { strictIdentity: true });
+          auto.recordSwitchQuota(payload, quota);
+          return quota;
+        });
         // The selected target's result might not be the one from the first pass.
         await quotaRefresh;
         updateCodexCard({ id: result.id, accountTag: accountTag(result.accountId) }, result.quota);
@@ -1028,6 +1038,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       manualFlight = { expected, promise };
     }
     await manualFlight.promise;
+    auto.invalidateSchedule();
     const snapshot = await currentQuotaSnapshot();
     if (snapshot.activeAccountTag !== expected.expectedActiveAccountTag
       || snapshot.providers.find((provider) => provider.account?.active)?.id !== expected.expectedActiveId) {
@@ -1102,7 +1113,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
           authorizeOwner(req, peer);
           if (key === "GET /quotas") return await quotasRoute(res, url.searchParams.get("refresh") === "1");
           if (key === "GET /quotas/renewal-status") return jsonRoute(res, 200, { ok: true, renewing });
-          if (key === "POST /quotas/refresh") return await quotasRoute(res, true);
+          if (key === "POST /quotas/refresh") return await quotasRoute(res, true, true);
           if (key === "POST /quotas/renew") return await manualQuotaRoute(req, res);
           if (key === "POST /accounts/auto-switch") return await codexAutoRoute(req, res);
           return await accountSwitchRoute(req, res);

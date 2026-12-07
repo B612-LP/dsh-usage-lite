@@ -4,6 +4,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
 import { codexAutoIntent, codexAutoTargetEligible, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
+import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
 
 const fail = (text, status = 409) => { throw new AccountSwitchError(text, status); };
@@ -86,6 +87,32 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   let configuring = false;
   let flight = null;
   let note = null;
+  const schedule = createCodexAutoSchedule();
+  let generation = 0;
+  let knownRevision = null;
+  let activeTag = null;
+  let activeFailed = false;
+  let flightGeneration = null;
+  function recordSwitchQuota(payload, quota) {
+    if (flightGeneration === null) return;
+    recordSchedule(accountTag(payload?.accountId), quota, "candidate", flightGeneration);
+  }
+  function invalidateSchedule() {
+    generation++;
+    schedule.invalidate();
+    activeFailed = false;
+  }
+  function recordSchedule(tag, quota, role, expectedGeneration) {
+    if (disposed || !tag) return;
+    // Invalidation discards obsolete samples, but never discards an in-flight
+    // server-imposed Retry-After for the same account identity.
+    if (generation !== expectedGeneration) {
+      schedule.recordThrottle(tag, quota);
+      return;
+    }
+    const { nextAt, reason } = schedule.record(tag, quota, Date.now(), { role });
+    emit({ type: "schedule", account: accountRef(tag), nextAt, reason });
+  }
 
   function requireState() {
     try { return store.read(); }
@@ -129,6 +156,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     if (disposed || !supported()) fail(UNSUPPORTED, 503);
     if (configuring) fail("正在验证自动换号名单，请稍候", 409);
     configuring = true;
+    invalidateSchedule();
     try {
       const current = requireState();
       if (operation === "disable") {
@@ -161,6 +189,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   // Called inside the existing credential lock immediately before a confirmed
   // manual switch. If pausing cannot be saved, do not knowingly leave automation on.
   function pauseForManual() {
+    invalidateSchedule();
     let current;
     try { current = store.read(); }
     catch { return; } // Unreadable state already prevents every automatic commit.
@@ -169,17 +198,16 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
 
   function assertOn(expected) {
     const latest = requireState();
-    if (disposed || configuring || latest.mode !== "on" || latest.revision !== expected.revision) fail("自动换号设置已变化，未切换");
+    if (disposed || configuring || generation !== expected.generation || latest.mode !== "on" || latest.revision !== expected.revision) fail("自动换号设置已变化，未切换");
   }
 
-  async function run(state) {
-    const entries = await accounts();
-    const active = entries.find((entry) => entry.account.active);
-    const member = state.roster.find((authorized) => matches(active, authorized));
-    if (!member) { setNote(state, NOT_ENROLLED); return "not-enrolled"; }
+  async function run(state, entries, active, member, dueCandidates) {
     const currentQuota = await fresh(active, "active");
+    recordSchedule(tagOf(active), currentQuota, "active", state.generation);
     assertOn(state);
+    activeFailed = currentQuota?.status !== "ok";
     const intent = currentQuota?.plan === member.plan ? codexAutoIntent(currentQuota) : null;
+    if (member.plan === "prolite" && !intent) activeFailed = true;
     if (!intent) {
       const hold = codexAutoTargetEligible(currentQuota, member.plan) && member.plan === "plus";
       setNote(state, hold ? HOLD : CHECK_FAILED);
@@ -193,22 +221,27 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         emit({ type: "candidate-excluded", account: accountRef(tag), reason: "recovery-requires-plus" });
       }
     }
-    const enrolled = state.roster.filter(({ id, plan }) => id !== active.id && (intent === "threshold" || plan === "plus"));
+    const enrolled = state.roster.filter(({ id, plan, tag }) => id !== active.id
+      && !schedule.throttled(tag) && (intent === "threshold" || (plan === "plus" && dueCandidates.has(tag))));
     const results = await Promise.all(enrolled.map(async (authorized) => {
       const entry = entries.find((candidate) => matches(candidate, authorized));
       if (!entry) {
+        recordSchedule(authorized.tag, null, "candidate", state.generation);
         emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "identity-mismatch" });
         return null;
       }
       if (!entry.payload?.access) {
+        recordSchedule(authorized.tag, { status: "error", unauthorized: true }, "candidate", state.generation);
         emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "missing-access" });
         return null;
       }
       if (accessExpired(entry.payload, Date.now() + 10 * 60 * 1000)) {
+        recordSchedule(authorized.tag, { status: "error", unauthorized: true }, "candidate", state.generation);
         emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "access-expired" });
         return null;
       }
       const quota = await fresh(entry, "candidate");
+      recordSchedule(authorized.tag, quota, "candidate", state.generation);
       if (codexAutoTargetEligible(quota, authorized.plan)) return { id: entry.id, quota, authorized, entry };
       let reason = "quota-unavailable";
       try { reason = quotaReason(quota, authorized.plan); } catch {}
@@ -233,6 +266,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
           validateTarget: async (targetPayload, quota) => {
             assertOn(state);
             try { emit(quotaEvent(quota, authorized.tag, "validate-target")); } catch {}
+            recordSchedule(authorized.tag, quota, "candidate", state.generation);
             if (!codexAutoTargetEligible(quota, authorized.plan)) {
               let reason = "quota-unavailable";
               try { reason = quotaReason(quota, authorized.plan); } catch {}
@@ -246,6 +280,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
               fail("当前账号已变化，未切换");
             }
             const [catalog, sourceQuota] = await Promise.all([queryCatalog(targetPayload), fresh({ ...active, payload: source }, "revalidation")]);
+            if (sourceQuota?.status !== "ok") {
+              recordSchedule(member.tag, sourceQuota, "active", state.generation);
+              activeFailed = true;
+            }
             if (!Array.isArray(catalog) || !wanted.every((model) => catalog.includes(model))) {
               emit({ type: "candidate-excluded", account: ref, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
               fail(NO_TARGET);
@@ -275,6 +313,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         emit({ type: "error", phase: "check", account: ref, category: error instanceof AccountSwitchError ? "account-switch" : "unexpected" });
         emit({ type: "switch-result", account: ref, outcome: "rejected" });
         if (!(error instanceof AccountSwitchError)) throw error;
+        if (schedule.throttled(member.tag)) break;
         continue;
       }
       // Credential transaction has already committed; report success even if
@@ -284,8 +323,15 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         const latest = requireState();
         // Preserve concurrent disable/resume decisions. The credential transaction
         // already committed, so reporting must never cause a second switch.
-        save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
+        const saved = save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
+        knownRevision = saved?.revision ?? null;
       }
+      // The selected account has changed roles; cached schedules never authorize it.
+      schedule.invalidate(member.tag);
+      if (member.plan === "plus") recordSchedule(member.tag, currentQuota, "candidate", state.generation);
+      schedule.invalidate(authorized.tag);
+      activeTag = authorized.tag;
+      activeFailed = false;
       return "switched";
     }
     setNote(state, NO_TARGET);
@@ -293,28 +339,46 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   }
 
   function tick() {
-    if (flight || disposed || configuring) {
-      emit({ type: "check-skipped", reason: flight ? "busy" : disposed ? "disposed" : "configuring" });
-      return flight;
-    }
-    if (!supported()) { emit({ type: "check-skipped", reason: "unsupported" }); return flight; }
+    if (flight || disposed || configuring || !supported()) return flight;
     let state;
     try { state = store.read(); } catch {
       emit({ type: "error", phase: "check", category: "state-read" });
-      emit({ type: "check-skipped", reason: "state-unreadable" });
       return;
     }
-    if (state.mode !== "on") { emit({ type: "check-skipped", reason: state.mode === "paused" ? "mode-paused" : "mode-off" }); return; }
-    emit({ type: "check-start" });
-    flight = run(state).then((outcome) => {
+    if (state.mode !== "on") return;
+    if (knownRevision !== null && knownRevision !== state.revision) invalidateSchedule();
+    knownRevision = state.revision;
+    state = { ...state, generation };
+    flightGeneration = generation;
+    flight = (async () => {
+      const entries = await accounts();
+      assertOn(state);
+      const active = entries.find((entry) => entry.account.active);
+      const member = state.roster.find((authorized) => matches(active, authorized));
+      const tag = tagOf(active);
+      if (activeTag !== null && activeTag !== tag) {
+        invalidateSchedule();
+        state.generation = generation;
+        flightGeneration = generation;
+      }
+      activeTag = tag ?? null;
+      if (!member) { setNote(state, NOT_ENROLLED); return; }
+      const dueCandidates = new Set(state.roster.filter(({ id, plan, tag: candidateTag }) =>
+        id !== active.id && plan === "plus" && schedule.due(candidateTag)).map(({ tag: candidateTag }) => candidateTag));
+      if (schedule.throttled(member.tag) || (member.plan === "plus" ? !schedule.due(member.tag)
+        : dueCandidates.size === 0 || (activeFailed && !schedule.due(member.tag)))) return;
+      emit({ type: "check-start" });
+      const outcome = await run(state, entries, active, member, dueCandidates);
       emit({ type: "check-end", outcome });
-    }).catch(() => {
+    })().catch(() => {
+      // Expected invalidations make in-flight work obsolete, not a new failure.
+      if (disposed || generation !== state.generation) return;
       emit({ type: "error", phase: "check", category: "unexpected" });
       emit({ type: "check-end", outcome: "failed" });
-      if (!disposed) setNote(state, "本轮未能完成检查，请刷新用量面板核对");
-    }).finally(() => { flight = null; });
+      setNote(state, "本轮未能完成检查，请刷新用量面板核对");
+    }).finally(() => { flight = null; flightGeneration = null; });
     return flight;
   }
 
-  return { view, configure, pauseForManual, tick, stop: () => { disposed = true; } };
+  return { view, configure, pauseForManual, invalidateSchedule, recordSwitchQuota, tick, stop: () => { disposed = true; invalidateSchedule(); } };
 }
