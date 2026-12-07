@@ -113,7 +113,7 @@ export function createCodexAutoSchedule() {
         reason = 'candidate-wait'; state.sample = null;
       } else if (quota.plan === 'plus') {
         const used = five.usedPercent;
-        delay = used <= 30 ? 10 * MINUTE : used < 85 ? 5 * MINUTE : MINUTE;
+        delay = used <= 30 ? 10 * MINUTE : used < 70 ? 5 * MINUTE : used < 85 ? 2 * MINUTE : MINUTE;
         const previous = state.sample;
         if (previous && now > previous.at && now - previous.at <= FALLBACK && used > previous.used
             && (!validTime(five.resetAt) || !validTime(previous.resetAt) || five.resetAt === previous.resetAt)) {

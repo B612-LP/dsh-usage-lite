@@ -13,7 +13,7 @@ const quota = (used, options = {}) => ({
 const record = (s, used, time = NOW, role = 'active') => s.record('a', quota(used), time, { role });
 
 test('base bands include exact boundaries and due follows absolute time', () => {
-  for (const [value, minutes] of [[0, 10], [30, 10], [30.01, 5], [84.99, 5], [85, 1], [85.01, 1], [100, 1]]) {
+  for (const [value, minutes] of [[0, 10], [30, 10], [30.01, 5], [69.99, 5], [70, 2], [70.01, 2], [84.99, 2], [85, 1], [85.01, 1], [100, 1]]) {
     const s = createCodexAutoSchedule();
     assert.equal(s.due('a', NOW), true);
     assert.deepEqual(record(s, value), { nextAt: NOW + minutes * M, reason: 'usage' });
@@ -27,7 +27,9 @@ test('rapid rise advances low-usage check, clamps to a minute and ignores decrea
   let s = createCodexAutoSchedule();
   record(s, 0); assert.equal(record(s, 30, NOW + M).nextAt, NOW + 2 * M);
   s = createCodexAutoSchedule();
-  record(s, 70); assert.equal(record(s, 75, NOW + 5 * M).nextAt, NOW + 10 * M);
+  record(s, 70); assert.equal(record(s, 75, NOW + 5 * M).nextAt, NOW + 7 * M);
+  s = createCodexAutoSchedule();
+  record(s, 70); assert.equal(record(s, 80, NOW + 5 * M).nextAt, NOW + 6.25 * M);
   s = createCodexAutoSchedule();
   record(s, 29); assert.equal(record(s, 10, NOW + M).nextAt, NOW + 11 * M);
   s = createCodexAutoSchedule();
