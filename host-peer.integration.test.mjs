@@ -82,6 +82,8 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
   ctx.provide("sessionQuery", { listSessions: async () => [] });
   ctx.provide("agentDefaultModel", { currentSelection: () => ({ provider: "openai-codex", model: "test-model" }) });
   ctx.provide("agents", { list: () => [] });
+  let registeredTools = 0;
+  ctx.provide("tools", { register: () => { registeredTools++; return () => {}; } });
   await ctx.plugin(WebServer, { host: "127.0.0.1", port: 0, compression: "none" }).await();
   await ctx.plugin(LocalCredentialProvider, { path: credentialsPath, dshHome: profile, watch: false }).await();
   await ctx.plugin(connection, { trustedHosts: [proxyHost] }).await();
@@ -118,6 +120,7 @@ test("usage-lite quotas with the installed Host Peer", { skip, timeout: 15_000 }
     refreshTokens: async () => { refreshTokensCalls++; throw new Error("unexpected token renewal"); },
     renewalEnabled: false,
   }).await();
+  assert.ok(registeredTools > 0, "usage plugin must start and register its tool");
 
   const initialCredentials = await readFile(credentialsPath, "utf8");
   const port = ctx.webServer.port;
