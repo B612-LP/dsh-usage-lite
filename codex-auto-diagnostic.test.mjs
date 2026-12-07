@@ -53,7 +53,8 @@ test("diagnostic callbacks report checks, safe usage, and successful switch with
 test("diagnostics explain exclusion without changing the quota policy", async (t) => {
   const { auto, events, targetQuota, switches } = await setup(t);
   for (const [value, reason] of [
-    [quota(90), "threshold"], [quota(2, { status: "error", unauthorized: true }), "quota-unauthorized"], [quota(2, { plan: "free" }), "plan-mismatch"],
+    [quota(80), "threshold"], [quota(80.001), "threshold"], [quota(90), "threshold"],
+    [quota(2, { status: "error", unauthorized: true }), "quota-unauthorized"], [quota(2, { plan: "free" }), "plan-mismatch"],
     [quota(2, { complete: false }), "incomplete"], [quota(2, { allowed: false }), "blocked"],
     [quota(2, { windows: [{ windowSeconds: 604800, usedPercent: 100 }] }), "exhausted"],
     [quota(2, { windows: [] }), "missing-window"], [quota(2, { windows: [{ windowSeconds: 0, usedPercent: 2 }] }), "invalid-windows"],
@@ -64,6 +65,16 @@ test("diagnostics explain exclusion without changing the quota policy", async (t
     assert.deepEqual(events.at(-1), { type: "check-end", outcome: "no-target" });
   }
   assert.equal(switches(), 0);
+});
+
+test("a target just below 80 remains eligible without a threshold diagnostic", async (t) => {
+  const { auto, events, targetQuota, switches } = await setup(t);
+  targetQuota(quota(79.999));
+  await auto.tick();
+  assert.equal(switches(), 1);
+  assert.ok(!events.some((event) => event.type === "candidate-excluded" && event.reason === "threshold"));
+  assert.deepEqual(events.at(-1), { type: "check-end", outcome: "switched" });
+  assert.ok(!JSON.stringify(events).includes(secret));
 });
 
 test("query errors, failed switches, and throwing or rejecting diagnostics do not leak or alter decisions", async (t) => {

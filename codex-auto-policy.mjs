@@ -2,7 +2,9 @@
 // check, and restrict candidate identities to the user's approved allowlist.
 const FIVE_HOURS = 18_000;
 const SEVEN_DAYS = 604_800;
-const SWITCH_AT = 90;
+export const CODEX_AUTO_PLUS_SWITCH_AT = 80;
+// Preserve the existing optional 5-hour gate for Pro Lite targets.
+export const CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT = 90;
 const PLUS = "plus";
 const PRO_LITE = "prolite";
 
@@ -32,7 +34,8 @@ function openWindows(quota, plan, { exhaustedPlusSource = false } = {}) {
 
 export function codexAutoTargetEligible(quota, plan) {
   const windows = openWindows(quota, plan);
-  return windows !== null && (!windows.has(FIVE_HOURS) || windows.get(FIVE_HOURS) < SWITCH_AT);
+  const limit = plan === PLUS ? CODEX_AUTO_PLUS_SWITCH_AT : CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT;
+  return windows !== null && (!windows.has(FIVE_HOURS) || windows.get(FIVE_HOURS) < limit);
 }
 
 function activeDecision(quota) {
@@ -40,7 +43,7 @@ function activeDecision(quota) {
   const windows = openWindows(quota, plan, { exhaustedPlusSource: true });
   if (!windows) return "active-unavailable";
   if (plan === PRO_LITE) return "recovery";
-  return windows.get(FIVE_HOURS) >= SWITCH_AT ? "threshold" : "unchanged";
+  return windows.get(FIVE_HOURS) >= CODEX_AUTO_PLUS_SWITCH_AT ? "threshold" : "unchanged";
 }
 
 export function codexAutoIntent(activeQuota) {

@@ -155,21 +155,21 @@ test("enabling a roster uses fresh paid plans, and requires at least one Plus", 
   assert.equal(f.store.calls, 0);
 });
 
-test("fresh 5-hour threshold is inclusive at 90; a Plus target wins over an earlier Pro Lite", async (t) => {
+test("fresh 5-hour threshold is inclusive at 80; a Plus target wins over an earlier Pro Lite", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
   const initial = await h.get(true);
   assert.equal(initial.status, 200);
   await enable(h, ["alpha", "backup", "beta"]);
   h.requests.length = 0;
-  quota.a = plus(89.99);
+  quota.a = plus(79.99);
   await h.tick();
   assert.ok(quotaAccounts(h).includes("a"), "use a fresh active result, not the quota card");
   assert.equal(f.store.writes, 0);
   assert.equal(activeId(await h.get()), ids.alpha);
 
   h.requests.length = 0;
-  quota.a = plus(90);
+  quota.a = plus(80);
   await h.tick();
   const switched = await h.get();
   assert.equal(activeId(switched), ids.beta);
@@ -185,12 +185,12 @@ test("fresh 5-hour threshold is inclusive at 90; a Plus target wins over an earl
   assert.equal(h.refreshes.length, 0);
 });
 
-test("fresh 89 to exhausted 100 switches only after source and target are each revalidated", async (t) => {
+test("fresh 79 to exhausted 100 switches only after source and target are each revalidated", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(89);
+  quota.a = plus(79);
   h.requests.length = 0;
   await h.tick();
   assert.deepEqual(quotaAccounts(h), ["a"]);
@@ -208,7 +208,7 @@ test("fresh 89 to exhausted 100 switches only after source and target are each r
 
 test("exhausted source must still be valid on the second fresh check before commit", async (t) => {
   for (const [name, secondReply] of [
-    ["recovered", plus(89)],
+    ["recovered just below threshold", plus(79.999)],
     ["contradictory flags", plus(100, 14, { allowed: false, limit_reached: false })],
     ["missing weekly window", plus(100, 14, { allowed: false, limit_reached: true, secondary_window: null })],
     ["429", { ...plus(100), status: 429 }],
@@ -234,11 +234,11 @@ test("exhausted source must still be valid on the second fresh check before comm
 test("failed fresh Plus eligibility falls back to Pro Lite, which returns only when Plus recovers", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
-  await h.get(true); // The cached target is still below 90 here.
+  await h.get(true); // The cached target is still below 80 here.
   await enable(h, ["alpha", "beta", "backup"]);
   h.requests.length = 0;
   quota.a = plus(99.9);
-  quota.b = plus(91);
+  quota.b = plus(80);
   await h.tick();
   assert.ok(quotaAccounts(h).includes("b"), "fresh candidate quota must override a previously eligible card");
   assert.ok(catalogAccounts(h).includes("z"));
@@ -247,13 +247,31 @@ test("failed fresh Plus eligibility falls back to Pro Lite, which returns only w
 
   await h.tick();
   assert.equal(f.store.writes, 1, "Pro Lite must stay in use while both Plus accounts remain at threshold");
-  quota.b = plus(7);
+  quota.b = plus(79.999);
   h.requests.length = 0;
   await h.tick();
   assert.ok(quotaAccounts(h).includes("z") && quotaAccounts(h).includes("b"));
   assert.ok(catalogAccounts(h).includes("b"));
   assert.equal(activeId(await h.get()), ids.beta);
   assert.equal(f.store.writes, 2);
+});
+
+test("a Plus target crossing 80 on revalidation cannot be committed", async (t) => {
+  const { f, quota, open, intercept } = await accounts(t);
+  const h = open();
+  await h.get(true);
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(80);
+  quota.b = plus(79.999);
+  let targetChecks = 0;
+  intercept((url, account) => {
+    if (url === quotaUrl && account === "b" && ++targetChecks === 2) quota.b = plus(80);
+  });
+  h.requests.length = 0;
+  await h.tick();
+  assert.equal(targetChecks, 2);
+  assert.equal(f.store.writes, 0);
+  assert.equal(activeId(await h.get()), ids.alpha);
 });
 
 test("fresh free, unknown, incomplete, and blocked target quotas cannot use a cached Plus plan", async (t) => {
@@ -286,13 +304,13 @@ test("fresh free, unknown, incomplete, and blocked target quotas cannot use a ca
   assert.equal(f.store.writes, 0);
 });
 
-test("active Plus at 90 cannot trigger if the provider disallows it or returns 429", async (t) => {
+test("active Plus at 80 cannot trigger if the provider disallows it or returns 429", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
-  quota.a = plus(90);
+  quota.a = plus(80);
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  for (const denied of [plus(90, 14, { allowed: false }), { ...plus(90), status: 429 }]) {
+  for (const denied of [plus(80, 14, { allowed: false }), { ...plus(80), status: 429 }]) {
     quota.a = denied;
     h.requests.length = 0;
     await h.tick();

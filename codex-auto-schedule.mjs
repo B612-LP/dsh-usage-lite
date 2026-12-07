@@ -1,5 +1,7 @@
 // In-memory scheduling only. Nothing in this module establishes account eligibility;
 // every attempted switch must still use fresh quota and the existing admission policy.
+import { CODEX_AUTO_PLUS_SWITCH_AT } from './codex-auto-policy.mjs';
+
 const MINUTE = 60_000;
 const FIVE_HOURS = 18_000;
 const WEEK = 604_800;
@@ -89,10 +91,10 @@ export function createCodexAutoSchedule() {
       if (!valid || !week || (quota.plan === 'plus' && !five) || !['plus', 'prolite'].includes(quota.plan)) {
         delay = FALLBACK; reason = 'incomplete'; state.sample = null;
       } else if (role === 'candidate' && quota.plan === 'plus'
-          && (five.usedPercent >= 90 || windows.some((w) => w.usedPercent >= 100)
+          && (five.usedPercent >= CODEX_AUTO_PLUS_SWITCH_AT || windows.some((w) => w.usedPercent >= 100)
             || quota.allowed !== true || quota.limitReached !== false)) {
         const blocking = windows.filter((w) => w.usedPercent >= 100
-          || (w.windowSeconds === FIVE_HOURS && w.usedPercent >= 90));
+          || (w.windowSeconds === FIVE_HOURS && w.usedPercent >= CODEX_AUTO_PLUS_SWITCH_AT));
         const open = quota.allowed === true && quota.limitReached === false;
         const blocked = quota.allowed === false && quota.limitReached === true;
         const exhausted = windows.some((w) => w.usedPercent === 100);
@@ -113,13 +115,13 @@ export function createCodexAutoSchedule() {
         reason = 'candidate-wait'; state.sample = null;
       } else if (quota.plan === 'plus') {
         const used = five.usedPercent;
-        delay = used <= 30 ? 10 * MINUTE : used < 70 ? 5 * MINUTE : used < 85 ? 2 * MINUTE : MINUTE;
+        delay = used <= 30 ? 10 * MINUTE : used < 70 ? 5 * MINUTE : used < 75 ? 2 * MINUTE : MINUTE;
         const previous = state.sample;
         if (previous && now > previous.at && now - previous.at <= FALLBACK && used > previous.used
             && (!validTime(five.resetAt) || !validTime(previous.resetAt) || five.resetAt === previous.resetAt)) {
           const rate = (used - previous.used) / (now - previous.at);
-          // Query halfway to 85% rather than extrapolating right up to the boundary.
-          const predicted = (85 - used) / rate / 2;
+          // Query halfway to 75% rather than extrapolating right up to the boundary.
+          const predicted = (75 - used) / rate / 2;
           if (predicted > 0) delay = Math.min(delay, Math.max(MINUTE, predicted));
         }
         delay = Math.max(MINUTE, Math.floor(delay));

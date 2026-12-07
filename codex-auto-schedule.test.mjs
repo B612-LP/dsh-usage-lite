@@ -13,7 +13,7 @@ const quota = (used, options = {}) => ({
 const record = (s, used, time = NOW, role = 'active') => s.record('a', quota(used), time, { role });
 
 test('base bands include exact boundaries and due follows absolute time', () => {
-  for (const [value, minutes] of [[0, 10], [30, 10], [30.01, 5], [69.99, 5], [70, 2], [70.01, 2], [84.99, 2], [85, 1], [85.01, 1], [100, 1]]) {
+  for (const [value, minutes] of [[0, 10], [29.99, 10], [30, 10], [30.01, 5], [69.99, 5], [70, 2], [70.01, 2], [74.99, 2], [75, 1], [75.01, 1], [80, 1], [100, 1]]) {
     const s = createCodexAutoSchedule();
     assert.equal(s.due('a', NOW), true);
     assert.deepEqual(record(s, value), { nextAt: NOW + minutes * M, reason: 'usage' });
@@ -27,9 +27,15 @@ test('rapid rise advances low-usage check, clamps to a minute and ignores decrea
   let s = createCodexAutoSchedule();
   record(s, 0); assert.equal(record(s, 30, NOW + M).nextAt, NOW + 2 * M);
   s = createCodexAutoSchedule();
-  record(s, 70); assert.equal(record(s, 75, NOW + 5 * M).nextAt, NOW + 7 * M);
+  record(s, 20); assert.equal(record(s, 30, NOW + 2 * M).nextAt, NOW + 6.5 * M);
   s = createCodexAutoSchedule();
-  record(s, 70); assert.equal(record(s, 80, NOW + 5 * M).nextAt, NOW + 6.25 * M);
+  record(s, 70); assert.equal(record(s, 73, NOW + 4 * M).nextAt, NOW + 5 * M + 20_000);
+  s = createCodexAutoSchedule();
+  record(s, 70); assert.equal(record(s, 74, NOW + 5 * M).nextAt, NOW + 6 * M);
+  s = createCodexAutoSchedule();
+  record(s, 70); assert.equal(record(s, 75, NOW + 5 * M).nextAt, NOW + 6 * M);
+  s = createCodexAutoSchedule();
+  record(s, 70); assert.equal(record(s, 80, NOW + 5 * M).nextAt, NOW + 6 * M);
   s = createCodexAutoSchedule();
   record(s, 29); assert.equal(record(s, 10, NOW + M).nextAt, NOW + 11 * M);
   s = createCodexAutoSchedule();
@@ -50,7 +56,19 @@ test('candidates wait independently for all blocking windows, never assume reset
   assert.equal(s.due('a', NOW + 2 * M), true);
   assert.equal(s.due('b', NOW + 2 * M), false);
   assert.equal(s.record('b', b, NOW + 20 * M, { role: 'candidate' }).nextAt, NOW + 50 * M);
-  assert.equal(record(s, 89, NOW, 'candidate').nextAt, NOW + M);
+  assert.equal(record(s, 79.99, NOW, 'candidate').nextAt, NOW + M);
+});
+
+test('candidate five-hour wait starts exactly at 80%, without affecting active accounts', () => {
+  for (const [used, reason, minutes] of [[79.99, 'usage', 1], [80, 'candidate-wait', 120], [80.01, 'candidate-wait', 120]]) {
+    const s = createCodexAutoSchedule();
+    const q = quota(used); q.windows[0].resetAt = NOW + 120 * M;
+    assert.deepEqual(s.record('a', q, NOW, { role: 'candidate' }), { nextAt: NOW + minutes * M, reason });
+    assert.deepEqual(s.record('active', q, NOW, { role: 'active' }), { nextAt: NOW + M, reason: 'usage' });
+  }
+  const s = createCodexAutoSchedule();
+  const q = quota(80); q.windows[0].resetAt = null;
+  assert.deepEqual(s.record('a', q, NOW, { role: 'candidate' }), { nextAt: NOW + 30 * M, reason: 'candidate-wait' });
 });
 
 test('missing, past or implausible resets use low-frequency fallback', () => {

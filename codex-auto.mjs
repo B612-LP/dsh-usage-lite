@@ -2,7 +2,7 @@
 // panel's stale-while-revalidate cache is only for display.
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { codexAutoIntent, codexAutoTargetEligible, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
@@ -79,7 +79,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       seen.add(seconds);
     }
     if (!seen.has(604800) || (plan === "plus" && !seen.has(18000))) return "missing-window";
-    if (quota.windows.some((window) => window.windowSeconds === 18000 && window.usedPercent >= 90)) return "threshold";
+    const limit = plan === "plus" ? CODEX_AUTO_PLUS_SWITCH_AT : CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT;
+    if (quota.windows.some((window) => window.windowSeconds === 18000 && window.usedPercent >= limit)) return "threshold";
     return "quota-unavailable";
   };
   const rosterTagFor = (entries) => createHmac("sha256", viewKey)

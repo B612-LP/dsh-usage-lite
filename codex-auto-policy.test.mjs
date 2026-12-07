@@ -15,14 +15,14 @@ const acct = (id, freshQuota) => ({ id, quota: freshQuota });
 const pick = (activeQuota, candidates, active = { id: "current" }) => pickCodexAutoTarget({ active, activeQuota, candidates });
 const noSwitch = (reason) => ({ target: null, reason });
 
-test("only the exact Plus 5h window triggers at 90%, while the source is still open", () => {
+test("only the exact Plus 5h window triggers at 80%, while the source is still open", () => {
   const target = acct("plus-alternate", plus());
-  for (const percentage of [0, 89.999]) {
+  for (const percentage of [0, 79.999]) {
     const active = plus(percentage, 99.9);
     assert.equal(codexAutoIntent(active), null);
     assert.deepEqual(pick(active, [target]), noSwitch("unchanged"));
   }
-  for (const percentage of [90, 99.9]) {
+  for (const percentage of [80, 80.001, 90, 99.9]) {
     const active = plus(percentage, 90);
     assert.equal(codexAutoIntent(active), "threshold");
     assert.deepEqual(pick(active, [target]), { target, reason: "threshold" });
@@ -37,7 +37,7 @@ test("only the exact Plus 5h window triggers at 90%, while the source is still o
     assert.equal(codexAutoIntent(active), null);
     assert.deepEqual(pick(active, [target]), noSwitch("active-unavailable"));
   }
-  const roundedExtra = plus(85, 40, { windows: [five(85), week(40), { ...five(95), windowSeconds: FIVE_HOURS + 1 }] });
+  const roundedExtra = plus(79.999, 40, { windows: [five(79.999), week(40), { ...five(95), windowSeconds: FIVE_HOURS + 1 }] });
   assert.equal(codexAutoIntent(roundedExtra), null);
   assert.deepEqual(pick(roundedExtra, [target]), noSwitch("unchanged"));
 });
@@ -70,12 +70,12 @@ test("only a complete active Plus 5h exhaustion allows coherent blocked provider
 });
 
 test("threshold prefers another eligible Plus in allowlist order, then Pro Lite in allowlist order", () => {
-  const active = plus(90);
+  const active = plus(80);
   const excludedCurrent = acct("current", plus());
   const firstProLite = acct("pro-lite-a", proLite(90));
   const secondProLite = acct("pro-lite-b", proLite(30));
-  const atThreshold = acct("plus-at-threshold", plus(90));
-  const firstPlus = acct("plus-a", plus(89.999, 99.999));
+  const atThreshold = acct("plus-at-threshold", plus(80));
+  const firstPlus = acct("plus-a", plus(79.999, 99.999));
   const secondPlus = acct("plus-b", plus(0, 0));
   const invalidId = acct(" ", plus());
   assert.deepEqual(pick(active, [null, excludedCurrent, invalidId, firstProLite, secondProLite, atThreshold, firstPlus, secondPlus]),
@@ -87,8 +87,8 @@ test("threshold prefers another eligible Plus in allowlist order, then Pro Lite 
 test("recover from Pro Lite only to an eligible Plus, without preempting a healthy Plus", () => {
   const active = proLite(96);
   const exhaustedPlus = acct("plus-exhausted", plus(5, 100));
-  const unrecoveredPlus = acct("plus-unrecovered", plus(90));
-  const recoveredPlus = acct("plus-recovered", plus(89.9, 99));
+  const unrecoveredPlus = acct("plus-unrecovered", plus(80));
+  const recoveredPlus = acct("plus-recovered", plus(79.999, 99));
   const anotherProLite = acct("prolite-alternate", proLite());
   assert.equal(codexAutoIntent(active), "recovery");
   assert.deepEqual(pick(active, [exhaustedPlus, unrecoveredPlus, anotherProLite]), noSwitch("no-target"));
@@ -144,8 +144,12 @@ test("all applicable windows need numeric headroom; required durations cannot be
   assert.equal(testPlus([...limits, extraWindow]), true);
   assert.equal(testPlus([{ ...week(20), label: "different" }, { ...five(20), label: null }]), true);
   assert.equal(testProLite([week(99.999)]), true);
+  assert.equal(testProLite([week(99), five(80)]), true);
   assert.equal(testProLite([week(99), five(89.999)]), true);
   assert.equal(testProLite([week(99), five(90)]), false);
+  assert.equal(testPlus([five(79.999), week(99.999)]), true);
+  assert.equal(testPlus([five(80), week(0)]), false);
+  assert.equal(testPlus([five(80.001), week(0)]), false);
   for (const windows of [null, {}, [], [limits[0]], [limits[1]], [...limits, limits[0]],
     [limits[0], { ...limits[1], windowSeconds: SEVEN_DAYS - 1 }],
     [limits[0], { ...limits[1], windowSeconds: String(SEVEN_DAYS) }],
@@ -173,7 +177,7 @@ test("all unusable yields no target and never selects a Free or unknown plan", (
     acct("stale-plus", plus(0, 0, { status: "stale" })),
     acct("incomplete-plus", plus(0, 0, { complete: false })),
     acct("limited-plus", plus(0, 0, { limitReached: true })),
-    acct("plus-at-threshold", plus(90, 0)),
+    acct("plus-at-threshold", plus(80, 0)),
     acct("prolite-exhausted", proLite(100)),
     acct("prolite-missing-weekly", quota("prolite", [])),
   ]), noSwitch("no-target"));
