@@ -119,7 +119,7 @@ export function host(t, f, {
   subscriptionRequest = async () => ({ status: 200, text: '{"active_until":null}' }),
   refreshTokens = async () => assert.fail("unexpected token refresh"),
   renewalEnabled = false, credentials = f.store, peer = owner,
-  scheduleCodexAutoTick, agentDefaultModel, agents,
+  scheduleCodexAutoTick, agentDefaultModel, agents, tools,
 } = {}) {
   let route;
   const cleanups = [];
@@ -133,6 +133,7 @@ export function host(t, f, {
     get: (name) => ({
       dshHomePath: (...parts) => join(f.home, ...parts),
       credentials,
+      tools,
       agentDefaultModel,
       agents,
     })[name],

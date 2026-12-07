@@ -50,7 +50,9 @@ function validateCore(next) {
     ids.add(id);
     tags.add(tag);
   }
-  if (mode !== "off" && (entries.length < 2 || !entries.some(({ plan }) => plan === "plus"))) fail("INVALID");
+  // A paused roster may become incomplete after a safe removal; only an active
+  // roster must satisfy the switching prerequisites.
+  if (mode === "on" && (entries.length < 2 || !entries.some(({ plan }) => plan === "plus"))) fail("INVALID");
   if (lastSwitch !== null && (!exactKeys(lastSwitch, ["from", "to", "at"])
       || !textValid(lastSwitch.from) || !textValid(lastSwitch.to)
       || !Number.isSafeInteger(lastSwitch.at) || lastSwitch.at < 0 || lastSwitch.at > 8_640_000_000_000_000)) fail("INVALID");

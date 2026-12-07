@@ -18,13 +18,14 @@ import { join } from "node:path";
 import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { AccountSwitchError, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
+import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
 import { createCodexAutoLogger } from "./codex-auto-log.mjs";
 import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
 import { codexProxy, createQuotaTransport, createTokenRefresher } from "./quota-transport.mjs";
 
 export const name = "dsh-usage-lite";
 
-export const inject = ["webServer", "sessionQuery"]; // Optional host services are fetched at the point of use.
+export const inject = ["webServer", "sessionQuery", "tools"]; // Other optional host services are fetched at the point of use.
 
 const ROUTE_PREFIX = "/usage-lite";
 const INDEX_VERSION = 1;
@@ -941,6 +942,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     },
   });
 
+  ctx.effect(() => registerCodexAutoTool(ctx, {
+    getView: async () => { await ensureQuotas(); return currentQuotaSnapshot(); },
+    configure: async (body) => { await ensureQuotas(); await auto.configure(body); return currentQuotaSnapshot(); },
+  }), "dsh-usage-lite: Codex auto agent tool");
+
   function authorizeOwner(req, peer) {
     const headers = req.headers ?? {};
     const site = headers["sec-fetch-site"];
@@ -982,7 +988,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   const validAutoBody = (body) => (matchesKeys(body, ["operation"]) && ["disable", "resume"].includes(body.operation))
     || (matchesKeys(body, ["operation", "accountIds", "rosterTag"]) && body.operation === "enable" && validTag(body.rosterTag)
       && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= 20
-      && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length);
+      && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length)
+    || (matchesKeys(body, ["operation", "accountId", "expectedRevision"]) && body.operation === "remove"
+      && validId(body.accountId) && (body.expectedRevision === null || typeof body.expectedRevision === "string"))
+    || (matchesKeys(body, ["operation", "accountId", "rosterTag", "expectedRevision"]) && body.operation === "enroll"
+      && validId(body.accountId) && validTag(body.rosterTag) && (body.expectedRevision === null || typeof body.expectedRevision === "string"));
 
   function actionRequestBody(req, validate) {
     return new Promise((resolve, reject) => {

@@ -13,6 +13,7 @@ const reviewable = (entry) => entry?.account.switchable === true && !!tagOf(entr
 const matches = (entry, member) => reviewable(entry) && entry.id === member?.id && tagOf(entry) === member.tag;
 const labelOf = (entry) => entry.account.label.replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 240) || "Codex 账号";
 const isPaidPlan = (plan) => plan === "plus" || plan === "prolite";
+const runnable = (roster) => roster.length >= 2 && roster.some(({ plan }) => plan === "plus");
 const OFF = "自动换号未开启";
 const PAUSED = "已暂停 · 手动恢复后继续";
 const WAIT = "等待后台检查";
@@ -130,7 +131,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const available = !disposed && supported();
     const active = entries.find((entry) => entry.account.active);
     return { supported: available, mode: state.mode, accountIds: state.roster.map(({ id }) => id),
-      rosterTag: rosterTagFor(entries),
+      revision: state.revision, rosterTag: rosterTagFor(entries),
       status: !available ? UNSUPPORTED : state.mode === "paused" ? PAUSED : state.mode === "off" ? OFF
         : !state.roster.some((member) => matches(active, member)) ? NOT_ENROLLED
           : note?.revision === state.revision ? note.text : WAIT,
@@ -152,7 +153,27 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     }
   }
 
-  async function configure({ operation, accountIds, rosterTag }) {
+  async function configure(body) {
+    const exact = (keys) => body && typeof body === "object" && !Array.isArray(body)
+      && Object.keys(body).length === keys.length && keys.every((key) => Object.hasOwn(body, key));
+    const validId = (id) => typeof id === "string" && id.length <= 512 && id.startsWith("openai-codex:")
+      && !!id.slice(13).trim() && !/[\/\\\u0000-\u001f\u007f]/.test(id.slice(13))
+      && ![".", ".."].includes(id.slice(13))
+      && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id.slice(13));
+    const validTag = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag);
+    const validRevision = (revision) => revision === null || (typeof revision === "string"
+      && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(revision));
+    const operation = body?.operation;
+    const valid = (exact(["operation"]) && ["disable", "resume"].includes(operation))
+      || (exact(["operation", "accountIds", "rosterTag"]) && operation === "enable" && validTag(body.rosterTag)
+        && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= 20
+        && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length)
+      || (exact(["operation", "accountId", "expectedRevision"]) && operation === "remove"
+        && validId(body.accountId) && validRevision(body.expectedRevision))
+      || (exact(["operation", "accountId", "rosterTag", "expectedRevision"]) && operation === "enroll"
+        && validId(body.accountId) && validTag(body.rosterTag) && validRevision(body.expectedRevision));
+    if (!valid) fail("无效的账号操作参数，请刷新后重试", 400);
+    const { accountIds, accountId, rosterTag, expectedRevision } = body;
     if (disposed || !supported()) fail(UNSUPPORTED, 503);
     if (configuring) fail("正在验证自动换号名单，请稍候", 409);
     configuring = true;
@@ -165,7 +186,53 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       }
       if (operation === "resume") {
         if (current.mode !== "paused") fail("自动换号当前没有暂停");
-        save(current, { ...current, mode: "on" });
+        if (!runnable(current.roster)) fail("名单至少需要两个账号及一个 Plus，无法恢复", 422);
+        await credentials().modifyRecord(CODEX_KEY, async (record) => {
+          const activeTag = accountTag(oauthPayload(record)?.accountId);
+          const active = (await accounts()).find((entry) => entry.account.active && tagOf(entry) === activeTag);
+          const latest = requireState();
+          if (disposed || latest.revision !== current.revision) fail("自动换号名单已变化，请刷新后重试");
+          if (!activeTag || !latest.roster.some((member) => matches(active, member))) fail("当前账号不在自动换号名单中，无法恢复", 422);
+          save(latest, { ...latest, mode: "on" });
+          return undefined;
+        });
+        return;
+      }
+      if (operation === "enroll" || operation === "remove") {
+        if (current.revision !== expectedRevision) fail("自动换号名单已变化，请刷新后重试");
+        if (operation === "remove") {
+          const member = current.roster.find(({ id }) => id === accountId);
+          if (!member) fail("该账号不在自动换号名单中", 404);
+          // Share the credential transaction lock with both manual and automatic
+          // switches. Invalidating alone cannot stop a switch already past its
+          // beforeCommit callback but not yet durably committed.
+          await credentials().modifyRecord(CODEX_KEY, async (record) => {
+            const activeTag = accountTag(oauthPayload(record)?.accountId);
+            const active = (await accounts()).find((entry) => entry.account.active && tagOf(entry) === activeTag);
+            const latest = requireState();
+            if (disposed || latest.revision !== current.revision) fail("自动换号名单已变化，请刷新后重试");
+            const roster = latest.roster.filter(({ id }) => id !== accountId);
+            const mode = latest.mode === "on" && (!activeTag || !roster.some((member) => matches(active, member)) || !runnable(roster)) ? "paused" : latest.mode;
+            save(latest, { ...latest, mode, roster });
+            return undefined;
+          });
+          return;
+        }
+        if (current.roster.some(({ id }) => id === accountId)) fail("该账号已在自动换号名单中", 409);
+        if (current.roster.length >= 20) fail("自动换号名单已满", 422);
+        const discovered = await accounts();
+        if (rosterTag !== rosterTagFor(discovered)) fail("可选账号已变化，请重新核对名单");
+        const entry = discovered.find(({ id }) => id === accountId);
+        if (!reviewable(entry)) fail("请选择已保存且可切换的 Codex 账号", 422);
+        const tag = tagOf(entry);
+        if (current.roster.some((member) => member.tag === tag)) fail("该账号已在自动换号名单中", 409);
+        const quota = await fresh(entry);
+        if (quota?.status !== "ok" || !isPaidPlan(quota.plan)) fail("名单只能包含最近查询确认的 Plus 或 Pro Lite 账号", 422);
+        const latest = await accounts();
+        const verified = latest.find((candidate) => matches(candidate, { id: accountId, tag }));
+        if (disposed || !verified || verified.payload?.access !== entry.payload?.access
+            || verified.payload?.expires !== entry.payload?.expires) fail("账号身份或凭据已发生变化，请刷新后重试");
+        save(current, { ...current, roster: [...current.roster, { id: accountId, tag, plan: quota.plan }] });
         return;
       }
       const discovered = await accounts();

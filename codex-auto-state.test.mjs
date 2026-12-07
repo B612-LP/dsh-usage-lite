@@ -94,7 +94,7 @@ test("rejects invalid modes, schemas, identity bindings and switch receipts with
   for (const draft of [
     { ...on, mode: "automatic" }, { ...on, lastSwitch: undefined }, { ...on, credentials: "fixture-secret" },
     { ...on, version: 2, revision: null }, { ...on, version: 1, revision: "invalid-revision" },
-    { ...on, roster: [alpha] }, { ...on, mode: "paused", roster: [] },
+    { ...on, roster: [alpha] },
     { ...on, roster: [{ ...alpha, plan: "prolite" }, beta] }, { ...on, roster: [{ ...alpha, plan: "Plus" }, beta] },
     { ...on, roster: [{ ...alpha, plan: "pro" }, beta] }, { ...on, roster: rosterOverCap },
     { ...on, roster: [alpha, { ...beta, id: alpha.id }] }, { ...on, roster: [alpha, { ...beta, tag: alpha.tag }] },
