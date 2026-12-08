@@ -13,10 +13,11 @@
 // 请求路径非阻塞：/stats 立即返回内存快照，变更检测在后台进行（stale-while-revalidate）。
 // 本文件是纯 Node ESM，无构建步骤，不依赖第三方包。
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import { join } from "node:path";
-import { lstat, mkdir, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { AccountSwitchError, switchCodexAccount } from "./account-switch.mjs";
+import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { AccountSwitchError, codexRecord, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
 import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
 import { createCodexAutoLogger } from "./codex-auto-log.mjs";
@@ -186,6 +187,48 @@ const identityEmail = (payload, meta = {}) => {
   return typeof email === "string" ? email : null;
 };
 
+// Display names are identity-bound presentation only; they never become snapshot IDs.
+// Read with a bounded no-follow descriptor, just like the auto-switch state store.
+async function displayNameFor(dshHome, accountId) {
+  if (typeof accountId !== "string" || !accountId) return null;
+  const tag = createHash("sha256").update(accountId, "utf8").digest("hex");
+  const directory = join(dshHome, "codex-account-aliases");
+  const path = join(directory, `${tag}.json`);
+  const owned = (info) => typeof process.getuid !== "function" || info.uid === process.getuid();
+  const safeDir = (info) => info.isDirectory() && !info.isSymbolicLink() && owned(info) && (info.mode & 0o022) === 0;
+  const safeFile = (info) => info.isFile() && info.nlink === 1 && owned(info)
+    && (info.mode & 0o7777) === 0o600 && info.size <= 4096;
+  let fd;
+  try {
+    const dir = await lstat(directory);
+    if (!safeDir(dir)) return null;
+    const before = await lstat(path);
+    if (!safeFile(before)) return null;
+    fd = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const opened = await fd.stat();
+    if (!safeFile(opened) || before.dev !== opened.dev || before.ino !== opened.ino) return null;
+    const buffer = Buffer.alloc(4097);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await fd.read(buffer, length, buffer.length - length, null);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    const afterDir = await lstat(directory);
+    if (length > 4096 || !safeDir(afterDir) || dir.dev !== afterDir.dev || dir.ino !== afterDir.ino) return null;
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, length)));
+    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).length !== 3
+        || !["version", "accountTag", "displayName"].every((key) => Object.hasOwn(value, key))
+        || value.version !== 1 || value.accountTag !== tag) return null;
+    const name = value.displayName;
+    if (typeof name !== "string" || !name || name !== name.trim() || !name.trim()
+        || [...name].length > 80 || Buffer.byteLength(name, "utf8") > 256
+        || /[\u0000-\u001f\u007f-\u009f\u061c\u200e-\u200f\u202a-\u202e\u2066-\u2069]/u.test(name)) return null;
+    return name;
+  } catch { return null; }
+  finally { await fd?.close().catch(() => {}); }
+}
+
 /** Read-only: the live payload always wins over the matching account snapshot. */
 export async function discoverCodexAccounts(dshHome) {
   let current = null;
@@ -202,12 +245,16 @@ export async function discoverCodexAccounts(dshHome) {
     if (!dir.isDirectory() || dir.name.startsWith(".") || dir.name === "_previous") continue;
     const folder = join(dshHome, "accounts", dir.name);
     let payload;
+    let credentialAccountId = null;
     let regularSnapshot = false;
     try {
       const info = await lstat(join(folder, "credential.yaml"));
       regularSnapshot = info.isFile() && !info.isSymbolicLink();
       if (!regularSnapshot) continue;
-      payload = recordPayload(await readFile(join(folder, "credential.yaml"), "utf8"), "llm-pi-ai/openai-codex");
+      const text = await readFile(join(folder, "credential.yaml"), "utf8");
+      payload = recordPayload(text, "llm-pi-ai/openai-codex");
+      // A metadata-only or ambiguous identity is never sufficient to select a display name.
+      try { credentialAccountId = codexRecord(text).fields.accountId; } catch {}
     } catch { continue; }
     let meta = {};
     try { meta = JSON.parse(await readFile(join(folder, "meta.json"), "utf8")) ?? {}; } catch {}
@@ -215,9 +262,10 @@ export async function discoverCodexAccounts(dshHome) {
     if (!accountId || seen.has(accountId)) continue;
     seen.add(accountId);
     const active = !!current?.accountId && accountId === current.accountId;
+    const displayName = credentialAccountId === accountId ? await displayNameFor(dshHome, credentialAccountId) : null;
     payload = active ? current : { ...payload, accountId };
     accounts.push({ id: `openai-codex:${dir.name}`, providerId: "openai-codex",
-      account: { label: dir.name, email: identityEmail(payload, meta), active,
+      account: { label: dir.name, ...(displayName ? { displayName } : {}), email: identityEmail(payload, meta), active,
         switchable: regularSnapshot && !!payload?.accountId && !!(payload.access || payload.refresh) }, payload });
   }
   if (current?.accountId && !seen.has(current.accountId)) {
@@ -742,8 +790,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   let manualFlight = null;
   let renewing = false;
 
-  function publicAccount({ id, providerId, account: { label, active, switchable } }) {
-    return { id, providerId, label: "OpenAI Codex (ChatGPT)", account: { label, active, switchable } };
+  function publicAccount({ id, providerId, account: { label, displayName, active, switchable } }) {
+    return { id, providerId, label: "OpenAI Codex (ChatGPT)", account: { label, ...(displayName ? { displayName } : {}), active, switchable } };
   }
 
   function emptyQuotaSnapshot() {

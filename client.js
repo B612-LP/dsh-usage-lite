@@ -275,6 +275,13 @@ window.__ModuleLoader__.load({
 				e("div", { style: css.track }, e("div", { style: css.fill((pct ?? 0) / 100) })));
 		}
 
+		// Keep the stable snapshot name visible even when multiple accounts share a display name.
+		function accountName(account) {
+			if (!account) return "无法确认的账号";
+			return account.displayName && account.displayName !== account.label
+				? `${account.displayName}（快照：${account.label}）` : account.label;
+		}
+
 		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, extra }) {
 			// extra 只接受 React 元素；防御 .map 回调把数组下标当第二参传进来的情况。
 			const chip = extra != null && typeof extra === "object" ? extra : null;
@@ -292,11 +299,11 @@ window.__ModuleLoader__.load({
 							type: "button",
 							style: { ...css.button, marginLeft: "auto", ...(disabled ? css.buttonDisabled : {}) },
 							disabled,
-							"aria-label": `切换使用 ${account.label}`,
+							"aria-label": `切换使用 ${accountName(account)}`,
 							onClick: () => { void onSwitch?.(p); },
 						}, switching === p.id ? "切换中…" : "切换使用") : null),
 				account ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
-					account.label) : null,
+					accountName(account)) : null,
 				p.providerId === "openai-codex" ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere", fontVariantNumeric: "tabular-nums" } },
 					subscriptionText(p.subscription)) : null,
 				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
@@ -374,7 +381,7 @@ window.__ModuleLoader__.load({
 			const cardsById = new Map(cards.map((p) => [p.id, p]));
 			const eligible = cards.filter(eligibleAutoPlan);
 			const options = [...new Set([...eligible.map((p) => p.id), ...chosen])];
-			const label = (id) => cardsById.get(id)?.account?.label ?? "无法确认的账号";
+			const label = (id) => accountName(cardsById.get(id)?.account);
 			const engaged = auto.mode !== "off";
 			const modeLabel = autoSwitchModes[auto.mode];
 			const status = typeof auto.status === "string" ? auto.status.trim() : "";
@@ -563,7 +570,7 @@ window.__ModuleLoader__.load({
 					return;
 				}
 				// Only this explicit confirmation can dispatch the write request.
-				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active?.account.label ?? "未连接"}\n切换到：${target.account.label}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。`)) return;
+				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active ? accountName(active.account) : "未连接"}\n切换到：${accountName(target.account)}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。`)) return;
 				operationLock.current = true;
 				const version = ++requestVersion.current;
 				const isCurrent = () => version === requestVersion.current;
@@ -582,7 +589,7 @@ window.__ModuleLoader__.load({
 					const data = await response.json();
 					if (!response.ok || data?.ok !== true || activeCodex(data)?.id !== target.id) throw new Error("switch outcome not confirmed");
 					if (isCurrent()) setState((prev) => ({
-						...prev, data, notice: `已全局切换到 ${target.account.label}，之后所有 GPT 新请求使用此账号。`,
+						...prev, data, notice: `已全局切换到 ${accountName(target.account)}，之后所有 GPT 新请求使用此账号。`,
 					}));
 				} catch {
 					if (!isCurrent()) return;
@@ -605,7 +612,7 @@ window.__ModuleLoader__.load({
 					const selected = accountIds.map((id) => state.data.providers.find((p) => p.id === id));
 					if (!selected.every(eligibleAutoPlan) || !selected.some((p) => eligibleAutoPlan(p) === "Plus")) return false;
 					if (auto.mode !== "off" && autoRosterKey(accountIds) === autoRosterKey(auto.accountIds)) return false;
-					if (auto.mode !== "on" && !window.confirm(`确认开启 Codex 自动换号？\n\n参与账号：${selected.map((p) => p.account.label).join("、")}\n\n此功能只会在选中的账号之间自动切换，影响所有 GPT 会话后续的新请求。你可以在这里随时关闭。`)) return false;
+					if (auto.mode !== "on" && !window.confirm(`确认开启 Codex 自动换号？\n\n参与账号：${selected.map((p) => accountName(p.account)).join("、")}\n\n此功能只会在选中的账号之间自动切换，影响所有 GPT 会话后续的新请求。你可以在这里随时关闭。`)) return false;
 				} else if (operation === "resume") {
 					if (auto.mode !== "paused") return false;
 				} else if (operation !== "disable" || auto.mode === "off") return false;

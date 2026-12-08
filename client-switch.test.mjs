@@ -212,4 +212,17 @@ test('expanded group collapses again once a switch finishes', async () => {
   // 切换后服务端快照里 beta 成为当前号，组自动收起，只露新的当前号。
   assert.deepEqual(codexIds(app.render()), [target.id]);
 });
+test('duplicate display names show stable snapshot labels in cards and confirmations', async () => {
+  const a = { ...current, account: { ...current.account, displayName: '同名' } };
+  const b = { ...target, account: { ...target.account, displayName: '同名' } };
+  const prompts = [];
+  const app = setup({ data: { ...snapshot, providers: [a, b] }, confirm: (message) => { prompts.push(message); return false; } });
+  const tree = app.card({ p: b });
+  assert.equal(nodes(tree, (n) => n.props?.['aria-label'] === '切换使用 同名（快照：beta）').length, 1);
+  assert.ok(nodes(tree, (n) => n.type === 'div' && n.children.includes('同名（快照：beta）')).length);
+  await handler(app)(b);
+  assert.match(prompts[0], /从：同名（快照：alpha）/);
+  assert.match(prompts[0], /切换到：同名（快照：beta）/);
+  assert.equal(app.calls.length, 0);
+});
 const flush = () => new Promise((resolve) => setImmediate(resolve));

@@ -136,6 +136,19 @@ test('legacy snapshots have no controls; unsupported profiles show no writable c
   }
 });
 
+test('auto-switch selections and confirmation disambiguate duplicate display names', async () => {
+  const a = { ...plus, account: { ...plus.account, displayName: '同名' } };
+  const b = { ...lite, account: { ...lite.account, displayName: '同名' } };
+  const app = setup({ data: snapshot('off', [], { providers: [a, b] }), allow: () => false });
+  button(app, '设置参与账号').props.onClick();
+  assert.match(text(app.render()), /同名（快照：alpha）/);
+  assert.match(text(app.render()), /同名（快照：beta）/);
+  for (const option of options(app)) option.children[0].props.onChange({ target: { checked: true } });
+  await button(app, '开启自动换号').props.onClick();
+  assert.match(app.prompts[0], /同名（快照：alpha）、同名（快照：beta）/);
+  assert.equal(app.calls.length, 0);
+});
+
 test('opt-in starts empty, excludes unknown and other plans, and cancellation sends no write', async () => {
   const app = setup({ allow: () => false });
   assert.match(text(app.render()), /未开启/);
