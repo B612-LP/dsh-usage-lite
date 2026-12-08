@@ -38,6 +38,27 @@ test("strict field, value and nested whitelists prevent leaking arbitrary data",
   assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
 });
 
+test("ranking diagnostics retain only bounded values and fixed fallback reasons", async (t) => {
+  const { file } = await fixture(t);
+  const logger = createCodexAutoLogger({ path: file });
+  assert.equal(await logger.log({ type: "switch-attempt", account: "abcdef123456", intent: "threshold",
+    weeklyRemaining: 80, resetInSeconds: 172800, score: 40, fallbackReason: null, email: "person@example.org" }), true);
+  assert.equal(await logger.log({ type: "switch-attempt", weeklyRemaining: 70, resetInSeconds: null,
+    score: null, fallbackReason: "missing-reset", raw: "secret-token" }), true);
+  assert.equal(await logger.log({ type: "switch-attempt", weeklyRemaining: "secret-token", resetInSeconds: 605101,
+    score: Infinity, fallbackReason: "person@example.org" }), true);
+  assert.equal(await logger.log({ type: "quota", weeklyRemaining: 42, resetInSeconds: 1, score: 1, fallbackReason: "missing-reset" }), true);
+  const [scored, fallback, invalid, wrongType] = await entries(file);
+  assert.deepEqual({ ...scored, at: undefined }, { at: undefined, type: "switch-attempt", account: "abcdef123456", intent: "threshold",
+    weeklyRemaining: 80, resetInSeconds: 172800, score: 40, fallbackReason: null });
+  assert.equal(fallback.weeklyRemaining, 70);
+  assert.equal(fallback.resetInSeconds, null);
+  assert.equal(fallback.score, null);
+  assert.equal(fallback.fallbackReason, "missing-reset");
+  for (const entry of [invalid, wrongType]) for (const key of ["weeklyRemaining", "resetInSeconds", "score", "fallbackReason"]) assert.equal(Object.hasOwn(entry, key), false);
+  assert.doesNotMatch(await fs.readFile(file, "utf8"), /secret-token|person@example/);
+});
+
 test("schedule logging accepts only a bounded timestamp and reason enum", async (t) => {
   const { file } = await fixture(t);
   const logger = createCodexAutoLogger({ path: file });

@@ -52,20 +52,52 @@ export function codexAutoIntent(activeQuota) {
 }
 
 const validId = (id) => typeof id === "string" && id.trim().length > 0;
+const MAX_TIME = 8_640_000_000_000_000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_WEEK_RESET_MS = SEVEN_DAYS * 1000 + 5 * 60 * 1000;
+const validTime = (time) => Number.isSafeInteger(time) && time >= 0 && time <= MAX_TIME;
 
-export function pickCodexAutoTarget({ active, activeQuota, candidates } = {}) {
+// Scoring is advisory and never grants eligibility. All times are epoch milliseconds.
+// Unknown timing remains eligible, but ranks after every candidate with a score.
+export function codexAutoWeeklyRanking(quota, now = Date.now()) {
+  const result = (weeklyRemaining, fallbackReason, resetInSeconds = null, score = null) =>
+    ({ weeklyRemaining, resetInSeconds, score, fallbackReason });
+  if (!codexAutoTargetEligible(quota, quota?.plan)) return result(null, "ineligible");
+  const week = quota.windows.find((window) => window.windowSeconds === SEVEN_DAYS);
+  const weeklyRemaining = 100 - week.usedPercent;
+  if (quota.plan !== PLUS) return result(weeklyRemaining, "plan-not-ranked");
+  if (!validTime(now)) return result(weeklyRemaining, "invalid-now");
+  if (week.resetAt == null) return result(weeklyRemaining, "missing-reset");
+  if (!validTime(week.resetAt)) return result(weeklyRemaining, "invalid-reset");
+  const remainingMs = week.resetAt - now;
+  if (remainingMs <= 0) return result(weeklyRemaining, "reset-not-future");
+  if (remainingMs > MAX_WEEK_RESET_MS) return result(weeklyRemaining, "reset-too-far");
+  return result(weeklyRemaining, null, remainingMs / 1000,
+    weeklyRemaining * Math.min(1, DAY_MS / remainingMs));
+}
+
+export function pickCodexAutoTarget({ active, activeQuota, candidates, now = Date.now() } = {}) {
   if (!validId(active?.id)) return { target: null, reason: "active-unavailable" };
   const reason = activeDecision(activeQuota);
   if (reason === "active-unavailable" || reason === "unchanged") return { target: null, reason };
 
-  let fallback = null;
+  let bestPlus = null;
+  let bestProLite = null;
+  const better = (ranked, best) => !best || (ranked.score !== null
+    && (best.score === null || ranked.score > best.score));
   for (const candidate of Array.isArray(candidates) ? candidates : []) {
     const { id, quota } = candidate ?? {};
     if (!validId(id) || id === active.id) continue;
-    if (codexAutoTargetEligible(quota, PLUS)) return { target: { id, quota }, reason };
-    if (reason === "threshold" && !fallback && codexAutoTargetEligible(quota, PRO_LITE)) {
-      fallback = { id, quota };
+    const isPlus = codexAutoTargetEligible(quota, PLUS);
+    const isProLite = reason === "threshold" && codexAutoTargetEligible(quota, PRO_LITE);
+    if (!isPlus && !isProLite) continue;
+    if (isPlus) {
+      const ranked = { target: { id, quota }, score: codexAutoWeeklyRanking(quota, now).score };
+      if (better(ranked, bestPlus)) bestPlus = ranked;
+    } else if (!bestProLite) {
+      bestProLite = { target: { id, quota } };
     }
   }
-  return fallback ? { target: fallback, reason } : { target: null, reason: "no-target" };
+  const best = bestPlus ?? bestProLite;
+  return best ? { target: best.target, reason } : { target: null, reason: "no-target" };
 }

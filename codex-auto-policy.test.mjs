@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { codexAutoIntent, codexAutoTargetEligible, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { codexAutoIntent, codexAutoTargetEligible, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 
 const FIVE_HOURS = 18_000;
 const SEVEN_DAYS = 604_800;
@@ -182,4 +182,108 @@ test("all unusable yields no target and never selects a Free or unknown plan", (
     acct("prolite-missing-weekly", quota("prolite", [])),
   ]), noSwitch("no-target"));
   assert.deepEqual(pick(active, []), noSwitch("no-target"));
+});
+
+const NOW = 1_800_000_000_000;
+const HOUR = 3_600_000;
+const atWeekReset = (q, resetAt) => ({
+  ...q, windows: q.windows.map((w) => w.windowSeconds === SEVEN_DAYS ? { ...w, resetAt } : w),
+});
+const chooseAt = (activeQuota, candidates, now = NOW) => pickCodexAutoTarget({
+  active: { id: "current" }, activeQuota, candidates, now,
+});
+
+test("weekly score favors available quota and proximity, capped at one day", () => {
+  const cases = [
+    [20, HOUR, 80], [20, 24 * HOUR, 80], [20, 48 * HOUR, 40],
+    [60, 48 * HOUR, 20], [0, 7 * 24 * HOUR, 100 / 7],
+  ];
+  for (const [used, delta, expected] of cases) {
+    const ranking = codexAutoWeeklyRanking(atWeekReset(plus(0, used), NOW + delta), NOW);
+    assert.equal(ranking.weeklyRemaining, 100 - used);
+    assert.equal(ranking.resetInSeconds, delta / 1000);
+    assert.ok(Math.abs(ranking.score - expected) < 1e-12);
+    assert.equal(ranking.fallbackReason, null);
+  }
+  // 5h reset and the source account's weekly reset are unrelated to target scoring.
+  const slow = acct("slow", atWeekReset(plus(0, 0), NOW + 7 * 24 * HOUR));
+  const fastQuota = atWeekReset(plus(79, 70), NOW + HOUR);
+  fastQuota.windows[0].resetAt = NOW + 7 * 24 * HOUR;
+  const fast = acct("fast", fastQuota);
+  assert.deepEqual(chooseAt(plus(80), [slow, fast]), { target: fast, reason: "threshold" });
+  assert.deepEqual(chooseAt(proLite(), [slow, fast]), { target: fast, reason: "recovery" });
+});
+
+test("priorities and admission remain unchanged even when excluded accounts score well", () => {
+  const p = acct("plus", atWeekReset(plus(79, 99), NOW + 7 * 24 * HOUR));
+  const l = acct("prolite", atWeekReset(proLite(0), NOW + HOUR));
+  const invalid = acct("invalid", atWeekReset(plus(80, 0), NOW + HOUR));
+  const activeId = acct("current", atWeekReset(plus(0, 0), NOW + HOUR));
+  assert.deepEqual(chooseAt(plus(80), [l, activeId, invalid, p]), { target: p, reason: "threshold" });
+  assert.deepEqual(chooseAt(proLite(), [l, activeId, invalid, p]), { target: p, reason: "recovery" });
+  assert.deepEqual(chooseAt(proLite(), [l, invalid]), noSwitch("no-target"));
+  const l2 = acct("better-lite", atWeekReset(proLite(0), NOW + 2 * HOUR));
+  assert.deepEqual(chooseAt(plus(80), [l, l2]), { target: l, reason: "threshold" });
+  const l3 = acct("worse-lite", atWeekReset(proLite(50), NOW + 2 * HOUR));
+  assert.deepEqual(chooseAt(plus(80), [l3, l]), { target: l3, reason: "threshold" });
+  assert.deepEqual(chooseAt(plus(80), [l, l3]), { target: l, reason: "threshold" });
+  assert.deepEqual(chooseAt(plus(79), [p]), noSwitch("unchanged"));
+});
+
+test("unknown times rank after known scores; ties and all unknown preserve list order", () => {
+  const unknown = acct("unknown", plus(0, 0));
+  const low = acct("low", atWeekReset(plus(0, 99), NOW + 7 * 24 * HOUR));
+  const same = acct("same", atWeekReset(plus(0, 99), NOW + 7 * 24 * HOUR));
+  const otherUnknown = acct("other-unknown", atWeekReset(plus(0, 1), NOW - 1));
+  assert.deepEqual(chooseAt(plus(80), [unknown, low]), { target: low, reason: "threshold" });
+  assert.deepEqual(chooseAt(plus(80), [same, low]), { target: same, reason: "threshold" });
+  const halfNow = acct("half-now", atWeekReset(plus(0, 50), NOW + HOUR));
+  const fullLater = acct("full-later", atWeekReset(plus(0, 0), NOW + 48 * HOUR));
+  assert.deepEqual(chooseAt(plus(80), [fullLater, halfNow]), { target: fullLater, reason: "threshold" });
+  const unknownPlus = acct("unknown-plus", plus());
+  const knownLite = acct("known-lite", atWeekReset(proLite(0), NOW + HOUR));
+  assert.deepEqual(chooseAt(plus(80), [knownLite, unknownPlus]), { target: unknownPlus, reason: "threshold" });
+  assert.deepEqual(chooseAt(plus(80), [otherUnknown, unknown]), { target: otherUnknown, reason: "threshold" });
+  assert.deepEqual(chooseAt(plus(80), [unknown, low], NaN), { target: unknown, reason: "threshold" });
+  // Preserve legacy behavior when no now is supplied and no weekly reset exists.
+  assert.deepEqual(pick(plus(80), [unknown, otherUnknown]), { target: unknown, reason: "threshold" });
+});
+
+test("weekly timing bounds, malformed timestamps, and invalid clock fail safely", () => {
+  const base = plus(0, 30);
+  const ranking = (reset, now = NOW) => codexAutoWeeklyRanking(atWeekReset(base, reset), now);
+  for (const reset of [null, undefined]) assert.equal(ranking(reset).fallbackReason, "missing-reset");
+  const relativeOnly = atWeekReset(base, null);
+  relativeOnly.windows[1].resetAfterSeconds = 60;
+  assert.equal(codexAutoWeeklyRanking(relativeOnly, NOW).fallbackReason, "missing-reset");
+  for (const reset of [NaN, Infinity, -Infinity, "1800000000001", -1, 1.5, Number.MAX_SAFE_INTEGER + 1, 8_640_000_000_000_001, false, {}]) {
+    assert.deepEqual(ranking(reset), { weeklyRemaining: 70, resetInSeconds: null, score: null, fallbackReason: "invalid-reset" });
+  }
+  for (const reset of [NOW, NOW - 1]) assert.equal(ranking(reset).fallbackReason, "reset-not-future");
+  assert.equal(ranking(NOW + SEVEN_DAYS * 1000 + 300_000).fallbackReason, null);
+  assert.equal(ranking(NOW + SEVEN_DAYS * 1000 + 300_001).fallbackReason, "reset-too-far");
+  assert.equal(ranking(NOW + 1).score, 70);
+  for (const now of [NaN, Infinity, -1, 1.5, "1800000000000", null, 8_640_000_000_000_001]) {
+    assert.equal(ranking(NOW + 1, now).fallbackReason, "invalid-now");
+  }
+  assert.deepEqual(codexAutoWeeklyRanking(plus(80), NOW),
+    { weeklyRemaining: null, resetInSeconds: null, score: null, fallbackReason: "ineligible" });
+  assert.deepEqual(codexAutoWeeklyRanking(atWeekReset(proLite(20), NOW + HOUR), NOW),
+    { weeklyRemaining: 80, resetInSeconds: null, score: null, fallbackReason: "plan-not-ranked" });
+});
+
+test("default clock is sampled once per pick, injectable time never samples it", () => {
+  const originalNow = Date.now;
+  let calls = 0;
+  Date.now = () => { calls++; return NOW + (calls - 1) * HOUR; };
+  try {
+    const first = acct("first", atWeekReset(plus(0, 50), NOW + 48 * HOUR));
+    const second = acct("second", atWeekReset(plus(0, 0), NOW + 96 * HOUR));
+    assert.deepEqual(pick(plus(80), [first, second]), { target: first, reason: "threshold" });
+    assert.equal(calls, 1);
+    chooseAt(plus(80), [first, second]);
+    assert.equal(calls, 1);
+  } finally {
+    Date.now = originalNow;
+  }
 });

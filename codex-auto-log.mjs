@@ -19,6 +19,15 @@ function safeEvent(event) {
   const record = { at: new Date().toISOString(), type: event.type };
   if (typeof event.account === "string" && /^[a-f0-9]{12}$/.test(event.account)) record.account = event.account;
   if (event.type === "schedule" && Number.isSafeInteger(event.nextAt) && event.nextAt >= 0 && event.nextAt <= 8640000000000000) record.nextAt = event.nextAt;
+  if (event.type === "switch-attempt") {
+    for (const [key, max] of [["weeklyRemaining", 100], ["resetInSeconds", 605100], ["score", 100]]) {
+      const value = event[key];
+      if (value === null || (typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max)) record[key] = value;
+    }
+    if (event.fallbackReason === null || new Set(["ineligible", "plan-not-ranked", "invalid-now", "missing-reset", "invalid-reset", "reset-not-future", "reset-too-far"]).has(event.fallbackReason)) {
+      record.fallbackReason = event.fallbackReason;
+    }
+  }
   for (const [key, values] of Object.entries(ENUMS)) if (values.has(event[key])) record[key] = event[key];
   for (const key of ["complete", "allowed", "limitReached"]) {
     if (typeof event[key] === "boolean" || event[key] === null) record[key] = event[key];

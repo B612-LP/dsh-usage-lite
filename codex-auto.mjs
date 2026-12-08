@@ -2,7 +2,7 @@
 // panel's stale-while-revalidate cache is only for display.
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
@@ -317,9 +317,11 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       return null;
     }));
     const candidates = results.filter(Boolean);
+    // A single ranking clock keeps retries and their diagnostics consistent.
+    const rankingNow = Date.now();
     while (candidates.length) {
       assertOn(state);
-      const { target } = pickCodexAutoTarget({ active, activeQuota: currentQuota, candidates });
+      const { target } = pickCodexAutoTarget({ active, activeQuota: currentQuota, candidates, now: rankingNow });
       if (!target) break;
       const index = candidates.findIndex(({ id }) => id === target.id);
       const [{ authorized, entry }] = candidates.splice(index, 1);
@@ -327,7 +329,16 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       let sourceAccess;
       let sourceExpires;
       const ref = accountRef(authorized.tag);
-      emit({ type: "switch-attempt", account: ref, intent });
+      // Diagnostics are best effort and never forward policy inputs or raw responses.
+      let ranking = {};
+      try {
+        const detail = codexAutoWeeklyRanking(target.quota, rankingNow);
+        const bounded = (n, max) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max ? n : null;
+        const fallbackReasons = new Set(["ineligible", "plan-not-ranked", "invalid-now", "missing-reset", "invalid-reset", "reset-not-future", "reset-too-far"]);
+        ranking = { weeklyRemaining: bounded(detail.weeklyRemaining, 100), resetInSeconds: bounded(detail.resetInSeconds, 605100),
+          score: bounded(detail.score, 100), fallbackReason: fallbackReasons.has(detail.fallbackReason) ? detail.fallbackReason : null };
+      } catch { /* A diagnostic failure must not affect a switch. */ }
+      emit({ type: "switch-attempt", account: ref, intent, ...ranking });
       try {
         const result = await trySwitch({ id: target.id, expectedActiveId: active.id, expectedActiveAccountTag: member.tag,
           expectedTargetAccountTag: authorized.tag, allowRefresh: false,

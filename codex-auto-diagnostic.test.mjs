@@ -34,7 +34,7 @@ async function setup(t, overrides = {}) {
     trySwitch: async (opts) => { switches++; await opts.validateTarget(entries[1].payload, targetQuota); opts.beforeCommit(entries[0].payload); return {}; },
     onDiagnostic: (event) => events.push(event), ...overrides };
   const auto = createCodexAuto(options);
-  return { auto, events, entries, switches: () => switches, targetQuota: (value) => { targetQuota = value; } };
+  return { auto, events, entries, store, switches: () => switches, targetQuota: (value) => { targetQuota = value; } };
 }
 
 test("diagnostic callbacks report checks, safe usage, and successful switch without leaking inputs", async (t) => {
@@ -93,6 +93,83 @@ test("query errors, failed switches, and throwing or rejecting diagnostics do no
   assert.ok(failed.events.some((event) => event.type === "error" && event.category === "quota-query"));
   assert.equal(failed.events.at(-1).outcome, "current-unavailable");
   assert.ok(!JSON.stringify(failed.events).includes(secret));
+});
+
+test("ranked target rejection retries the next authorized candidate with safe explanations", async (t) => {
+  let fixture;
+  const attempts = [];
+  const withReset = quota(5);
+  withReset.windows[1].usedPercent = 20;
+  withReset.windows[1].resetAt = Date.now() + 2 * 86400000;
+  const missingReset = quota(5);
+  missingReset.windows[1].usedPercent = 30;
+  fixture = await setup(t, {
+    queryQuota: async (payload) => payload.accountId === "source" ? quota(95)
+      : payload.accountId === "target" ? withReset : missingReset,
+    queryCatalog: async (payload) => payload.accountId === "target" ? [] : ["model"],
+    trySwitch: async (opts) => {
+      attempts.push(opts.id);
+      const entry = fixture.entries.find((candidate) => candidate.id === opts.id);
+      await opts.validateTarget(entry.payload, entry.payload.accountId === "target" ? withReset : missingReset);
+      opts.beforeCommit(fixture.entries[0].payload);
+      return {};
+    },
+  });
+  const second = { id: "openai-codex:second", account: { active: false, switchable: true, label: secret },
+    payload: { type: "oauth", accountId: "second", access: secret, expires: Date.now() + 3600000 } };
+  fixture.entries.push(second);
+  const state = fixture.store.read();
+  fixture.store.write(state, { ...state, roster: [...state.roster, { id: second.id, tag: accountTag("second"), plan: "plus" }] });
+  await fixture.auto.tick();
+  assert.deepEqual(attempts, ["openai-codex:target", "openai-codex:second"]);
+  const decisions = fixture.events.filter((event) => event.type === "switch-attempt");
+  assert.equal(decisions[0].account, accountTag("target").slice(0, 12));
+  assert.equal(decisions[0].weeklyRemaining, 80);
+  assert.ok(decisions[0].resetInSeconds > 172799 && decisions[0].resetInSeconds <= 172800);
+  assert.ok(decisions[0].score >= 40 && decisions[0].score < 41);
+  assert.equal(decisions[0].fallbackReason, null);
+  assert.equal(decisions[1].account, accountTag("second").slice(0, 12));
+  assert.equal(decisions[1].weeklyRemaining, 70);
+  assert.equal(decisions[1].score, null);
+  assert.equal(decisions[1].fallbackReason, "missing-reset");
+  assert.ok(fixture.events.some((event) => event.reason === "model-unavailable"));
+  assert.equal(fixture.events.at(-1).outcome, "switched");
+  assert.ok(!JSON.stringify(fixture.events).includes(secret));
+  assert.ok(!JSON.stringify(fixture.events).includes("openai-codex:"));
+});
+
+test("Pro Lite fallback diagnostics do not claim a score influenced selection", async (t) => {
+  const fixture = await setup(t);
+  const lite = quota(5, { plan: "prolite" });
+  lite.windows[1].resetAt = Date.now() + 86400000;
+  fixture.targetQuota(lite);
+  const state = fixture.store.read();
+  fixture.store.write(state, { ...state, roster: state.roster.map((member) => member.id === fixture.entries[1].id ? { ...member, plan: "prolite" } : member) });
+  await fixture.auto.tick();
+  const selected = fixture.events.find((event) => event.type === "switch-attempt");
+  assert.equal(selected.weeklyRemaining, 97);
+  assert.equal(selected.resetInSeconds, null);
+  assert.equal(selected.score, null);
+  assert.equal(selected.fallbackReason, "plan-not-ranked");
+  assert.equal(fixture.events.at(-1).outcome, "switched");
+});
+
+test("invalidation during a failed switch prevents retrying another candidate", async (t) => {
+  let fixture;
+  const attempts = [];
+  fixture = await setup(t, { trySwitch: async (opts) => {
+    attempts.push(opts.id);
+    fixture.auto.invalidateSchedule();
+    throw new AccountSwitchError(secret);
+  } });
+  const second = { id: "openai-codex:second", account: { active: false, switchable: true, label: secret },
+    payload: { type: "oauth", accountId: "second", access: secret, expires: Date.now() + 3600000 } };
+  fixture.entries.push(second);
+  const state = fixture.store.read();
+  fixture.store.write(state, { ...state, roster: [...state.roster, { id: second.id, tag: accountTag("second"), plan: "plus" }] });
+  await fixture.auto.tick();
+  assert.equal(attempts.length, 1);
+  assert.ok(!fixture.events.some((event) => event.type === "switch-result" && event.outcome === "switched"));
 });
 
 test("diagnostics distinguish identity, credential expiry, and catalog exclusions", async (t) => {
