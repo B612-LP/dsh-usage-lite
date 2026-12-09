@@ -2,7 +2,7 @@
 // panel's stale-while-revalidate cache is only for display.
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PLUS_WEEKLY_RESERVE, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, codexAutoTargetEligibleForReason, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
@@ -283,14 +283,15 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     }
     const wanted = models();
     if (!wanted?.length) { setNote(state, NO_MODELS); return "no-models"; }
+    const permitsFallback = intent === "threshold" || intent === "exhausted";
     for (const { id, plan, tag } of state.roster) {
       if (id === active.id) continue;
-      if (intent !== "threshold" && plan !== "plus") {
-        emit({ type: "candidate-excluded", account: accountRef(tag), reason: "recovery-requires-plus" });
+      if (!permitsFallback && plan !== "plus") {
+        emit({ type: "candidate-excluded", account: accountRef(tag), reason: intent === "weekly" ? "weekly-requires-plus" : "recovery-requires-plus" });
       }
     }
     const enrolled = state.roster.filter(({ id, plan, tag }) => id !== active.id
-      && !schedule.throttled(tag) && (intent === "threshold" || (plan === "plus" && dueCandidates.has(tag))));
+      && !schedule.throttled(tag) && (permitsFallback || (plan === "plus" && (intent === "weekly" || dueCandidates.has(tag)))));
     const results = await Promise.all(enrolled.map(async (authorized) => {
       const entry = entries.find((candidate) => matches(candidate, authorized));
       if (!entry) {
@@ -310,9 +311,9 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       }
       const quota = await fresh(entry, "candidate");
       recordSchedule(authorized.tag, quota, "candidate", state.generation);
-      if (codexAutoTargetEligible(quota, authorized.plan)) return { id: entry.id, quota, authorized, entry };
+      if (quota?.plan === authorized.plan && codexAutoTargetEligibleForReason(quota, intent)) return { id: entry.id, quota, authorized, entry };
       let reason = "quota-unavailable";
-      try { reason = quotaReason(quota, authorized.plan); } catch {}
+      try { reason = intent === "weekly" && codexAutoTargetEligible(quota, authorized.plan) ? "weekly-threshold" : quotaReason(quota, authorized.plan); } catch {}
       emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason });
       return null;
     }));
@@ -335,8 +336,12 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         const detail = codexAutoWeeklyRanking(target.quota, rankingNow);
         const bounded = (n, max) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max ? n : null;
         const fallbackReasons = new Set(["ineligible", "plan-not-ranked", "invalid-now", "missing-reset", "invalid-reset", "reset-not-future", "reset-too-far"]);
+        // The policy uses the pre-reserve score for a low-weekly Plus only when
+        // no spendable Plus exists. Report the score actually used for this pick.
+        const score = target.quota.plan === "plus" && detail.weeklyRemaining <= CODEX_AUTO_PLUS_WEEKLY_RESERVE && detail.score !== null
+          ? detail.weeklyRemaining * Math.min(1, 86400 / detail.resetInSeconds) : detail.score;
         ranking = { weeklyRemaining: bounded(detail.weeklyRemaining, 100), resetInSeconds: bounded(detail.resetInSeconds, 605100),
-          score: bounded(detail.score, 100), fallbackReason: fallbackReasons.has(detail.fallbackReason) ? detail.fallbackReason : null };
+          score: bounded(score, 100), fallbackReason: fallbackReasons.has(detail.fallbackReason) ? detail.fallbackReason : null };
       } catch { /* A diagnostic failure must not affect a switch. */ }
       emit({ type: "switch-attempt", account: ref, intent, ...ranking });
       try {
@@ -346,9 +351,9 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
             assertOn(state);
             try { emit(quotaEvent(quota, authorized.tag, "validate-target")); } catch {}
             recordSchedule(authorized.tag, quota, "candidate", state.generation);
-            if (!codexAutoTargetEligible(quota, authorized.plan)) {
+            if (quota?.plan !== authorized.plan || !codexAutoTargetEligibleForReason(quota, intent)) {
               let reason = "quota-unavailable";
-              try { reason = quotaReason(quota, authorized.plan); } catch {}
+              try { reason = intent === "weekly" && codexAutoTargetEligible(quota, authorized.plan) ? "weekly-threshold" : quotaReason(quota, authorized.plan); } catch {}
               emit({ type: "candidate-excluded", account: ref, phase: "validate-target", reason });
               fail(NO_TARGET);
             }
@@ -367,10 +372,12 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
               emit({ type: "candidate-excluded", account: ref, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
               fail(NO_TARGET);
             }
-            if (sourceQuota?.plan !== member.plan || codexAutoIntent(sourceQuota) !== intent) {
+            const latestIntent = sourceQuota?.plan === member.plan ? codexAutoIntent(sourceQuota) : null;
+            if (latestIntent !== intent) {
               emit({ type: "candidate-excluded", account: ref, reason: "source-changed" });
               fail(CHECK_FAILED);
             }
+            if (!codexAutoTargetEligibleForReason(quota, latestIntent)) fail(NO_TARGET);
             assertOn(state);
             validatedAt = startedAt;
             sourceAccess = source.access;
@@ -412,6 +419,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       activeTag = authorized.tag;
       activeFailed = false;
       return "switched";
+    }
+    if (intent === "weekly" || intent === "exhausted") {
+      const next = schedule.defer(member.tag);
+      if (next) emit({ type: "schedule", account: accountRef(member.tag), nextAt: next.at, reason: next.reason });
     }
     setNote(state, NO_TARGET);
     return "no-target";

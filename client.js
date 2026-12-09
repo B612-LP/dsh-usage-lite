@@ -425,7 +425,7 @@ window.__ModuleLoader__.load({
 					"当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
 				lastSwitch ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } }, lastSwitch) : null,
 				editing ? e("div", null,
-					e("div", { style: css.muted }, "当前 Plus 的 5 小时额度已用 ≥80% 时尝试换号；优先切到 5 小时已用 <80%、额度和模型均可用的已选 Plus，没有合格 Plus 时尝试 Pro Lite 兜底。确认窗口耗尽时也会尝试；有合格 Plus 时会从 Pro Lite 切回。不因网络错误换号，不更改模型。手动换号会暂停自动换号。"),
+					e("div", { style: css.muted }, "当前 Plus 的 5 小时额度已用 ≥80% 或确认周额度耗尽时，优先切到合格 Plus，必要时尝试 Pro Lite 兜底。否则，周额度剩余 ≤5% 时，仅尝试切到周额度剩余 >5% 且额度、模型均可用的已选 Plus。有合格 Plus 时会从 Pro Lite 切回；Plus 目标的 5 小时额度须已用 <80%。不因网络错误换号，不更改模型。手动换号会暂停自动换号。"),
 					e("fieldset", { style: css.autoOptions, disabled },
 						e("legend", { style: css.muted }, "选择参与账号（新账号不会自动加入）"),
 						e("div", { style: css.headRow }, options.map((id) => {

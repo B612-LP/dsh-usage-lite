@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { codexAutoIntent, codexAutoTargetEligible, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { codexAutoIntent, codexAutoTargetEligible, codexAutoTargetEligibleForReason, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 
 const FIVE_HOURS = 18_000;
 const SEVEN_DAYS = 604_800;
@@ -18,7 +18,7 @@ const noSwitch = (reason) => ({ target: null, reason });
 test("only the exact Plus 5h window triggers at 80%, while the source is still open", () => {
   const target = acct("plus-alternate", plus());
   for (const percentage of [0, 79.999]) {
-    const active = plus(percentage, 99.9);
+    const active = plus(percentage, 94.999);
     assert.equal(codexAutoIntent(active), null);
     assert.deepEqual(pick(active, [target]), noSwitch("unchanged"));
   }
@@ -58,7 +58,6 @@ test("only a complete active Plus 5h exhaustion allows coherent blocked provider
     plus(100, 20, { allowed: "false", limitReached: true }),
     plus(100, 20, { complete: false, allowed: false, limitReached: true }),
     plus(100, 20, { status: "error", allowed: false, limitReached: true }),
-    plus(100, 100, { allowed: false, limitReached: true }),
     plus(101, 20, { allowed: false, limitReached: true }),
     plus(100, 20, { windows: [five(100)], allowed: false, limitReached: true }),
     plus(100, 20, { windows: [five(100), five(100), week(20)], allowed: false, limitReached: true }),
@@ -75,7 +74,7 @@ test("threshold prefers another eligible Plus in allowlist order, then Pro Lite 
   const firstProLite = acct("pro-lite-a", proLite(90));
   const secondProLite = acct("pro-lite-b", proLite(30));
   const atThreshold = acct("plus-at-threshold", plus(80));
-  const firstPlus = acct("plus-a", plus(79.999, 99.999));
+  const firstPlus = acct("plus-a", plus(79.999, 94.999));
   const secondPlus = acct("plus-b", plus(0, 0));
   const invalidId = acct(" ", plus());
   assert.deepEqual(pick(active, [null, excludedCurrent, invalidId, firstProLite, secondProLite, atThreshold, firstPlus, secondPlus]),
@@ -107,7 +106,6 @@ test("source failures, unsupported plans, hard limits, and missing identity neve
     plus(95, 20, { complete: false }),
     plus(95, 20, { allowed: false }),
     plus(95, 20, { limitReached: true }),
-    plus(95, 100),
     proLite(100),
     proLite(30, { allowed: false }),
     quota("free", [five(99), week(30)]),
@@ -195,8 +193,9 @@ const chooseAt = (activeQuota, candidates, now = NOW) => pickCodexAutoTarget({
 
 test("weekly score favors available quota and proximity, capped at one day", () => {
   const cases = [
-    [20, HOUR, 80], [20, 24 * HOUR, 80], [20, 48 * HOUR, 40],
-    [60, 48 * HOUR, 20], [0, 7 * 24 * HOUR, 100 / 7],
+    [20, HOUR, 75], [20, 24 * HOUR, 75], [20, 48 * HOUR, 37.5],
+    [60, 48 * HOUR, 17.5], [0, 7 * 24 * HOUR, 95 / 7],
+    [95, HOUR, 0], [99, HOUR, 0],
   ];
   for (const [used, delta, expected] of cases) {
     const ranking = codexAutoWeeklyRanking(atWeekReset(plus(0, used), NOW + delta), NOW);
@@ -232,12 +231,12 @@ test("priorities and admission remain unchanged even when excluded accounts scor
 
 test("unknown times rank after known scores; ties and all unknown preserve list order", () => {
   const unknown = acct("unknown", plus(0, 0));
-  const low = acct("low", atWeekReset(plus(0, 99), NOW + 7 * 24 * HOUR));
-  const same = acct("same", atWeekReset(plus(0, 99), NOW + 7 * 24 * HOUR));
+  const low = acct("low", atWeekReset(plus(0, 94), NOW + 7 * 24 * HOUR));
+  const same = acct("same", atWeekReset(plus(0, 94), NOW + 7 * 24 * HOUR));
   const otherUnknown = acct("other-unknown", atWeekReset(plus(0, 1), NOW - 1));
   assert.deepEqual(chooseAt(plus(80), [unknown, low]), { target: low, reason: "threshold" });
   assert.deepEqual(chooseAt(plus(80), [same, low]), { target: same, reason: "threshold" });
-  const halfNow = acct("half-now", atWeekReset(plus(0, 50), NOW + HOUR));
+  const halfNow = acct("half-now", atWeekReset(plus(0, 47.5), NOW + HOUR));
   const fullLater = acct("full-later", atWeekReset(plus(0, 0), NOW + 48 * HOUR));
   assert.deepEqual(chooseAt(plus(80), [fullLater, halfNow]), { target: fullLater, reason: "threshold" });
   const unknownPlus = acct("unknown-plus", plus());
@@ -262,7 +261,7 @@ test("weekly timing bounds, malformed timestamps, and invalid clock fail safely"
   for (const reset of [NOW, NOW - 1]) assert.equal(ranking(reset).fallbackReason, "reset-not-future");
   assert.equal(ranking(NOW + SEVEN_DAYS * 1000 + 300_000).fallbackReason, null);
   assert.equal(ranking(NOW + SEVEN_DAYS * 1000 + 300_001).fallbackReason, "reset-too-far");
-  assert.equal(ranking(NOW + 1).score, 70);
+  assert.equal(ranking(NOW + 1).score, 65);
   for (const now of [NaN, Infinity, -1, 1.5, "1800000000000", null, 8_640_000_000_000_001]) {
     assert.equal(ranking(NOW + 1, now).fallbackReason, "invalid-now");
   }
@@ -272,13 +271,101 @@ test("weekly timing bounds, malformed timestamps, and invalid clock fail safely"
     { weeklyRemaining: 80, resetInSeconds: null, score: null, fallbackReason: "plan-not-ranked" });
 });
 
+test("weekly trigger uses the 5% boundary and never rotates among reserve-only Plus accounts", () => {
+  const healthy = acct("healthy", plus(79.999, 94.999));
+  const reserve = acct("reserve", plus(0, 95));
+  const lite = acct("lite", proLite());
+  assert.equal(codexAutoIntent(plus(79.999, 94.999)), null);
+  for (const used of [95, 95.001, 99.999]) {
+    const active = plus(79.999, used);
+    assert.equal(codexAutoIntent(active), "weekly");
+    assert.deepEqual(pick(active, [reserve, lite]), noSwitch("no-target"));
+    assert.deepEqual(pick(active, [reserve, lite, healthy]), { target: healthy, reason: "weekly" });
+  }
+  assert.equal(codexAutoIntent(plus(80, 95)), "threshold");
+  assert.deepEqual(pick(plus(80, 95), [reserve]), { target: reserve, reason: "threshold" });
+  assert.deepEqual(pick(plus(80, 95), [lite]), { target: lite, reason: "threshold" });
+});
+
+test("rounded open weekly 100 triggers weekly, except 5h threshold takes priority", () => {
+  const healthy = acct("healthy", plus(0, 94));
+  const reserve = acct("reserve", plus(0, 99));
+  for (const fiveUsed of [0, 79.999]) {
+    const active = plus(fiveUsed, 100);
+    assert.equal(codexAutoIntent(active), "weekly");
+    assert.deepEqual(pick(active, [reserve, healthy]), { target: healthy, reason: "weekly" });
+    assert.deepEqual(pick(active, [reserve]), noSwitch("no-target"));
+    assert.equal(codexAutoTargetEligible(active, "plus"), false);
+  }
+  for (const fiveUsed of [80, 100]) {
+    const active = plus(fiveUsed, 100);
+    assert.equal(codexAutoIntent(active), "threshold");
+    assert.deepEqual(pick(active, [reserve]), { target: reserve, reason: "threshold" });
+  }
+});
+
+test("weekly exhaustion requires coherent restricted flags and complete exact windows", () => {
+  const flags = { allowed: false, limitReached: true };
+  const alternate = acct("alternate", plus(0, 99));
+  const lite = acct("lite", proLite());
+  for (const fiveUsed of [0, 79.999, 80, 100]) {
+    const active = plus(fiveUsed, 100, flags);
+    assert.equal(codexAutoIntent(active), "exhausted");
+    assert.deepEqual(pick(active, [lite, alternate]), { target: alternate, reason: "exhausted" });
+    assert.deepEqual(pick(active, [lite]), { target: lite, reason: "exhausted" });
+    assert.equal(codexAutoTargetEligible(active, "plus"), false);
+  }
+  for (const active of [
+    plus(0, 100, { allowed: true, limitReached: true }),
+    plus(0, 100, { allowed: false, limitReached: false }),
+    plus(0, 100, { ...flags, complete: false }),
+    plus(0, 100, { ...flags, status: "error" }),
+    plus(0, 99.999, flags), plus(0, 101, flags),
+    plus(0, 100, { ...flags, windows: [week(100)] }),
+    plus(0, 100, { ...flags, windows: [five(0), week(100), week(100)] }),
+    plus(0, 100, { ...flags, windows: [five(0), week(100), { windowSeconds: 7200, usedPercent: 100 }] }),
+  ]) {
+    assert.equal(codexAutoIntent(active), null);
+    assert.deepEqual(pick(active, [alternate]), noSwitch("active-unavailable"));
+  }
+});
+
+test("reason-specific target revalidation preserves eligibility and plan safety", () => {
+  for (const reason of ["weekly", "threshold", "exhausted", "recovery"]) {
+    assert.equal(codexAutoTargetEligibleForReason(plus(0, 94.999), reason), true);
+    assert.equal(codexAutoTargetEligibleForReason(plus(80, 0), reason), false);
+    assert.equal(codexAutoTargetEligibleForReason(plus(0, 100), reason), false);
+    assert.equal(codexAutoTargetEligibleForReason(plus(0, 0, { complete: false }), reason), false);
+    assert.equal(codexAutoTargetEligibleForReason(plus(0, 95), reason), reason !== "weekly");
+    assert.equal(codexAutoTargetEligibleForReason(proLite(), reason), reason === "threshold" || reason === "exhausted");
+  }
+  for (const reason of [null, undefined, "unchanged", "active-unavailable", "no-target", "unknown"]) {
+    assert.equal(codexAutoTargetEligibleForReason(plus(), reason), false);
+    assert.equal(codexAutoTargetEligibleForReason(proLite(), reason), false);
+  }
+});
+
+test("spendable Plus beats timed reserve; all-reserve fallback uses old score and tolerates missing times", () => {
+  const reserveFast = acct("reserve-fast", atWeekReset(plus(0, 96), NOW + HOUR));
+  const reserveSlow = acct("reserve-slow", atWeekReset(plus(0, 95), NOW + 48 * HOUR));
+  const reserveUnknown = acct("reserve-unknown", plus(0, 95));
+  const spendableUnknown = acct("spendable-unknown", plus(0, 94));
+  for (const active of [plus(80), proLite(), plus(0, 100, { allowed: false, limitReached: true })]) {
+    const reason = codexAutoIntent(active);
+    assert.deepEqual(chooseAt(active, [reserveFast, spendableUnknown]), { target: spendableUnknown, reason });
+    assert.deepEqual(chooseAt(active, [reserveSlow, reserveFast]), { target: reserveFast, reason });
+    assert.deepEqual(chooseAt(active, [reserveUnknown, reserveFast]), { target: reserveFast, reason });
+    assert.deepEqual(chooseAt(active, [reserveUnknown, reserveSlow], NaN), { target: reserveUnknown, reason });
+  }
+});
+
 test("default clock is sampled once per pick, injectable time never samples it", () => {
   const originalNow = Date.now;
   let calls = 0;
   Date.now = () => { calls++; return NOW + (calls - 1) * HOUR; };
   try {
     const first = acct("first", atWeekReset(plus(0, 50), NOW + 48 * HOUR));
-    const second = acct("second", atWeekReset(plus(0, 0), NOW + 96 * HOUR));
+    const second = acct("second", atWeekReset(plus(0, 5), NOW + 96 * HOUR));
     assert.deepEqual(pick(plus(80), [first, second]), { target: first, reason: "threshold" });
     assert.equal(calls, 1);
     chooseAt(plus(80), [first, second]);

@@ -137,8 +137,18 @@ export function createCodexAutoSchedule() {
     const scheduled = next(id, now);
     return { nextAt: scheduled.at, reason: scheduled.reason };
   }
+  // Suppress repeated full candidate scans after a weekly/exhausted no-target
+  // result. Existing longer deadlines and server throttles remain authoritative.
+  function defer(id, now = Date.now(), delay = 5 * MINUTE) {
+    if (typeof id !== 'string' || !id || !validTime(now) || !Number.isSafeInteger(delay) || delay <= 0) return null;
+    const state = states.get(id);
+    if (!state || !clock(state, now)) return null;
+    const at = add(now, delay);
+    if (state.at < at) { state.at = at; state.reason = 'no-target-wait'; }
+    return next(id, now);
+  }
   return {
-    record, recordThrottle, next, due, throttled,
+    record, recordThrottle, next, due, throttled, defer,
     nextAt: (id, now = Date.now()) => next(id, now)?.at ?? null,
     invalidate: (id) => { if (id === undefined) states.clear(); else states.delete(id); },
   };

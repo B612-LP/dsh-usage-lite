@@ -179,6 +179,19 @@ test('incomplete data and Pro Lite use conservative bounded defaults', () => {
   assert.equal(s.due('never', NOW), true);
 });
 
+test('no-target defer bounds scan frequency without shortening existing or server deadlines', () => {
+  const s = createCodexAutoSchedule();
+  record(s, 80);
+  assert.deepEqual(s.defer('a', NOW), { at: NOW + 5 * M, reason: 'no-target-wait' });
+  assert.equal(s.due('a', NOW + 4 * M), false);
+  assert.equal(s.due('a', NOW + 5 * M), true);
+  s.record('b', quota(10), NOW);
+  assert.deepEqual(s.defer('b', NOW), { at: NOW + 10 * M, reason: 'usage' });
+  s.recordThrottle('b', { status: 'error', errorKind: 'rate_limit', retryAfterMs: 30 * M }, NOW);
+  assert.deepEqual(s.defer('b', NOW), { at: NOW + 30 * M, reason: 'rate-limit-server' });
+  assert.equal(s.defer('missing', NOW), null);
+});
+
 test('rollback discards old deadline and rate; invalid clocks do not query', () => {
   const s = createCodexAutoSchedule(); record(s, 0);
   assert.deepEqual(s.next('a', NOW - M), { at: NOW, reason: 'clock-rollback' });

@@ -126,7 +126,7 @@ test("ranked target rejection retries the next authorized candidate with safe ex
   assert.equal(decisions[0].account, accountTag("target").slice(0, 12));
   assert.equal(decisions[0].weeklyRemaining, 80);
   assert.ok(decisions[0].resetInSeconds > 172799 && decisions[0].resetInSeconds <= 172800);
-  assert.ok(decisions[0].score >= 40 && decisions[0].score < 41);
+  assert.ok(decisions[0].score >= 37.5 && decisions[0].score < 38.5);
   assert.equal(decisions[0].fallbackReason, null);
   assert.equal(decisions[1].account, accountTag("second").slice(0, 12));
   assert.equal(decisions[1].weeklyRemaining, 70);
@@ -136,6 +136,19 @@ test("ranked target rejection retries the next authorized candidate with safe ex
   assert.equal(fixture.events.at(-1).outcome, "switched");
   assert.ok(!JSON.stringify(fixture.events).includes(secret));
   assert.ok(!JSON.stringify(fixture.events).includes("openai-codex:"));
+});
+
+test("reserve-only Plus fallback diagnostic reports the actual fallback score", async (t) => {
+  const fixture = await setup(t);
+  const reserve = quota(5);
+  reserve.windows[1].usedPercent = 96;
+  reserve.windows[1].resetAt = Date.now() + 2 * 86400000;
+  fixture.targetQuota(reserve);
+  await fixture.auto.tick();
+  const selected = fixture.events.find((event) => event.type === "switch-attempt");
+  assert.equal(selected.weeklyRemaining, 4);
+  assert.ok(selected.score >= 2 && selected.score < 2.01);
+  assert.equal(fixture.events.at(-1).outcome, "switched");
 });
 
 test("Pro Lite fallback diagnostics do not claim a score influenced selection", async (t) => {

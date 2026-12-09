@@ -74,6 +74,19 @@ test("schedule logging accepts only a bounded timestamp and reason enum", async 
   assert.doesNotMatch(await fs.readFile(file, "utf8"), /secret/);
 });
 
+test("weekly and exhausted decisions retain only allowlisted diagnostic fields", async (t) => {
+  const { file } = await fixture(t);
+  const logger = createCodexAutoLogger({ path: file });
+  await logger.log({ type: "switch-attempt", intent: "weekly", token: "secret" });
+  await logger.log({ type: "switch-attempt", intent: "exhausted" });
+  await logger.log({ type: "candidate-excluded", reason: "weekly-threshold" });
+  await logger.log({ type: "candidate-excluded", reason: "weekly-requires-plus" });
+  await logger.log({ type: "schedule", reason: "no-target-wait" });
+  const records = await entries(file);
+  assert.deepEqual(records.map((r) => r.intent ?? r.reason), ["weekly", "exhausted", "weekly-threshold", "weekly-requires-plus", "no-target-wait"]);
+  assert.doesNotMatch(await fs.readFile(file, "utf8"), /secret/);
+});
+
 test("401 diagnostics retain only their explicit enum values", async (t) => {
   const { file } = await fixture(t);
   const logger = createCodexAutoLogger({ path: file });

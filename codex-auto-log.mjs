@@ -5,11 +5,11 @@ import { dirname, resolve } from "node:path";
 
 const TYPES = new Set(["check-start", "check-end", "check-skipped", "quota", "candidate-excluded", "switch-attempt", "switch-result", "error", "schedule"]);
 const ENUMS = {
-  reason: new Set(["busy", "disposed", "configuring", "unsupported", "state-unreadable", "mode-off", "mode-paused", "not-enrolled", "hold", "current-unavailable", "no-models", "active-account", "recovery-requires-plus", "identity-mismatch", "missing-access", "access-expired", "quota-unavailable", "quota-unauthorized", "plan-mismatch", "incomplete", "blocked", "invalid-windows", "missing-window", "exhausted", "threshold", "catalog-unavailable", "model-unavailable", "source-changed", "state-changed", "commit-precondition", "no-target", "usage", "candidate-wait", "prolite", "auth", "rate_limit", "rate-limit-server", "network", "clock-rollback", "clock-invalid"]),
+  reason: new Set(["busy", "disposed", "configuring", "unsupported", "state-unreadable", "mode-off", "mode-paused", "not-enrolled", "hold", "current-unavailable", "no-models", "active-account", "recovery-requires-plus", "weekly-requires-plus", "weekly-threshold", "no-target-wait", "identity-mismatch", "missing-access", "access-expired", "quota-unavailable", "quota-unauthorized", "plan-mismatch", "incomplete", "blocked", "invalid-windows", "missing-window", "exhausted", "threshold", "catalog-unavailable", "model-unavailable", "source-changed", "state-changed", "commit-precondition", "no-target", "usage", "candidate-wait", "prolite", "auth", "rate_limit", "rate-limit-server", "network", "clock-rollback", "clock-invalid"]),
   phase: new Set(["active", "candidate", "revalidation", "validate-target", "catalog", "commit", "check"]),
   status: new Set(["ok", "error", "unavailable", "unauthorized", "other"]),
   plan: new Set(["plus", "prolite", "other", "unknown"]),
-  intent: new Set(["threshold", "recovery"]),
+  intent: new Set(["threshold", "recovery", "weekly", "exhausted"]),
   outcome: new Set(["switched", "deferred", "rejected", "failed", "no-target", "hold", "current-unavailable", "not-enrolled", "no-models"]),
   category: new Set(["quota-query", "account-switch", "unexpected", "state-read", "state-write", "catalog-query"]),
 };

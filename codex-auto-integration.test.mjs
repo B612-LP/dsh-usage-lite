@@ -137,6 +137,122 @@ test('external active change invalidates schedules and preserves preflight Retry
   assert.ok(!h.calls.includes('a'));
 });
 
+test('weekly scan rejects low weekly Plus and Pro Lite and backs off without missing reset', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[0].usedPercent = 79;
+  h.replies.a.windows[1].usedPercent = 95;
+  h.replies.b.windows[1].usedPercent = 95;
+  let attempts = 0;
+  h.switcher(async () => { attempts++; return null; });
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['a', 'b']);
+  assert.equal(attempts, 0);
+  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold'));
+  assert.ok(h.events.some((e) => e.reason === 'weekly-requires-plus'));
+  h.calls.length = 0;
+  for (let i = 0; i < 4; i++) { h.advance(minute); await h.auto.tick(); }
+  assert.deepEqual(h.calls, []);
+  h.replies.b.windows[1].usedPercent = 0;
+  h.advance(minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['a', 'b']);
+  assert.equal(attempts, 1);
+  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'weekly'));
+});
+
+test('open weekly 100 percent is weekly, not exhausted or Pro Lite fallback', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[1].usedPercent = 100;
+  h.replies.b.windows[1].usedPercent = 95;
+  let attempts = 0;
+  h.switcher(async () => { attempts++; return null; });
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['a', 'b']);
+  assert.equal(attempts, 0);
+  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold'));
+  assert.ok(h.events.some((e) => e.reason === 'weekly-requires-plus'));
+  assert.equal(h.events.at(-1).outcome, 'no-target');
+  h.auto.invalidateSchedule();
+  h.replies.b.windows[1].usedPercent = 94;
+  h.switcher(async (body) => {
+    attempts++;
+    await body.validateTarget(h.entries[1].payload, h.replies.b);
+    body.beforeCommit(h.entries[0].payload);
+    return {};
+  });
+  await h.auto.tick();
+  assert.equal(attempts, 1);
+  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'weekly'));
+  assert.equal(h.events.at(-1).outcome, 'switched');
+});
+
+test('weekly target over 5% passes fresh source, target and commit checks', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[1].usedPercent = 95;
+  h.replies.b.windows[1].usedPercent = 94.99;
+  let committed = false;
+  h.switcher(async (body) => {
+    await body.validateTarget(h.entries[1].payload, h.replies.b);
+    body.beforeCommit(h.entries[0].payload);
+    committed = true;
+    return {};
+  });
+  await h.auto.tick();
+  assert.equal(committed, true);
+  assert.deepEqual(h.calls, ['a', 'b', 'a']);
+  assert.equal(h.events.at(-1).outcome, 'switched');
+});
+
+test('weekly target crossing 5% during final quota check never commits', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[1].usedPercent = 95;
+  let committed = false;
+  h.switcher(async (body) => {
+    const fresh = structuredClone(h.replies.b);
+    fresh.windows[1].usedPercent = 95;
+    await body.validateTarget(h.entries[1].payload, fresh);
+    body.beforeCommit(h.entries[0].payload);
+    committed = true;
+    return {};
+  });
+  await h.auto.tick();
+  assert.equal(committed, false);
+  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold' && e.phase === 'validate-target'));
+});
+
+test('weekly source changing intent before commit aborts and next scan re-evaluates', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[1].usedPercent = 95;
+  let committed = false, attempts = 0;
+  h.switcher(async (body) => {
+    attempts++;
+    h.replies.a.windows[0].usedPercent = 100;
+    await body.validateTarget(h.entries[1].payload, h.replies.b);
+    body.beforeCommit(h.entries[0].payload);
+    committed = true;
+    return {};
+  });
+  await h.auto.tick();
+  assert.equal(committed, false);
+  assert.ok(h.events.some((e) => e.reason === 'source-changed'));
+  h.advance(10 * minute);
+  h.switcher(async () => { attempts++; return null; });
+  await h.auto.tick();
+  assert.equal(attempts, 2);
+  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'threshold'));
+});
+
+test('exhausted weekly source may use existing Pro Lite fallback', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
+  h.replies.a.windows[1].usedPercent = 100;
+  h.replies.a.allowed = false; h.replies.a.limitReached = true;
+  h.replies.b.windows[0].usedPercent = 95;
+  const attempted = [];
+  h.switcher(async (body) => { attempted.push(body.id); return null; });
+  await h.auto.tick();
+  assert.deepEqual(attempted, ['openai-codex:c']);
+  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'exhausted'));
+});
+
 test('in-flight 429 survives refresh invalidation without installing stale quota', async (t) => {
   const h = await setup(t);
   let release, started;
