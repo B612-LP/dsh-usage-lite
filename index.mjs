@@ -1113,7 +1113,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     switchingAccount = true;
     try {
       await ensureQuotas();
-      const result = await runSwitch({ ...body, beforeCommit: auto.pauseForManual });
+      const guard = auto.prepareManual();
+      const { strict, ...callbacks } = guard;
+      const result = await runSwitch({ ...body, ...callbacks }, strict
+        ? (payload, account) => queryCodexQuota(payload, account, { strictIdentity: true }).catch(() => ({ status: "error" }))
+        : queryCodexQuota);
       // Credentials are already committed. Cache writes remain best-effort.
       await quotaRefresh;
       const identity = { id: result.id, accountTag: accountTag(result.accountId) };
@@ -1178,6 +1182,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         } catch (error) {
           return jsonRoute(res, error instanceof AccountSwitchError ? error.status : 500, {
             ok: false, error: error instanceof AccountSwitchError ? error.message : "账号额度操作失败，请刷新后核对",
+            ...(error instanceof AccountSwitchError && error.code ? { code: error.code } : {}),
           });
         }
       }

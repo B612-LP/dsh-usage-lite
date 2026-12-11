@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { accountTag } from "./codex-renewal.mjs";
+import { createCodexAutoStore } from "./codex-auto-state.mjs";
+import { join } from "node:path";
+import { readFile, writeFile } from "node:fs/promises";
+import { codexRecord } from "./account-switch.mjs";
 import { deferred, fixture, grant, host, jwt } from "./host-fixture.test-helpers.mjs";
 
 const quotaUrl = "https://chatgpt.com/backend-api/wham/usage";
@@ -318,7 +322,7 @@ test("active Plus at 80 cannot trigger if the provider disallows it or returns 4
     assert.deepEqual(catalogAccounts(h), []);
     assert.equal(activeId(await h.get()), ids.alpha);
   }
-  assert.equal(f.store.calls, 0);
+  assert.equal(f.store.calls, 1); // enabling now serializes state with credential commits
   assert.deepEqual(h.refreshes, []);
 });
 
@@ -334,7 +338,7 @@ test("an enrolled inactive grant that expires is neither queried nor renewed aut
   assert.deepEqual(quotaAccounts(h), ["a"]);
   assert.deepEqual(catalogAccounts(h), []);
   assert.deepEqual(h.refreshes, []);
-  assert.equal(f.store.calls, 0);
+  assert.equal(f.store.calls, 1); // enable lock only
   assert.equal(activeId(await h.get()), ids.alpha);
 });
 
@@ -411,7 +415,7 @@ test("an enrolled label reused for a different account does not enroll that iden
   assert.equal(f.store.writes, 0);
 });
 
-test("a failed manual switch stays on; success pauses across reload until resumed; disabled hosts stop polling", async (t) => {
+test("failed and successful manual switches preserve on across reload; disabled hosts stop polling", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
   await h.get(true);
@@ -424,23 +428,15 @@ test("a failed manual switch stays on; success pauses across reload until resume
   quota.z = other("prolite");
   const switched = await manual(h, ids.backup);
   assert.equal(switched.status, 200);
-  assert.equal(switched.autoSwitch.mode, "paused");
+  assert.equal(switched.autoSwitch.mode, "on");
   assert.equal(activeId(switched), ids.backup);
   h.dispose();
-  assert.deepEqual(h.timerCounts(), { schedules: 1, disposals: 1 });
 
   const reopened = open();
-  const paused = await reopened.get();
-  assert.equal(paused.autoSwitch.mode, "paused");
-  assert.deepEqual([...paused.autoSwitch.accountIds].sort(), [ids.alpha, ids.backup, ids.beta].sort());
-  await reopened.tick({ required: false });
-  assert.deepEqual(reopened.requests, []);
-  assert.deepEqual(reopened.subscriptionRequests, []);
+  const restored = await reopened.get();
+  assert.equal(restored.autoSwitch.mode, "on");
+  assert.deepEqual([...restored.autoSwitch.accountIds].sort(), [ids.alpha, ids.backup, ids.beta].sort());
   assert.equal(f.store.writes, 1);
-
-  const resumed = await post(reopened, { operation: "resume" });
-  assert.equal(resumed.status, 200);
-  assert.equal(resumed.autoSwitch.mode, "on");
   await reopened.tick();
   const recovered = activeId(await reopened.get());
   assert.ok([ids.alpha, ids.beta].includes(recovered));
@@ -458,6 +454,212 @@ test("a failed manual switch stays on; success pauses across reload until resume
   assert.equal(f.store.writes, 2);
   reopened.dispose();
   assert.equal((await open().get()).autoSwitch.mode, "off");
+});
+
+test("manual Plus switching uses inclusive reserves and fails closed on incomplete data", async (t) => {
+  const { f, quota, open } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  const invalid = [
+    [plus(80, 20), "AUTO_TARGET_FIVE_HOUR_LIMIT"],
+    [plus(100, 20, { allowed: false, limit_reached: true }), "AUTO_TARGET_FIVE_HOUR_LIMIT"],
+    [plus(79, 95), "AUTO_TARGET_WEEKLY_RESERVE"],
+    [plus(79, 100, { allowed: false, limit_reached: true }), "AUTO_TARGET_WEEKLY_RESERVE"],
+    [other("plus"), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+    [plus(5, 10, { allowed: null }), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+    [plus(5, 10, { secondary_window: window(10, 18000) }), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+    [json({ plan_type: "plus", rate_limit: { allowed: true, limit_reached: false, primary_window: window(5, 18000), secondary_window: window(10, 604800) }, additional_rate_limits: [{}] }), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+    [other("unknown"), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+    [json({}, 503), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
+  ];
+  for (const [reply, code] of invalid) {
+    quota.b = reply;
+    const response = await manual(h, ids.beta);
+    assert.equal(response.status, 422, JSON.stringify(response));
+    assert.equal(response.code, code);
+    assert.equal(f.store.writes, 0);
+    assert.equal((await h.get()).autoSwitch.mode, "on");
+    assert.equal((await f.store.read()).payload.accountId, "a");
+  }
+  quota.b = plus(79.99, 94.99);
+  const response = await manual(h, ids.beta);
+  assert.equal(response.status, 200);
+  assert.equal(response.autoSwitch.mode, "on");
+  assert.equal((await f.store.read()).payload.accountId, "b");
+});
+
+test("a thrown quota request fails before committing and does not expose its details", async (t) => {
+  const { f, open, intercept } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  intercept(async (url, account) => { if (url === quotaUrl && account === "b") throw new Error("PRIVATE_UPSTREAM_FAILURE"); });
+  const response = await manual(h, ids.beta);
+  assert.equal(response.status, 422);
+  assert.equal(response.code, "AUTO_TARGET_QUOTA_UNAVAILABLE");
+  assert.doesNotMatch(JSON.stringify(response), /PRIVATE_UPSTREAM_FAILURE/);
+  assert.equal(f.store.writes, 0);
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal((await h.get()).autoSwitch.mode, "on");
+});
+
+test("unreadable automatic state fails closed with a pre-commit error", async (t) => {
+  const { f, open } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  const path = join(f.home, "usage-lite", "codex-auto-switch.json");
+  await writeFile(path, "{invalid-state", { mode: 0o600 });
+  const before = await readFile(path, "utf8");
+  h.requests.length = 0;
+  const response = await manual(h, ids.beta);
+  assert.equal(response.status, 503);
+  assert.equal(response.code, "AUTO_STATE_UNAVAILABLE");
+  assert.equal(response.error, "无法读取自动换号状态，未切换；请检查状态后重试");
+  assert.equal(await readFile(path, "utf8"), before);
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal(f.store.writes, 0);
+  assert.deepEqual(h.requests, []);
+});
+
+test("state becoming unreadable during preflight still rejects before commit", async (t) => {
+  const { f, open, intercept } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  const path = join(f.home, "usage-lite", "codex-auto-switch.json");
+  intercept(async (url, account) => {
+    if (url === quotaUrl && account === "b") await writeFile(path, "{invalid-state", { mode: 0o600 });
+  });
+  const response = await manual(h, ids.beta);
+  assert.equal(response.status, 503);
+  assert.equal(response.code, "AUTO_STATE_UNAVAILABLE");
+  assert.equal(await readFile(path, "utf8"), "{invalid-state");
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal(f.store.writes, 0);
+});
+
+test("off allows nonmember and above-threshold Plus with prior behavior", async (t) => {
+  const { f, quota, open } = await accounts(t);
+  const h = open();
+  quota.omitted = plus(100, 100, { allowed: false, limit_reached: true });
+  const response = await manual(h, ids.omitted);
+  assert.equal(response.status, 200);
+  assert.equal(response.autoSwitch.mode, "off");
+  assert.equal((await f.store.read()).payload.accountId, "omitted");
+});
+
+test("a verified target refresh can persist even if Plus quota later rejects", async (t) => {
+  const { f, grants, quota, open } = await accounts(t);
+  const rotated = grant("b", { refresh: "ROTATED-B" });
+  const h = open({ refreshTokens: async () => { assert.equal(f.store.locked, true); grants.b = rotated; return rotated; } });
+  await enable(h, ["alpha", "beta"]);
+  await f.snapshot("beta", { ...grants.b, expires: 1, access: jwt("b", 1) });
+  quota.b = plus(80);
+  const response = await manual(h, ids.beta);
+  assert.equal(response.status, 422);
+  assert.equal(response.code, "AUTO_TARGET_FIVE_HOUR_LIMIT");
+  assert.equal(codexRecord(await f.saved("beta")).fields.refresh, "ROTATED-B");
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal(f.store.writes, 0);
+  assert.equal((await h.get()).autoSwitch.mode, "on");
+});
+
+test("configuration waits for a target refresh and prevents its stale manual commit", { timeout: 5_000 }, async (t) => {
+  const { f, grants, open } = await accounts(t);
+  const ready = deferred(), release = deferred();
+  const rotated = grant("b", { refresh: "ROTATED-B" });
+  const h = open({ refreshTokens: async () => {
+    assert.equal(f.store.locked, true);
+    ready.resolve();
+    await release.promise;
+    grants.b = rotated;
+    return rotated;
+  } });
+  await enable(h, ["alpha", "beta"]);
+  await f.snapshot("beta", { ...grants.b, expires: 1, access: jwt("b", 1) });
+  const switching = manual(h, ids.beta);
+  let disabling;
+  try {
+    await ready.promise;
+    disabling = post(h, { operation: "disable" });
+    // Ensure disable reaches configure and is queued behind the refresh lock.
+    for (let i = 0; i < 50 && f.store.calls < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.store.calls, 3);
+  } finally { release.resolve(); }
+  const [switched, disabled] = await Promise.all([switching, disabling]);
+  assert.equal(disabled.status, 200);
+  assert.equal(switched.status, 409);
+  assert.equal(switched.code, "AUTO_STATE_CHANGED");
+  assert.equal(codexRecord(await f.saved("beta")).fields.refresh, "ROTATED-B");
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal(f.store.writes, 0);
+  assert.equal((await h.get()).autoSwitch.mode, "off");
+});
+
+test("on rejects nonmembers and reused labels before querying; paused retains old behavior", async (t) => {
+  const { f, grants, quota, open } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  h.requests.length = 0;
+  const omitted = await manual(h, ids.omitted);
+  assert.equal(omitted.status, 422);
+  assert.equal(omitted.code, "AUTO_TARGET_NOT_ENROLLED");
+  assert.match(omitted.error, /加入名单.*关闭自动换号/);
+  assert.deepEqual(h.requests, []);
+  await f.snapshot("beta", grants.replacement);
+  const reused = await manual(h, ids.beta);
+  assert.equal(reused.code, "AUTO_TARGET_NOT_ENROLLED");
+  assert.deepEqual(h.requests, []);
+  assert.equal(f.store.writes, 0);
+  const stateStore = createCodexAutoStore(join(f.home, "usage-lite", "codex-auto-switch.json"));
+  const on = stateStore.read();
+  stateStore.write(on, { ...on, mode: "paused" });
+  quota.omitted = plus(100, 100, { allowed: false, limit_reached: true });
+  const switched = await manual(h, ids.omitted);
+  assert.equal(switched.status, 200);
+  assert.equal(switched.autoSwitch.mode, "paused");
+  assert.deepEqual(switched.autoSwitch.accountIds.sort(), [ids.alpha, ids.beta].sort());
+  assert.equal((await f.store.read()).payload.accountId, "omitted");
+});
+
+test("turning automation off while manual quota is in flight aborts the old manual decision", { timeout: 5_000 }, async (t) => {
+  const { f, open, intercept } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  const ready = deferred(), release = deferred();
+  intercept(async (url, account) => { if (url === quotaUrl && account === "b") { ready.resolve(); await release.promise; } });
+  const request = manual(h, ids.beta);
+  try {
+    await ready.promise;
+    assert.equal((await post(h, { operation: "disable" })).status, 200);
+  } finally { release.resolve(); }
+  const response = await request;
+  assert.equal(response.status, 409);
+  assert.equal(response.code, "AUTO_STATE_CHANGED");
+  assert.equal(f.store.writes, 0);
+  assert.equal((await f.store.read()).payload.accountId, "a");
+  assert.equal((await h.get()).autoSwitch.mode, "off");
+});
+
+test("manual switch cannot race an in-flight automatic decision or overwrite its result", { timeout: 5_000 }, async (t) => {
+  const { f, quota, open, intercept } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(90);
+  const ready = deferred(), release = deferred();
+  intercept(async (url, account) => { if (url.startsWith(modelsUrl) && account === "b") { ready.resolve(); await release.promise; } });
+  const automatic = Promise.resolve(h.tick());
+  try {
+    await ready.promise;
+    const response = await manual(h, ids.beta);
+    assert.equal(response.status, 409);
+    assert.match(response.error, /操作正在进行/);
+    assert.equal(f.store.writes, 0);
+  } finally { release.resolve(); await automatic; }
+  assert.equal(f.store.writes, 1);
+  assert.equal((await f.store.read()).payload.accountId, "b");
+  const response = await manual(h, ids.beta); // stale active-account expectation
+  assert.equal(response.status, 409);
+  assert.equal(f.store.writes, 1);
+  assert.equal((await h.get()).autoSwitch.mode, "on");
 });
 
 test("a Codex model selected during the catalog check blocks committing the older decision", { timeout: 5_000 }, async (t) => {
@@ -528,7 +730,7 @@ test("overlapping timer ticks do not start a second check or overwrite an extern
   } finally { release.resolve(); await Promise.all([first, second]); }
   assert.equal(quotaAccounts(h).filter((account) => account === "a").length, 2, "one poll checks the active account once up front and once again before committing");
   assert.deepEqual(catalogAccounts(h), ["b"]);
-  assert.equal(f.store.calls, 1, "exercise the live-identity check inside the credential lock once");
+  assert.equal(f.store.calls, 2, "enable plus one live-identity check inside the credential lock");
   assert.equal(f.store.writes, 0);
   assert.equal((await f.store.read()).payload.accountId, "omitted");
 });

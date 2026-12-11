@@ -193,6 +193,18 @@ test('enabling sends exact selection, retains roster, and newcomers stay out unt
   assert.deepEqual(JSON.parse(app.calls[1].opts.body), { operation: 'enable', accountIds: [...roster, spare.id], rosterTag: 'a'.repeat(64) });
 });
 
+test('manual switch guidance stays visible and does not promise an automatic pause', () => {
+  const app = setup({ data: snapshot('on', roster) });
+  assert.match(text(app.render()), /手动切换仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%/);
+  button(app, '管理参与账号').props.onClick();
+  const copy = text(app.render());
+  assert.match(copy, /手动切换不会暂停/);
+  assert.match(copy, /额度无法确认时不能切换/);
+  assert.match(copy, /先加入参与名单或关闭自动换号/);
+  assert.match(copy, /手动切换不会开启/);
+  assert.doesNotMatch(copy, /手动换号会暂停自动换号/);
+});
+
 test('pending plans direct to the quota query; saved but ineligible accounts can be removed', () => {
   const app = setup({ data: snapshot('on', [...roster, ineligible[3].id]) });
   button(app, '管理参与账号').props.onClick();

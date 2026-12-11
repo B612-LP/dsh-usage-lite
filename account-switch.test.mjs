@@ -246,7 +246,7 @@ test("HTTP switch requires action header, same-origin owner, and exact JSON body
 
 test("successful switch is not reported as a failure when the quota cache cannot be persisted", async (t) => {
   const f = await fixture(t);
-  await writeFile(join(f.home, "usage-lite"), "not-a-directory");
+  await mkdir(join(f.home, "usage-lite", "quotas.json"), { recursive: true });
   const h = host(t, f, { quotaRequest: async () => quotaReply() });
   const result = await post(h, valid, { origin: undefined });
   assert.equal(result.status, 200); assert.equal(result.ok, true);

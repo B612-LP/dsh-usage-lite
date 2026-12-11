@@ -282,7 +282,7 @@ window.__ModuleLoader__.load({
 				? `${account.displayName}（快照：${account.label}）` : account.label;
 		}
 
-		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, extra }) {
+		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, extra, switchError = null }) {
 			// extra 只接受 React 元素；防御 .map 回调把数组下标当第二参传进来的情况。
 			const chip = extra != null && typeof extra === "object" ? extra : null;
 			const account = p.account;
@@ -304,6 +304,8 @@ window.__ModuleLoader__.load({
 						}, switching === p.id ? "切换中…" : "切换使用") : null),
 				account ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
 					accountName(account)) : null,
+				switchError ? e("div", { role: "alert", style: { ...css.error, marginTop: 6, overflowWrap: "anywhere" } },
+					`切换到 ${accountName(account)}：${switchError}`) : null,
 				p.providerId === "openai-codex" ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere", fontVariantNumeric: "tabular-nums" } },
 					subscriptionText(p.subscription)) : null,
 				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
@@ -327,14 +329,14 @@ window.__ModuleLoader__.load({
 
 		// 多个 Codex 账号默认折叠：只显示当前使用的那张卡，其余收进一行可展开的开关里。
 		// 单账号时直接平铺原卡；展开状态只是组件内临时状态，不持久化，切号成功后自动收起。
-		function CodexAccountGroup({ cards, onSwitch, switching = null, disabled = false, canSwitch = true, renderCard }) {
+		function CodexAccountGroup({ cards, onSwitch, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, renderCard }) {
 			const [expanded, setExpanded] = React.useState(false);
-			// switching 从某账号 id 回到 null = 一次切换流程结束（无论成败），此时收起。
+			// 切换结束后只有成功才收起；失败时保留目标卡和错误提示，方便处理。
 			const wasSwitching = React.useRef(false);
 			React.useEffect(() => {
 				if (switching !== null) wasSwitching.current = true;
-				else if (wasSwitching.current) { wasSwitching.current = false; setExpanded(false); }
-			}, [switching]);
+				else if (wasSwitching.current) { wasSwitching.current = false; if (!switchError) setExpanded(false); }
+			}, [switching, switchError]);
 			if (cards.length <= 1) return cards.map((p) => renderCard(p));
 			const active = cards.filter((p) => p.account?.active === true);
 			const others = cards.filter((p) => p.account?.active !== true);
@@ -349,7 +351,11 @@ window.__ModuleLoader__.load({
 				onClick: () => setExpanded((prev) => !prev),
 			}, expanded ? "收起 ▴" : `+${others.length} 其他账号 ▾`);
 			const visible = expanded ? ordered : ordered.slice(0, Math.max(1, active.length));
+			const hiddenErrorTarget = switchError && !visible.some((p) => p.id === switchErrorTarget)
+				? cards.find((p) => p.id === switchErrorTarget) : null;
 			return e("div", { style: css.codexGroup, "data-codex-group": expanded ? "expanded" : "collapsed" },
+				hiddenErrorTarget ? e("div", { role: "alert", style: css.error },
+					`切换到 ${accountName(hiddenErrorTarget.account)}：${switchError}`) : null,
 				e("div", { style: css.codexGroupGrid },
 					visible.map((p, i) => (i === 0 && active.length > 0) || (i === 0 && !expanded)
 						? renderCard(p, toggle)
@@ -425,7 +431,7 @@ window.__ModuleLoader__.load({
 					"当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
 				lastSwitch ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } }, lastSwitch) : null,
 				editing ? e("div", null,
-					e("div", { style: css.muted }, "当前 Plus 的 5 小时额度已用 ≥80% 或确认周额度耗尽时，优先切到合格 Plus，必要时尝试 Pro Lite 兜底。否则，周额度剩余 ≤5% 时，仅尝试切到周额度剩余 >5% 且额度、模型均可用的已选 Plus。有合格 Plus 时会从 Pro Lite 切回；Plus 目标的 5 小时额度须已用 <80%。不因网络错误换号，不更改模型。手动换号会暂停自动换号。"),
+					e("div", { style: css.muted }, "当前 Plus 的 5 小时额度已用 ≥80% 或确认周额度耗尽时，优先切到合格 Plus，必要时尝试 Pro Lite 兜底。否则，周额度剩余 ≤5% 时，仅尝试切到周额度剩余 >5% 且额度、模型均可用的已选 Plus。有合格 Plus 时会从 Pro Lite 切回；Plus 目标的 5 小时额度须已用 <80%。不因网络错误换号，不更改模型。自动换号开启时，手动切换不会暂停；目标须在参与名单中。Plus 目标的 5 小时额度须已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 按原有额度校验；套餐无法确认或已变化时不能切换。目标不在名单中时，请先加入参与名单或关闭自动换号。自动换号关闭时，手动切换不会开启它。"),
 					e("fieldset", { style: css.autoOptions, disabled },
 						e("legend", { style: css.muted }, "选择参与账号（新账号不会自动加入）"),
 						e("div", { style: css.headRow }, options.map((id) => {
@@ -494,7 +500,7 @@ window.__ModuleLoader__.load({
 				operationLock.current = true;
 				const version = ++requestVersion.current;
 				const isCurrent = () => version === requestVersion.current;
-				setState((prev) => ({ ...prev, busy: true, renewing: false, error: null, notice: null }));
+				setState((prev) => ({ ...prev, busy: true, renewing: false, error: null, notice: null, switchErrorTarget: null }));
 				let stopPolling = null;
 				const stopProgress = () => {
 					if (stopPolling === null) return;
@@ -566,15 +572,18 @@ window.__ModuleLoader__.load({
 				const active = activeCodex(state.data);
 				const activeTag = active ? state.data.activeAccountTag : null;
 				if (active && (typeof activeTag !== "string" || !activeTag)) {
-					setState((prev) => ({ ...prev, notice: null, error: "无法确认当前账号，请刷新页面后再切换。" }));
+					setState((prev) => ({ ...prev, notice: null, switchErrorTarget: target.id, switchErrorTargetName: accountName(target.account), error: "无法确认当前账号，请刷新页面后再切换。" }));
 					return;
 				}
 				// Only this explicit confirmation can dispatch the write request.
-				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active ? accountName(active.account) : "未连接"}\n切换到：${accountName(target.account)}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。`)) return;
+				const manualPolicy = state.data?.autoSwitch?.mode === "on"
+					? "自动换号将继续运行。目标须在参与名单中，套餐须确认且未变化。Plus 目标的 5 小时额度须已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 按原有额度校验。目标不在名单中时，请先加入参与名单或关闭自动换号。"
+					: state.data?.autoSwitch?.mode === "off" ? "自动换号当前关闭，手动切换不会开启它。" : "";
+				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active ? accountName(active.account) : "未连接"}\n切换到：${accountName(target.account)}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。${manualPolicy ? `\n\n${manualPolicy}` : ""}`)) return;
 				operationLock.current = true;
 				const version = ++requestVersion.current;
 				const isCurrent = () => version === requestVersion.current;
-				setState((prev) => ({ ...prev, switching: target.id, error: null, notice: null }));
+				setState((prev) => ({ ...prev, switching: target.id, switchErrorTarget: target.id, switchErrorTargetName: accountName(target.account), error: null, notice: null }));
 				try {
 					const response = await fetch("/usage-lite/accounts/switch", {
 						method: "POST",
@@ -587,6 +596,17 @@ window.__ModuleLoader__.load({
 						return;
 					}
 					const data = await response.json();
+					if (!response.ok && data?.ok === false && typeof data.error === "string" && data.error.trim()) {
+						const rejected = (response.status === 422 && ["AUTO_TARGET_NOT_ENROLLED", "AUTO_TARGET_QUOTA_UNAVAILABLE", "AUTO_TARGET_FIVE_HOUR_LIMIT", "AUTO_TARGET_WEEKLY_RESERVE"].includes(data.code))
+							|| (response.status === 409 && data.code === "AUTO_STATE_CHANGED")
+							|| (response.status === 503 && data.code === "AUTO_STATE_UNAVAILABLE");
+						const updated = await readQuotaSnapshot().catch(() => null);
+						if (isCurrent()) setState((prev) => ({
+							...prev, data: updated ?? prev.data,
+							error: rejected ? data.error : `${data.error} 切换结果未确认，请核对「DSH 当前使用」标记；未自动重试切换。`,
+						}));
+						return;
+					}
 					if (!response.ok || data?.ok !== true || activeCodex(data)?.id !== target.id) throw new Error("switch outcome not confirmed");
 					if (isCurrent()) setState((prev) => ({
 						...prev, data, notice: `已全局切换到 ${accountName(target.account)}，之后所有 GPT 新请求使用此账号。`,
@@ -619,7 +639,7 @@ window.__ModuleLoader__.load({
 				operationLock.current = true;
 				const version = ++requestVersion.current;
 				const isCurrent = () => version === requestVersion.current;
-				setState((prev) => ({ ...prev, autoOperation: operation, error: null, notice: null }));
+				setState((prev) => ({ ...prev, autoOperation: operation, error: null, notice: null, switchErrorTarget: null }));
 				try {
 					const response = await fetch("/usage-lite/accounts/auto-switch", {
 						method: "POST", mode: "same-origin", redirect: "error",
@@ -739,6 +759,7 @@ window.__ModuleLoader__.load({
 			};
 			const renderCard = (p, extra = null) => e(QuotaProviderCard, {
 				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, extra: extra?.type === "button" ? extra : null,
+				switchError: p.id === state.switchErrorTarget ? state.error : null,
 			});
 			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
 			return e("div", null,
@@ -756,13 +777,15 @@ window.__ModuleLoader__.load({
 						onClick: queryOnClick,
 					}, state.busy ? "查询中…（几秒）" : "查询额度与权益")),
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
-				state.error === null ? null : e("div", { role: "alert", style: css.error }, state.error),
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
 				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "手动切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
 				auto ? e(AutoSwitchControls, { auto, cards: codexCards, activeId: activeCodex(state.data)?.id, disabled,
 					operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
+				canSwitch && auto?.mode === "on" ? e("div", { style: css.muted }, "手动切换仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%。") : null,
+				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
+					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
-					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, disabled, canSwitch, renderCard }),
+					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, renderCard }),
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 

@@ -34,6 +34,28 @@ function openWindows(quota, plan, { exhaustedPlusSource = false } = {}) {
   return windows;
 }
 
+// Manual switching while automation is on requires both Plus reserves, regardless
+// of the automatic switch reason. Never infer a missing window or provider flag.
+export function codexManualPlusQuotaReason(quota) {
+  if (quota?.status !== "ok" || quota.plan !== PLUS || quota.complete !== true || !Array.isArray(quota.windows)) return "unavailable";
+  const windows = new Map();
+  for (const w of quota.windows) {
+    const seconds = w?.windowSeconds, percent = w?.usedPercent;
+    if (!Number.isSafeInteger(seconds) || seconds <= 0 || windows.has(seconds)
+        || !Number.isFinite(percent) || percent < 0 || percent > 100) return "unavailable";
+    windows.set(seconds, percent);
+  }
+  if (!windows.has(FIVE_HOURS) || !windows.has(SEVEN_DAYS)) return "unavailable";
+  const flagsValid = (quota.allowed === true && quota.limitReached === false)
+    || (quota.allowed === false && quota.limitReached === true);
+  if (!flagsValid) return "unavailable";
+  if (windows.get(FIVE_HOURS) >= CODEX_AUTO_PLUS_SWITCH_AT) return "five-hour";
+  if (100 - windows.get(SEVEN_DAYS) <= CODEX_AUTO_PLUS_WEEKLY_RESERVE) return "weekly";
+  if (quota.allowed !== true || quota.limitReached !== false
+      || [...windows.values()].some((percent) => percent >= 100)) return "unavailable";
+  return null;
+}
+
 export function codexAutoTargetEligible(quota, plan) {
   const windows = openWindows(quota, plan);
   const limit = plan === PLUS ? CODEX_AUTO_PLUS_SWITCH_AT : CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT;

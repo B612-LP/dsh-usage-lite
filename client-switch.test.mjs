@@ -43,7 +43,7 @@ function setup({ data = snapshot, confirm = () => true, fetch = async () => ({ o
     get state() { return state; }, calls,
     card: (props) => client.QuotaProviderCard(props),
     render: () => { cursor = 0; slot = 0; effects.length = 0; return client.QuotaSection(); },
-    expand: () => { slots[1] = true; },
+    expand: () => { slots[data?.autoSwitch ? 2 : 1] = true; },
     runEffects: () => { effects.pop()?.(); },
   };
 }
@@ -89,6 +89,27 @@ test('cancelled global confirmation never sends a request', async () => {
   assert.match(prompts[0], /所有 GPT 会话/);
   assert.match(prompts[0], /后续自动执行/);
   assert.equal(app.state.switching, null);
+});
+
+test('manual switch confirmation explains the on and off policies without enabling auto-switch', async () => {
+  for (const mode of ['on', 'off']) {
+    const prompts = [];
+    const data = { ...snapshot, autoSwitch: { supported: true, mode, accountIds: [current.id, target.id] } };
+    const result = { ...switched, autoSwitch: data.autoSwitch };
+    const app = setup({ data, confirm: (message) => { prompts.push(message); return true; }, fetch: async () => ({ ok: true, json: async () => result }) });
+    await handler(app)(target);
+    assert.equal(app.calls.length, 1);
+    assert.equal(app.calls[0][0], '/usage-lite/accounts/switch');
+    assert.equal(app.state.data.autoSwitch.mode, mode);
+    if (mode === 'on') {
+      assert.match(prompts[0], /自动换号将继续运行/);
+      assert.match(prompts[0], /参与名单/);
+      assert.match(prompts[0], /Plus 目标的 5 小时额度须已用 <80%/);
+      assert.match(prompts[0], /周额度剩余 >5%/);
+      assert.match(prompts[0], /额度无法确认时不能切换/);
+      assert.match(prompts[0], /先加入参与名单或关闭自动换号/);
+    } else assert.match(prompts[0], /当前关闭，手动切换不会开启/);
+  }
 });
 
 test('confirmed switch sends exact guarded payload and uses server active identity', async () => {
@@ -152,6 +173,65 @@ test('server rejection and mismatched active identity never claim success', asyn
     assert.equal(app.state.notice, null);
     assert.ok(app.state.error);
     assert.equal(app.state.switching, null);
+  }
+});
+
+test('structured auto-policy rejections show host reason and keep the target expanded', async () => {
+  for (const [status, code, error] of [
+    [422, 'AUTO_TARGET_NOT_ENROLLED', '目标未加入参与名单，请先加入参与名单或关闭自动换号'],
+    [422, 'AUTO_TARGET_QUOTA_UNAVAILABLE', '目标额度无法确认，未切换'],
+    [422, 'AUTO_TARGET_FIVE_HOUR_LIMIT', '目标 5 小时额度已用 ≥80%，未切换'],
+    [422, 'AUTO_TARGET_WEEKLY_RESERVE', '目标周额度剩余 ≤5%，未切换'],
+    [409, 'AUTO_STATE_CHANGED', '自动换号状态或名单已变化，请重新确认'],
+    [503, 'AUTO_STATE_UNAVAILABLE', '自动换号状态不可读取，未切换'],
+  ]) {
+    const app = setup({ fetch: async (_url, opts) => opts?.method === 'POST'
+      ? { ok: false, status, json: async () => ({ ok: false, code, error }) }
+      : { ok: true, json: async () => snapshot } });
+    app.expand();
+    const pending = handler(app)(target);
+    app.render(); app.runEffects();
+    await pending;
+    app.render(); app.runEffects();
+    const tree = app.render();
+    const targetCard = nodes(tree, (n) => n.props?.p?.id === target.id)[0];
+    assert.ok(targetCard);
+    const alerts = nodes(tree, (n) => n.props?.role === 'alert');
+    assert.equal(alerts.length, 1);
+    assert.equal(nodes(targetCard, (n) => n.props?.role === 'alert')[0].children[0], `切换到 beta：${error}`);
+    toggle(tree).props.onClick();
+    const collapsed = app.render();
+    const collapsedAlerts = nodes(collapsed, (n) => n.props?.role === 'alert');
+    assert.equal(collapsedAlerts.length, 1);
+    assert.equal(collapsedAlerts[0].children[0], `切换到 beta：${error}`);
+    assert.equal(app.state.notice, null);
+    assert.equal(app.calls.length, 2);
+    assert.equal(app.calls.filter(([, opts]) => opts?.method === 'POST').length, 1);
+  }
+});
+
+test('a rejected target missing from the reconciled snapshot still shows its error', async () => {
+  const error = '目标额度无法确认，未切换';
+  const app = setup({ fetch: async (_url, opts) => opts?.method === 'POST'
+    ? { ok: false, status: 422, json: async () => ({ ok: false, code: 'AUTO_TARGET_QUOTA_UNAVAILABLE', error }) }
+    : { ok: true, json: async () => ({ ...snapshot, providers: [current] }) } });
+  await handler(app)(target);
+  const alerts = nodes(app.render(), (n) => n.props?.role === 'alert');
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0].children[0], `切换到 beta：${error}`);
+});
+
+test('other server errors retain the reason but do not claim the switch was rejected', async () => {
+  for (const [status, code] of [[422, 'UNKNOWN_CODE'], [500, 'AUTO_TARGET_QUOTA_UNAVAILABLE'], [502, undefined], [503, undefined], [503, 'OTHER_ERROR'], [500, 'AUTO_STATE_UNAVAILABLE']]) {
+    const app = setup({ fetch: async (_url, opts) => opts?.method === 'POST'
+      ? { ok: false, status, json: async () => ({ ok: false, code, error: '后端报告额度查询失败' }) }
+      : { ok: true, json: async () => switched } });
+    await handler(app)(target);
+    assert.match(app.state.error, /后端报告额度查询失败/);
+    assert.match(app.state.error, /切换结果未确认/);
+    assert.match(app.state.error, /未自动重试/);
+    assert.equal(app.state.notice, null);
+    assert.equal(app.state.data.providers.find((p) => p.account.active).id, target.id);
   }
 });
 

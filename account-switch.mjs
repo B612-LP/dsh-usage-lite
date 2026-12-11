@@ -9,7 +9,7 @@ const KEY = `  ${CODEX_KEY}:`;
 const flights = new Set();
 
 export class AccountSwitchError extends Error {
-  constructor(message, status = 400) { super(message); this.status = status; }
+  constructor(message, status = 400, code = undefined) { super(message); this.status = status; this.code = code; }
 }
 const fail = (message, status = 400) => { throw new AccountSwitchError(message, status); };
 
@@ -145,7 +145,7 @@ function snapshotBlock(payload) {
 
 /** Preflight never installs a target until its authenticated quota request succeeds. */
 export async function switchCodexAccount({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
-  expectedTargetAccountTag, allowRefresh = true, validateTarget, beforeCommit }) {
+  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit }) {
   if (!canModifyCodex(credentials)) fail("当前环境不支持安全切换 Codex 账号", 503);
   if (flights.has(dshHome)) fail("已有账号切换正在进行，请稍候", 409);
   flights.add(dshHome);
@@ -168,6 +168,7 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
     const accountId = target.payload.accountId;
     if (expectedTargetAccountTag !== undefined && accountTag(accountId) !== expectedTargetAccountTag) fail("目标账号已变化，未切换", 409);
     checkIdentity(fields, accountId);
+    validateIdentity?.(target, fields);
     const assertTarget = () => {
       if (snapshotFolder(dshHome, target.account.label) !== dir || readRegular(targetPath).text !== targetText) fail("目标账号凭据已变化，请刷新后重试", 409);
     };
@@ -177,6 +178,7 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
       await credentials.modifyRecord(CODEX_KEY, async (record) => {
         assertCurrent(record);
         assertTarget();
+        beforeRefresh?.();
         const { payload, attempt } = await rotateGrant(fields, { refreshTokens, journal });
         // Persist the verified rotation before quota validation; never roll it back.
         const updated = withFields(targetText, { access: payload.access, refresh: payload.refresh, expires: payload.expires });
@@ -195,7 +197,10 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
     let quota = await queryQuota(fields, target.account);
     // Unexpired but revoked access can still be recovered, once, on the manual path only.
     if (allowRefresh && quota?.unauthorized === true && !refreshed && fields.refresh) { await refresh(); quota = await queryQuota(fields, target.account); }
-    if (quota?.status !== "ok") fail("目标账号额度验证失败，未切换；请检查登录或网络后重试", 502);
+    if (quota?.status !== "ok") {
+      quotaFailure?.();
+      fail("目标账号额度验证失败，未切换；请检查登录或网络后重试", 502);
+    }
     checkIdentity(fields, accountId);
     await validateTarget?.(fields, quota);
 

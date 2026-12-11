@@ -2,7 +2,7 @@
 // panel's stale-while-revalidate cache is only for display.
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PLUS_WEEKLY_RESERVE, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexAutoIntent, codexAutoTargetEligible, codexAutoTargetEligibleForReason, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PLUS_WEEKLY_RESERVE, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexManualPlusQuotaReason, codexAutoIntent, codexAutoTargetEligible, codexAutoTargetEligibleForReason, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
@@ -182,7 +182,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     try {
       const current = requireState();
       if (operation === "disable") {
-        if (current.mode !== "off") save(current, { ...current, mode: "off" });
+        if (current.mode !== "off") await credentials().modifyRecord(CODEX_KEY, async () => {
+          save(current, { ...current, mode: "off" });
+          return undefined;
+        });
         return;
       }
       if (operation === "resume") {
@@ -233,7 +236,13 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         const verified = latest.find((candidate) => matches(candidate, { id: accountId, tag }));
         if (disposed || !verified || verified.payload?.access !== entry.payload?.access
             || verified.payload?.expires !== entry.payload?.expires) fail("账号身份或凭据已发生变化，请刷新后重试");
-        save(current, { ...current, roster: [...current.roster, { id: accountId, tag, plan: quota.plan }] });
+        await credentials().modifyRecord(CODEX_KEY, async () => {
+          const latestEntries = await accounts();
+          const checked = latestEntries.find((candidate) => matches(candidate, { id: accountId, tag }));
+          if (disposed || !checked || checked.payload?.access !== entry.payload?.access || checked.payload?.expires !== entry.payload?.expires) fail("账号身份或凭据已发生变化，请刷新后重试");
+          save(current, { ...current, roster: [...current.roster, { id: accountId, tag, plan: quota.plan }] });
+          return undefined;
+        });
         return;
       }
       const discovered = await accounts();
@@ -250,18 +259,60 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (disposed || !roster.every((member) => latest.some((entry) => matches(entry, member)))) {
         fail("名单内账号身份已发生变化，请刷新后重试");
       }
-      save(current, { ...current, mode: "on", roster });
+      await credentials().modifyRecord(CODEX_KEY, async () => {
+        const latestEntries = await accounts();
+        if (disposed || !roster.every((member) => latestEntries.some((entry) => matches(entry, member)))) fail("名单内账号身份已发生变化，请刷新后重试");
+        save(current, { ...current, mode: "on", roster });
+        return undefined;
+      });
     } finally { configuring = false; }
   }
 
-  // Called inside the existing credential lock immediately before a confirmed
-  // manual switch. If pausing cannot be saved, do not knowingly leave automation on.
-  function pauseForManual() {
+  // Snapshot before any refresh or quota request, then recheck under the same
+  // credential lock used by configuration and switching. No roster mutation here.
+  function prepareManual() {
+    if (configuring || disposed) throw new AccountSwitchError("自动换号设置正在变化，请刷新后重试", 409, "AUTO_STATE_CHANGED");
     invalidateSchedule();
-    let current;
-    try { current = store.read(); }
-    catch { return; } // Unreadable state already prevents every automatic commit.
-    if (current.mode === "on") save(current, { ...current, mode: "paused" });
+    const readManualState = () => {
+      try { return store.read(); }
+      catch { throw new AccountSwitchError("无法读取自动换号状态，未切换；请检查状态后重试", 503, "AUTO_STATE_UNAVAILABLE"); }
+    };
+    const state = readManualState();
+    let target;
+    const changed = () => { throw new AccountSwitchError("自动换号设置已变化，请刷新后重试", 409, "AUTO_STATE_CHANGED"); };
+    const unavailable = () => { throw new AccountSwitchError("无法可靠确认目标账号额度或套餐，未切换", 422, "AUTO_TARGET_QUOTA_UNAVAILABLE"); };
+    const assertState = () => {
+      const latest = readManualState();
+      if (disposed || configuring || latest.revision !== state.revision || latest.mode !== state.mode) changed();
+      return latest;
+    };
+    return {
+      strict: state.mode === "on",
+      validateIdentity(entry) {
+        assertState();
+        target = state.roster.find((member) => matches(entry, member));
+        if (state.mode === "on" && !target) throw new AccountSwitchError("目标账号不在自动换号名单中；请先手动加入名单或关闭自动换号", 422, "AUTO_TARGET_NOT_ENROLLED");
+      },
+      beforeRefresh() { assertState(); },
+      quotaFailure() { if (state.mode === "on") unavailable(); },
+      validateTarget(_fields, quota) {
+        assertState();
+        if (state.mode !== "on") return;
+        if (!target || quota?.plan !== target.plan) unavailable();
+        if (target.plan !== "plus") return;
+        const reason = codexManualPlusQuotaReason(quota);
+        if (reason === "five-hour") throw new AccountSwitchError("目标 Plus 的 5 小时已用达到或超过 80%，未切换", 422, "AUTO_TARGET_FIVE_HOUR_LIMIT");
+        if (reason === "weekly") throw new AccountSwitchError("目标 Plus 的周剩余额度不超过 5%，未切换", 422, "AUTO_TARGET_WEEKLY_RESERVE");
+        if (reason) unavailable();
+      },
+      beforeCommit() {
+        const latest = assertState();
+        if (state.mode === "on" && (!target || !latest.roster.some((member) => member.id === target.id && member.tag === target.tag && member.plan === target.plan))) changed();
+        // Invalidate again at commit: checks launched during network preflight
+        // cannot publish an automatic decision based on the old current account.
+        invalidateSchedule();
+      },
+    };
   }
 
   function assertOn(expected) {
@@ -406,11 +457,16 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       // saving the informational lastSwitch field subsequently fails.
       emit({ type: "switch-result", account: ref, outcome: "switched" });
       if (!disposed) {
-        const latest = requireState();
-        // Preserve concurrent disable/resume decisions. The credential transaction
-        // already committed, so reporting must never cause a second switch.
-        const saved = save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
-        knownRevision = saved?.revision ?? null;
+        // Informational writes use the same lock as configuration/manual commit;
+        // a failure after the credential commit must not turn success into retry.
+        try {
+          await credentials().modifyRecord(CODEX_KEY, async () => {
+            const latest = requireState();
+            const saved = save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
+            knownRevision = saved?.revision ?? null;
+            return undefined;
+          });
+        } catch { /* best effort */ }
       }
       // The selected account has changed roles; cached schedules never authorize it.
       schedule.invalidate(member.tag);
@@ -470,5 +526,5 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     return flight;
   }
 
-  return { view, configure, pauseForManual, invalidateSchedule, recordSwitchQuota, tick, stop: () => { disposed = true; invalidateSchedule(); } };
+  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, tick, stop: () => { disposed = true; invalidateSchedule(); } };
 }
