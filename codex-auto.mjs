@@ -26,6 +26,27 @@ const HOLD = "仍在使用当前 Plus，无需换号";
 const CHECK_FAILED = "未能确认当前账号的额度与套餐，未自动换号";
 const MODEL_CATALOG_TTL_MS = 45_000; // bound the interval between live checks and committing
 
+// Display only. The switch preflight still checks fresh quota and identity independently.
+const RESERVE_TTL_MS = 10 * 60_000; // match the quota panel's read-only refresh interval
+function reserveView(roster, entries, providers, now = Date.now()) {
+  return Object.fromEntries(roster.map((member) => {
+    const entry = entries.find((item) => item.id === member.id);
+    const card = providers.find((item) => item.id === member.id);
+    const row = (status, spare = 0) => [member.id, { status, spare }];
+    if (entry?.account.active) return row("current");
+    if (!matches(entry, member)) return row("unavailable");
+    if (member.plan !== "plus") return row("other-plan");
+    if (card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now
+        || now - card.lastSuccessAt >= RESERVE_TTL_MS || !Array.isArray(card.windows)
+        || card.windows.some((w) => Number.isFinite(w?.resetAt) ? w.resetAt <= now
+          : Number.isFinite(w?.resetAfterSeconds) && card.lastSuccessAt + w.resetAfterSeconds * 1000 <= now)) return row("unavailable");
+    const reason = codexManualPlusQuotaReason(card);
+    if (reason) return row(reason);
+    const week = card.windows.find((w) => w.windowSeconds === 604800);
+    return row("ready", 100 - week.usedPercent - CODEX_AUTO_PLUS_WEEKLY_RESERVE);
+  }));
+}
+
 /** Default and live sessions share the global credential; do not silently change a model. */
 export function codexModelsForHost(ctx) {
   const defaults = ctx.get?.("agentDefaultModel");
@@ -125,7 +146,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     catch { fail("未能保存自动换号设置，请刷新后重试", 409); }
   }
   function setNote(state, text) { note = { revision: state.revision, text }; }
-  function view(entries) {
+  function view(entries, providers) {
     let state;
     try { state = store.read(); }
     catch { return { supported: false, mode: "off", accountIds: [], status: BAD_STATE, lastSwitch: null }; }
@@ -133,6 +154,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const active = entries.find((entry) => entry.account.active);
     return { supported: available, mode: state.mode, accountIds: state.roster.map(({ id }) => id),
       revision: state.revision, rosterTag: rosterTagFor(entries),
+      reserve: available ? reserveView(state.roster, entries, providers) : null,
       status: !available ? UNSUPPORTED : state.mode === "paused" ? PAUSED : state.mode === "off" ? OFF
         : !state.roster.some((member) => matches(active, member)) ? NOT_ENROLLED
           : note?.revision === state.revision ? note.text : WAIT,

@@ -20,9 +20,9 @@ function deferred() {
   return { promise, resolve };
 }
 
-const slots = [];
 let slot = 0;
 function setup({ data = snapshot, fetch = async () => response(), confirm = () => true } = {}) {
+  const slots = [];
   let client;
   let state = { data, busy: false, renewing: false, error: null, switching: null, notice: null };
   let nextTimer = 0;
@@ -57,7 +57,7 @@ function setup({ data = snapshot, fetch = async () => response(), confirm = () =
   const render = () => { cursor = 0; slot = 0; return client.QuotaSection(); };
   return {
     render, calls, timers,
-    expand: () => { slots[1] = true; },
+    expand: () => { slots[1] = true; slots[2] = target.id; },
     reset: () => { slots.length = 0; },
     mount: () => { render(); cleanup = effect(); },
     unmount: () => { assert.equal(typeof cleanup, 'function'); cleanup(); },
@@ -289,13 +289,14 @@ test('the stale card preserves windows and last success time; canSwitch false hi
     providers: [{ ...current, status: 'stale', staleAt: 1_700_000_000_000, error: '更新额度失败', windows: [{ label: '5 小时', usedPercent: 20 }] }, target],
   };
   const app = setup({ data, confirm: () => { prompts++; return true; } });
-  app.expand();
   const tree = app.render();
   assert.match(text(tree), /更新额度失败/);
   assert.match(text(tree), /上次成功于/);
   assert.match(text(tree), /5 小时.*已用 20%/);
-  assert.equal(nodes(tree, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 0);
-  const card = nodes(tree, (n) => n.props?.p?.id === target.id)[0];
+  app.expand();
+  const open = app.render();
+  assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 0);
+  const card = nodes(open, (n) => n.props?.p?.id === target.id)[0];
   await card.props.onSwitch(target);
   assert.equal(prompts, 0);
   assert.deepEqual(paths(app), []);

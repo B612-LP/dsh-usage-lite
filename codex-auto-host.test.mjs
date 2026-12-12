@@ -99,6 +99,47 @@ async function accounts(t) {
   return { f, grants, quota, models, open, intercept: (fn) => { intercept = fn; } };
 }
 
+test("reserve is a read-only, identity-bound view of enrolled non-current Plus quotas", async (t) => {
+  const { f, open, grants, quota } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta", "backup"]);
+  const { autoSwitch } = await h.get(true);
+  assert.deepEqual(autoSwitch.reserve, {
+    [ids.alpha]: { status: "current", spare: 0 },
+    [ids.beta]: { status: "ready", spare: 81 },
+    [ids.backup]: { status: "other-plan", spare: 0 },
+  });
+  const calls = h.requests.length;
+  assert.deepEqual((await h.get()).autoSwitch.reserve, autoSwitch.reserve);
+  assert.equal(h.requests.length, calls);
+  const now = Date.now();
+  Date.now = () => now + 600000;
+  assert.equal((await h.get()).autoSwitch.reserve[ids.beta].status, "unavailable");
+  Date.now = () => now;
+  await f.snapshot("beta", grants.replacement);
+  quota.replacement = plus(1, 1);
+  assert.equal((await h.get(true)).autoSwitch.reserve[ids.beta].status, "unavailable");
+});
+
+test("reserve applies both strict Plus thresholds and rejects stale or reset samples", async (t) => {
+  const { open, quota } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  for (const [input, status, spare = 0] of [
+    [plus(79, 94), "ready", 1], [plus(0, 0), "ready", 95],
+    [plus(80, 0), "five-hour"], [plus(0, 95), "weekly"],
+    [plus(0, 0, { allowed: false }), "unavailable"], [other("plus"), "unavailable"],
+    [plus(0, 0, { primary_window: { ...window(0, 18000), reset_at: Math.floor(Date.now() / 1000) } }), "unavailable"],
+    [plus(0, 0, { secondary_window: { ...window(0, 604800), reset_after_seconds: 0 } }), "unavailable"],
+    [plus(5), "ready", 81], [json({}, 503), "unavailable"],
+  ]) {
+    quota.b = input;
+    const view = await h.get(true);
+    assert.deepEqual(view.autoSwitch.reserve[ids.beta], { status, spare });
+    assert.equal(activeId(view), ids.alpha);
+  }
+});
+
 test("new hosts are off without upstream traffic; control is an owner-only explicit JSON action", async (t) => {
   const { f, open } = await accounts(t);
   const h = open();

@@ -157,8 +157,67 @@ window.__ModuleLoader__.load({
 			}),
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
 			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 },
-			codexGroupGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
 		};
+
+		const reserveStyles = `
+			.ul-reserve {
+				--muted: var(--dsw-alias-label-secondary); --line: var(--dsw-alias-border-l1);
+				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+				container-type: inline-size; flex: 1 1 100%; min-width: 0; padding: 10px 14px;
+				border: 1px solid var(--line); border-radius: 10px; background: var(--wash);
+				font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+			}
+			.ul-reserve .ur-head, .ul-reserve .ur-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+			.ul-reserve .ur-head { padding-bottom: 9px; border-bottom: 1px solid var(--line); }
+			.ul-reserve .ur-metrics { color: var(--muted); }
+			.ul-reserve .ur-metrics b { color: var(--dsw-alias-label-primary); font-weight: 600; }
+			.ul-reserve .ur-count { border-inline-start: 1px solid var(--dsw-alias-border-l2); padding-inline-start: 12px; }
+			.ul-reserve .ur-detail { padding-top: 10px; }
+			.ul-reserve .ur-toggle, .ul-reserve .ur-name {
+				font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; text-align: left; padding: 0;
+			}
+			.ul-reserve .ur-toggle { display: flex; align-items: center; gap: 9px; border: 1px solid var(--dsw-alias-border-l2); padding: 3px 10px; border-radius: 7px; margin-left: auto; }
+			.ul-reserve .ur-toggle::after, .ul-reserve .ur-name::before {
+				content: ''; flex: none; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg);
+			}
+			.ul-reserve .ur-toggle[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
+			.ul-reserve .ur-name { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 0 8px 2px; }
+			.ul-reserve .ur-name::before { color: var(--muted); transform: rotate(-45deg); }
+			.ul-reserve .ur-name[aria-expanded=true]::before { transform: translateY(-1px) rotate(45deg); }
+			.ul-reserve .ur-name span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+			.ul-reserve .ur-name::after { content: ''; position: absolute; inset: 0; }
+			.ul-reserve .ur-toggle:enabled:hover, .ul-reserve .ur-row:hover, .ul-reserve .ur-row:focus-within, .ul-reserve .ur-open { background: var(--wash); }
+			.ul-reserve .ur-toggle:disabled, .ul-reserve .ur-name:disabled { cursor: default; opacity: .6; }
+			.ul-reserve table { table-layout: fixed; width: 100%; border-collapse: collapse; font: inherit; }
+			.ul-reserve .ur-row { position: relative; border-top: 1px solid var(--line); }
+			.ul-reserve th, .ul-reserve td { text-align: right; padding: 0; }
+			.ul-reserve th { color: var(--muted); font-weight: 400; padding-block: 8px; white-space: nowrap; }
+			.ul-reserve th:first-child, .ul-reserve td:first-child { text-align: left; }
+			.ul-reserve .ur-window { width: 20%; }
+			.ul-reserve .ur-status { width: 74px; color: var(--muted); }
+			.ul-reserve [data-status=ready] .ur-status { color: var(--dsw-alias-state-success-primary); }
+			.ul-reserve [data-status=current] { font-weight: 600; }
+			.ul-reserve [data-status=current] .ur-status { color: inherit; }
+			.ul-reserve .ur-value { display: inline-flex; gap: 6px; align-items: center; justify-content: flex-end; }
+			.ul-reserve .ur-value span { min-width: 4ch; }
+			.ul-reserve .ur-value i { display: block; width: 36px; height: 4px; border-radius: 4px; overflow: hidden; background: var(--dsw-alias-border-l2); }
+			.ul-reserve .ur-value i::before { content: ''; display: block; height: 100%; width: var(--pct); background: var(--muted); border-radius: inherit; }
+			.ul-reserve .ur-detail-cell { padding: 2px 10px 12px; background: var(--wash); }
+			.ul-reserve .ur-note { border-top: 1px solid var(--line); padding-top: 8px; color: var(--muted); font-size: 11px; }
+			@container (max-width: 475px) {
+				.ul-reserve .ur-value i { display: none; }
+				.ul-reserve .ur-window { width: 67px; }
+				.ul-reserve .ur-status { width: 62px; }
+			}
+			@container (max-width: 390px) {
+				.ul-reserve .ur-metrics { order: 1; width: 100%; }
+				.ul-reserve .ur-count { border: 0; padding: 0; }
+				.ul-reserve table { font-size: 11px; }
+				.ul-reserve .ur-window { width: 60px; }
+				.ul-reserve .ur-window + .ur-window { width: 54px; }
+				.ul-reserve .ur-status { width: 52px; }
+			}
+		`;
 
 		// Scoped to this settings section. The panel width, not the window width, determines the layout.
 		const autoStyles = `
@@ -334,18 +393,15 @@ window.__ModuleLoader__.load({
 				? `${account.displayName}（快照：${account.label}）` : account.label;
 		}
 
-		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, extra, switchError = null }) {
-			// extra 只接受 React 元素；防御 .map 回调把数组下标当第二参传进来的情况。
-			const chip = extra != null && typeof extra === "object" ? extra : null;
+		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, embedded = false, switchError = null }) {
 			const account = p.account;
 			const windows = p.windows ?? [];
 			const stale = p.status === "stale";
-			return e("div", { style: css.providerCard },
+			return e("div", embedded ? { className: "ur-detail" } : { style: css.providerCard },
 				e("div", { style: css.providerHead },
-					e("span", { style: css.providerName }, p.label ?? p.id),
+					e("span", { style: css.providerName }, embedded ? accountName(account) : p.label ?? p.id),
 					p.plan ? e("span", { style: css.planChip }, p.plan) : null,
 					account?.active === true ? e("span", { style: css.planChip }, "DSH 当前使用") : null,
-					chip,
 					canSwitch !== false && p.providerId === "openai-codex" && account?.switchable === true && account.active !== true
 						? e("button", {
 							type: "button",
@@ -354,7 +410,7 @@ window.__ModuleLoader__.load({
 							"aria-label": `切换使用 ${accountName(account)}`,
 							onClick: () => { void onSwitch?.(p); },
 						}, switching === p.id ? "切换中…" : "切换使用") : null),
-				account ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
+				account && !embedded ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
 					accountName(account)) : null,
 				switchError ? e("div", { role: "alert", style: { ...css.error, marginTop: 6, overflowWrap: "anywhere" } },
 					`切换到 ${accountName(account)}：${switchError}`) : null,
@@ -379,45 +435,92 @@ window.__ModuleLoader__.load({
 			return data?.providers?.find((p) => p.providerId === "openai-codex" && p.account?.active === true);
 		}
 
-		// 多个 Codex 账号默认折叠：只显示当前使用的那张卡，其余收进一行可展开的开关里。
-		// 单账号时直接平铺原卡；展开状态只是组件内临时状态，不持久化，切号成功后自动收起。
-		function CodexAccountGroup({ cards, onSwitch, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, autoMode, renderCard }) {
+		const reserveLabels = {
+			current: "当前", ready: "可接班", "five-hour": "5h ≥80%", weekly: "周 ≥95%",
+			unavailable: "待更新", outside: "未参与", "other-plan": "非 Plus", unknown: "—",
+		};
+		const reserveRule = "可接班：已参与的备用 Plus，5 小时已用 <80%，本周已用 <95%。周储备只算可接班账号，每号预留 5% 后合计。1 份相当于一个 Plus 的完整周额度。";
+
+		function reserveRows(cards, auto) {
+			const names = cards.map((p) => p.account?.displayName || p.account?.label);
+			return cards.map((p, i) => {
+				const sample = auto?.reserve?.[p.id];
+				const status = p.account?.active ? "current" : !auto?.reserve ? "unknown"
+					: !auto.accountIds.includes(p.id) ? "outside" : sample?.status ?? "unavailable";
+				const name = names[i] && names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : accountName(p.account);
+				const rank = status === "current" ? 0 : status === "ready" ? 1 : status === "outside" ? 3 : 2;
+				return { p, name, rank, status, spare: sample?.spare ?? 0 };
+			}).sort((a, b) => a.rank - b.rank);
+		}
+
+		function reserveWindow(p, seconds) {
+			const used = p.windows?.find((w) => w?.windowSeconds === seconds)?.usedPercent;
+			if (p.status !== "ok" || !Number.isFinite(used) || used < 0 || used > 100) return "—";
+			const pct = `${used}%`;
+			return e("span", { className: "ur-value" }, e("i", { "aria-hidden": true, style: { "--pct": pct } }), e("span", null, pct));
+		}
+
+		// One comparison table replaces the active card. Only a selected row mounts its full details.
+		function CodexAccountGroup({ cards, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, auto, renderCard }) {
 			const [expanded, setExpanded] = React.useState(false);
-			// 切换结束后只有成功才收起；失败时保留目标卡和错误提示，方便处理。
+			const [detailId, setDetailId] = React.useState(null);
 			const wasSwitching = React.useRef(false);
 			React.useEffect(() => {
 				if (switching !== null) wasSwitching.current = true;
-				else if (wasSwitching.current) { wasSwitching.current = false; if (!switchError) setExpanded(false); }
+				else if (wasSwitching.current) {
+					wasSwitching.current = false;
+					if (!switchError) { setExpanded(false); setDetailId(null); }
+				}
 			}, [switching, switchError]);
 			const manualHint = canSwitch && cards.some((p) => p.account?.switchable && !p.account.active)
 				? e("div", { style: css.muted }, "手动切换需确认，影响所有 GPT 会话的新请求。",
-					autoMode === "on" ? "仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%。" : null) : null;
+					auto?.mode === "on" ? "仅限参与账号；Plus 目标须确认 5 小时已用 <80%、本周已用 <95%。" : null) : null;
 			if (cards.length <= 1) return manualHint
 				? e("div", { style: css.codexGroup }, manualHint, cards.map((p) => renderCard(p)))
 				: cards.map((p) => renderCard(p));
-			const active = cards.filter((p) => p.account?.active === true);
-			const others = cards.filter((p) => p.account?.active !== true);
-			const ordered = [...active, ...others];
-			// 折叠开关就是当前号卡片标题行里的一颗 chip（与 prolite / DSH 当前使用 同款），
-			// 展开与收起是同一颗 chip 的两种状态，不另设独立按钮。
-			const toggle = e("button", {
-				type: "button",
-				style: { ...css.planChip, cursor: "pointer", background: "var(--dsw-alias-interactive-bg, transparent)", ...(disabled ? css.buttonDisabled : {}) },
-				disabled,
-				"aria-expanded": expanded,
-				onClick: () => setExpanded((prev) => !prev),
-			}, expanded ? "收起 ▴" : `+${others.length} 其他账号 ▾`);
-			const visible = expanded ? ordered : ordered.slice(0, Math.max(1, active.length));
-			const hiddenErrorTarget = switchError && !visible.some((p) => p.id === switchErrorTarget)
-				? cards.find((p) => p.id === switchErrorTarget) : null;
-			return e("div", { style: css.codexGroup, "data-codex-group": expanded ? "expanded" : "collapsed" },
-				expanded || !active.length ? manualHint : null,
+			const rows = reserveRows(cards, auto);
+			const ready = rows.filter((row) => row.status === "ready");
+			const pending = rows.filter((row) => row.status === "unavailable").length;
+			const weeks = (ready.reduce((total, row) => total + row.spare, 0) / 100).toFixed(2);
+			const stats = auto?.reserve && auto.accountIds.length > 0 && rows[0].status === "current" && canSwitch;
+			const shownId = expanded ? detailId : rows[0].p.id;
+			const hiddenErrorTarget = switchError && shownId !== switchErrorTarget ? cards.find((p) => p.id === switchErrorTarget) : null;
+			return e("div", { className: "ul-reserve", "data-codex-group": expanded ? "expanded" : "collapsed" },
+				e("style", null, reserveStyles),
+				e("div", { className: "ur-head" },
+					e("span", { style: css.providerName }, "Codex"),
+					stats ? e("div", { className: "ur-metrics", title: reserveRule, role: "status" },
+						ready.length || !pending ? [
+							e("b", { key: "count", className: "ur-count" }, `${ready.length} 个可接班`),
+							e("span", { key: "weeks" }, "周储备 ", e("b", null, weeks), " 份"),
+						] : null,
+						pending ? e("span", null, `${pending} 个待更新`) : null) : null,
+					e("button", { type: "button", className: "ur-toggle", disabled, "aria-expanded": expanded,
+						onClick: () => { setExpanded((prev) => !prev); setDetailId(null); },
+					}, expanded ? "收起明细" : `全部 ${rows.length} 个账号`)),
 				hiddenErrorTarget ? e("div", { role: "alert", style: css.error },
 					`切换到 ${accountName(hiddenErrorTarget.account)}：${switchError}`) : null,
-				e("div", { style: css.codexGroupGrid },
-					visible.map((p, i) => (i === 0 && active.length > 0) || (i === 0 && !expanded)
-						? renderCard(p, toggle)
-						: renderCard(p))));
+				expanded ? e("table", { "aria-label": "Codex 全部账号额度" },
+					e("thead", null, e("tr", null,
+						e("th", { scope: "col" }, "账号"), e("th", { scope: "col", className: "ur-window" }, "5 小时已用"),
+						e("th", { scope: "col", className: "ur-window", title: "当前 7 天额度窗口的已用比例" }, "本周已用"), e("th", { scope: "col", className: "ur-status" }, "状态"))),
+					e("tbody", null, rows.map(({ p, name, status }) => {
+						const open = p.id === detailId;
+						return [
+							e("tr", { key: p.id, className: open ? "ur-row ur-open" : "ur-row", "data-status": status },
+								e("td", null, e("button", {
+									type: "button", className: "ur-name", disabled, title: accountName(p.account),
+									"aria-expanded": open, "aria-label": `${accountName(p.account)} 额度详情`,
+									onClick: () => setDetailId(open ? null : p.id),
+								}, e("span", null, name))),
+								e("td", null, reserveWindow(p, 18000)), e("td", null, reserveWindow(p, 604800)),
+								e("td", { className: "ur-status" }, reserveLabels[status])),
+							open ? e("tr", { key: `detail:${p.id}` }, e("td", { colSpan: 4, className: "ur-detail-cell" }, renderCard(p, true),
+								p.account?.switchable && !p.account.active ? manualHint : null)) : null,
+						];
+					}))) : renderCard(rows[0].p, true),
+				expanded && stats ? e("div", { className: "ur-note" }, reserveRule) : null,
+				!expanded && !rows[0].p.account?.active ? manualHint : null);
 		}
 
 		function autoSwitchState(data) {
@@ -517,9 +620,9 @@ window.__ModuleLoader__.load({
 						e("ul", null,
 							e("li", null, "只在已选账号间切换，影响所有 GPT 会话的新请求。不更改模型，不因网络错误换号。"),
 							e("li", null, "Plus 的 5 小时额度已用 ≥80% 或周额度耗尽时，优先换到可用的 Plus，必要时用 Pro Lite 兜底。Plus 恢复可用后切回。"),
-							e("li", null, "否则，周额度剩余 ≤5% 时，只尝试换到周额度剩余 >5% 且额度、模型均可用的 Plus。目标 Plus 的 5 小时额度须已用 <80%。"),
+							e("li", null, "否则，本周已用 ≥95% 时，只尝试换到本周已用 <95% 且额度、模型均可用的 Plus。目标 Plus 的 5 小时额度须已用 <80%。"),
 							e("li", null, "手动切换不会暂停自动换号。切到名单外的账号前，请先加入参与名单或关闭自动换号。关闭后，手动切换不会开启它。"),
-							e("li", null, "开启期间手动切到 Plus，需确认 5 小时已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 仍需校验额度。套餐无法确认或已变化时不能切换。"))),
+							e("li", null, "开启期间手动切到 Plus，需确认 5 小时已用 <80%、本周已用 <95%；额度无法确认时不能切换。Pro Lite 仍需校验额度。套餐无法确认或已变化时不能切换。"))),
 					e("div", { className: "ua-foot" },
 						engaged ? button(operation === "disable" ? "关闭中…" : "关闭自动换号",
 							() => applyChange("disable"), { className: "ua-quiet" }) : null,
@@ -653,7 +756,7 @@ window.__ModuleLoader__.load({
 				}
 				// Only this explicit confirmation can dispatch the write request.
 				const manualPolicy = state.data?.autoSwitch?.mode === "on"
-					? "自动换号将继续运行。目标须在参与名单中，套餐须确认且未变化。Plus 目标的 5 小时额度须已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 按原有额度校验。目标不在名单中时，请先加入参与名单或关闭自动换号。"
+					? "自动换号将继续运行。目标须在参与名单中，套餐须确认且未变化。Plus 目标的 5 小时额度须已用 <80%、本周已用 <95%；额度无法确认时不能切换。Pro Lite 按原有额度校验。目标不在名单中时，请先加入参与名单或关闭自动换号。"
 					: state.data?.autoSwitch?.mode === "off" ? "自动换号当前关闭，手动切换不会开启它。" : "";
 				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active ? accountName(active.account) : "未连接"}\n切换到：${accountName(target.account)}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。${manualPolicy ? `\n\n${manualPolicy}` : ""}`)) return;
 				operationLock.current = true;
@@ -833,8 +936,8 @@ window.__ModuleLoader__.load({
 					? { expectedActiveId: active.id, expectedActiveAccountTag: tag } : null;
 				return refresh(renew);
 			};
-			const renderCard = (p, extra = null) => e(QuotaProviderCard, {
-				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, extra: extra?.type === "button" ? extra : null,
+			const renderCard = (p, embedded = false) => e(QuotaProviderCard, {
+				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, embedded,
 				switchError: p.id === state.switchErrorTarget ? state.error : null,
 			});
 			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
@@ -859,7 +962,7 @@ window.__ModuleLoader__.load({
 				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
 					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
-					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, autoMode: auto?.mode, renderCard }),
+					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, auto, renderCard }),
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 

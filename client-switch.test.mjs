@@ -43,7 +43,10 @@ function setup({ data = snapshot, confirm = () => true, fetch = async () => ({ o
     get state() { return state; }, calls,
     card: (props) => client.QuotaProviderCard(props),
     render: () => { cursor = 0; slot = 0; effects.length = 0; return client.QuotaSection(); },
-    expand: () => { slots[data?.autoSwitch ? 2 : 1] = true; },
+    expand() {
+      const button = toggle(this.render());
+      if (!button.props['aria-expanded']) button.props.onClick();
+    },
     runEffects: () => { effects.pop()?.(); },
   };
 }
@@ -57,7 +60,14 @@ function nodes(tree, predicate) {
   return [...(predicate(tree) ? [tree] : []), ...nodes(tree.children, predicate)];
 }
 // 多账号默认折叠，备胎卡只在展开时渲染；这些用例测的是切换动作本身，所以先展开。
-function handler(app) { app.expand(); return nodes(app.render(), (n) => n.props?.p?.id === target.id)[0].props.onSwitch; }
+function handler(app) {
+  if (toggle(app.render())) {
+    app.expand();
+    const row = rowButtons(app.render()).find((n) => n.props.title.includes('beta'));
+    if (!row.props['aria-expanded']) row.props.onClick();
+  }
+  return nodes(app.render(), (n) => n.props?.p?.id === target.id)[0].props.onSwitch;
+}
 
 test('inactive saved Codex cards expose switch action; current, fallback and GLM do not', () => {
   const app = setup();
@@ -105,7 +115,7 @@ test('manual switch confirmation explains the on and off policies without enabli
       assert.match(prompts[0], /自动换号将继续运行/);
       assert.match(prompts[0], /参与名单/);
       assert.match(prompts[0], /Plus 目标的 5 小时额度须已用 <80%/);
-      assert.match(prompts[0], /周额度剩余 >5%/);
+      assert.match(prompts[0], /本周已用 <95%/);
       assert.match(prompts[0], /额度无法确认时不能切换/);
       assert.match(prompts[0], /先加入参与名单或关闭自动换号/);
     } else assert.match(prompts[0], /当前关闭，手动切换不会开启/);
@@ -235,15 +245,16 @@ test('other server errors retain the reason but do not claim the switch was reje
   }
 });
 
-// ── 多账号折叠组：默认只露当前号，展开后三卡齐全；单账号不折叠 ──────────────
+// ── 多账号折叠组：默认只露当前号，展开后按行对比；单账号不折叠 ──────────────
 const third = { id: 'openai-codex:gamma', providerId: 'openai-codex', account: { label: 'gamma', active: false, switchable: true } };
 const glm = { id: 'zai-coding-cn', providerId: 'zai-coding-cn', label: 'GLM', status: 'ok', windows: [] };
 function codexIds(tree) { return nodes(tree, (n) => n.props?.p?.providerId === 'openai-codex').map((n) => n.props.p.id); }
-// 开关是当前号卡片标题行里的一颗 chip（卡片元素的 props.extra），不是独立按钮。
-function toggle(tree) {
-  const cards = nodes(tree, (n) => n.props?.p?.providerId === 'openai-codex');
-  const chip = cards.map((c) => c.props.extra).find((x) => x?.type === 'button');
-  return chip;
+function toggle(tree) { return nodes(tree, (n) => n.props?.className === 'ur-toggle')[0]; }
+function rowButtons(tree) { return nodes(tree, (n) => n.props?.className === 'ur-name'); }
+function text(tree) {
+  if (tree == null || typeof tree === 'boolean') return '';
+  if (Array.isArray(tree)) return tree.map(text).join('');
+  return typeof tree === 'object' ? text(tree.children) : String(tree);
 }
 
 test('multiple Codex accounts collapse to the active card with an expand toggle; GLM stays flat', () => {
@@ -252,19 +263,27 @@ test('multiple Codex accounts collapse to the active card with an expand toggle;
   assert.deepEqual(codexIds(tree), [current.id]);
   const t = toggle(tree);
   assert.equal(t.props['aria-expanded'], false);
-  assert.match(t.children.join(''), /\+2 其他账号/);
+  assert.match(t.children.join(''), /全部 3 个账号/);
   assert.ok(nodes(tree, (n) => n.props?.p?.id === glm.id).length === 1);
-  // 非 Codex 卡不能带任何 chip（防 .map 把数组下标当 extra 传进去渲染成 "0"/"1"）。
-  for (const c of nodes(tree, (n) => n.props?.p?.providerId === 'glm')) assert.equal(c.props.extra, null);
+  assert.equal(nodes(tree, (n) => n.props?.p?.id === glm.id)[0].props.embedded, false);
 });
 
 test('expanding reveals every account with the active one first; collapsing returns to one card', () => {
   const app = setup({ data: { ...snapshot, providers: [target, third, current] } });
   toggle(app.render()).props.onClick();
   const open = app.render();
-  assert.deepEqual(codexIds(open), [current.id, target.id, third.id]);
-  assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 1);
-  assert.equal(nodes(open, (n) => n.props?.['aria-label'] === '切换使用 alpha').length, 0);
+  assert.deepEqual(rowButtons(open).map(text), ['alpha', 'beta', 'gamma']);
+  assert.deepEqual(codexIds(open), []);
+  rowButtons(open)[1].props.onClick();
+  const selected = app.render();
+  assert.deepEqual(codexIds(selected), [target.id]);
+  assert.equal(nodes(selected, (n) => n.props?.['aria-label'] === '切换使用 beta').length, 1);
+  assert.equal(nodes(selected, (n) => n.props?.['aria-label'] === '切换使用 alpha').length, 0);
+  rowButtons(selected)[2].props.onClick();
+  assert.deepEqual(codexIds(app.render()), [third.id]);
+  rowButtons(app.render())[2].props.onClick();
+  assert.deepEqual(codexIds(app.render()), []);
+  assert.equal(app.calls.length, 0);
   const t = toggle(open);
   assert.equal(t.props['aria-expanded'], true);
   assert.match(t.children.join(''), /^收起/);
@@ -279,12 +298,46 @@ test('manual switch guidance appears alongside switch targets, not the collapsed
     const hints = () => nodes(app.render(), (n) => n.type === 'div' && n.children[0]?.startsWith?.('手动切换需确认'));
     assert.equal(hints().length, 0);
     toggle(app.render()).props.onClick();
+    assert.equal(hints().length, 0);
+    rowButtons(app.render())[1].props.onClick();
     const copy = hints()[0].children.join('');
     assert.match(copy, /影响所有 GPT 会话的新请求/);
-    assert.equal(copy.includes('仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%'), mode === 'on');
+    assert.equal(copy.includes('仅限参与账号；Plus 目标须确认 5 小时已用 <80%、本周已用 <95%'), mode === 'on');
     toggle(app.render()).props.onClick();
     assert.equal(hints().length, 0);
   }
+});
+
+test('reserve preview totals only verified spare percentage points; the table still shows all accounts', () => {
+  const extra = (label) => ({ ...third, id: `openai-codex:${label}`, account: { ...third.account, label } });
+  const outside = extra('outside'), pending = extra('old'), high = extra('high');
+  const providers = [outside, high, third, pending, current, target].map((p) => ({ ...p,
+    status: p === pending ? 'stale' : 'ok', windows: [
+      { windowSeconds: 604800, usedPercent: 14 }, { windowSeconds: 18000, usedPercent: p === high ? 80 : 7 },
+    ],
+  }));
+  const autoSwitch = { supported: true, mode: 'on', accountIds: providers.slice(1).map((p) => p.id), reserve: {
+    [current.id]: { status: 'current', spare: 0 }, [target.id]: { status: 'ready', spare: 81 },
+    [third.id]: { status: 'ready', spare: 81 }, [high.id]: { status: 'five-hour', spare: 0 },
+    [pending.id]: { status: 'unavailable', spare: 0 },
+  } };
+  const app = setup({ data: { ...snapshot, providers, autoSwitch } });
+  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ur-metrics'));
+  assert.equal(metrics(), '2 个可接班周储备 1.62 份1 个待更新');
+  assert.deepEqual(codexIds(app.render()), [current.id]);
+  app.expand();
+  const tree = app.render();
+  assert.deepEqual(rowButtons(tree).map(text), ['alpha', 'gamma', 'beta', 'high', 'old', 'outside']);
+  assert.deepEqual(nodes(tree, (n) => n.type === 'th').map(text), ['账号', '5 小时已用', '本周已用', '状态']);
+  const rows = nodes(tree, (n) => n.props?.['data-status']);
+  assert.deepEqual(nodes(rows[1], (n) => n.type === 'i').map((n) => n.props.style['--pct']), ['7%', '14%']);
+  assert.equal(text(rows[1]), 'gamma7%14%可接班');
+  assert.equal(text(rows[3]), 'high80%14%5h ≥80%');
+  assert.equal(text(rows[4]), 'old——待更新');
+  assert.equal(text(rows[5]), 'outside7%14%未参与');
+  assert.equal(app.calls.length, 0);
+  autoSwitch.reserve[third.id] = autoSwitch.reserve[target.id] = { status: 'unavailable', spare: 0 };
+  assert.equal(metrics(), '3 个待更新');
 });
 
 test('a single Codex account renders flat with no toggle', () => {
@@ -297,7 +350,7 @@ test('a single Codex account renders flat with no toggle', () => {
 test('expanded group collapses again once a switch finishes', async () => {
   const app = setup();
   app.expand();
-  assert.deepEqual(codexIds(app.render()), [current.id, target.id]);
+  assert.deepEqual(rowButtons(app.render()).map(text), ['alpha', 'beta']);
   const pending = handler(app)(target);
   app.render(); app.runEffects(); // 切换中那帧：effect 记下 wasSwitching = true
   await pending;

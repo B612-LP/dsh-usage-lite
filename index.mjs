@@ -812,14 +812,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null },
       { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null },
     ];
-    const switchable = canSwitch();
-    return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: switchable, canRenew: await canRenew(), autoSwitch: auto.view(accounts),
-      activeAccountTag: activeTagOf(activeOf(accounts)), providers: identities.map(({ accountTag: tag, ...identity }) => {
-        const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
-        return { ...quotaBase(), ...cached, ...identity,
-          ...(identity.providerId === "openai-codex" ? { subscription: cached.subscription ?? subscriptionBase() } : {}) };
-      }),
-    };
+    const providers = identities.map(({ accountTag: tag, ...identity }) => {
+      const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
+      return { ...quotaBase(), ...cached, ...identity,
+        ...(identity.providerId === "openai-codex" ? { subscription: cached.subscription ?? subscriptionBase() } : {}) };
+    });
+    return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: await canRenew(),
+      autoSwitch: auto.view(accounts, providers), activeAccountTag: activeTagOf(activeOf(accounts)), providers };
   }
 
   async function persistQuotas() {
