@@ -156,14 +156,66 @@ window.__ModuleLoader__.load({
 				background: ratio >= 0.9 ? "#e05252" : ratio >= 0.7 ? "#e08e2b" : "var(--dsw-alias-brand-primary, #4b7bec)",
 			}),
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
-			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10 },
+			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 },
 			codexGroupGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
-			autoSwitch: { display: "flex", flexDirection: "column", gap: 5, margin: "8px 0", padding: "9px 12px", borderRadius: 10,
-				border: "1px solid var(--dsw-alias-border-subtle)", background: "var(--dsw-alias-bg-layer-3)" },
-			autoActions: { display: "flex", flexWrap: "wrap", gap: 6 },
-			autoOptions: { border: 0, minWidth: 0, padding: 0, margin: "4px 0" },
-			autoOption: { display: "inline-flex", alignItems: "center", gap: 4, maxWidth: "100%", overflowWrap: "anywhere" },
 		};
+
+		// Scoped to this settings section. The panel width, not the window width, determines the layout.
+		const autoStyles = `
+			.ul-auto {
+				--muted: var(--dsw-alias-label-secondary);
+				--line: var(--dsw-alias-border-l1);
+				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+				container-type: inline-size; margin: 10px 0; padding: 11px 14px; border: 1px solid var(--line);
+				border-radius: 10px; background: var(--wash); overflow-wrap: anywhere; font-size: 12px;
+			}
+			.ul-auto .ua-head, .ul-auto .ua-actions, .ul-auto .ua-title, .ul-auto .ua-meta, .ul-auto .ua-foot {
+				display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+			}
+			.ul-auto .ua-head, .ul-auto .ua-foot { justify-content: space-between; gap: 8px 12px; }
+			.ul-auto .ua-summary { flex: 1 1 250px; min-width: 0; }
+			.ul-auto .ua-state { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
+			.ul-auto .ua-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
+			.ul-auto .ua-state[data-mode=on]::before { background: var(--dsw-alias-state-success-primary); }
+			.ul-auto .ua-state[data-mode=paused]::before, .ul-auto .ua-state[data-mode=unavailable]::before { background: var(--dsw-alias-state-warn-primary); }
+			.ul-auto .ua-meta { color: var(--muted); font-variant-numeric: tabular-nums; gap: 2px 12px; margin-top: 4px; }
+			.ul-auto .ua-notice { margin-top: 6px; color: var(--dsw-alias-state-warn-primary); }
+			.ul-auto button {
+				display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: inherit; font: inherit;
+				cursor: pointer; border: 1px solid var(--dsw-alias-border-l2); padding: 5px 11px; background: transparent; border-radius: 8px;
+			}
+			.ul-auto button[aria-expanded]::after {
+				content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg);
+			}
+			.ul-auto button[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
+			.ul-auto button.ua-quiet { color: var(--muted); border-color: transparent; padding-inline: 6px; margin-inline-start: -6px; }
+			.ul-auto button.ua-save:enabled { background: var(--dsw-alias-label-primary); color: var(--dsw-alias-bg-base); border-color: transparent; }
+			.ul-auto button:not(.ua-save):enabled:hover, .ul-auto .ua-row:hover { background: var(--wash); }
+			.ul-auto button:disabled { opacity: .55; cursor: default; }
+			.ul-auto .ua-editor { margin-top: 11px; border-top: 1px solid var(--line); padding-top: 10px; }
+			.ul-auto fieldset { min-width: 0; padding: 0; margin: 0; border: 0; }
+			.ul-auto legend { padding: 0; margin-bottom: 5px; color: var(--muted); }
+			.ul-auto .ua-list { margin-inline: -6px; max-height: min(320px, 40vh); overflow-y: auto; }
+			.ul-auto .ua-row {
+				display: grid; grid-template-columns: auto minmax(0, 1fr) minmax(88px, 24%) 58px;
+				align-items: center; gap: 0 10px; padding: 7px 6px; border-radius: 6px; cursor: pointer;
+			}
+			.ul-auto .ua-row input { margin: 0; width: 14px; height: 14px; accent-color: var(--dsw-alias-label-primary); }
+			.ul-auto .ua-snapshot, .ul-auto .ua-plan, .ul-auto details { color: var(--muted); }
+			.ul-auto .ua-plan { text-align: right; }
+			.ul-auto .ua-current { display: inline-block; margin-left: 8px; font-size: 11px; font-weight: 500; color: var(--dsw-alias-state-success-primary); }
+			.ul-auto details { padding-top: 8px; }
+			.ul-auto summary { cursor: pointer; width: fit-content; }
+			.ul-auto summary:hover { color: var(--dsw-alias-label-primary); }
+			.ul-auto ul { padding-inline-start: 18px; margin: 6px 0 0; display: grid; gap: 4px; }
+			.ul-auto .ua-foot { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+			.ul-auto .ua-foot .ua-save { margin-inline-start: auto; }
+			@container (max-width: 390px) {
+				.ul-auto .ua-row { grid-template-columns: auto minmax(0, 1fr) 54px; }
+				.ul-auto .ua-snapshot { grid-area: 2 / 2; font-size: 11px; }
+				.ul-auto .ua-plan { grid-area: 1 / 3; }
+			}
+		`;
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
 		function SummaryCard(label, value, sub) {
@@ -329,7 +381,7 @@ window.__ModuleLoader__.load({
 
 		// 多个 Codex 账号默认折叠：只显示当前使用的那张卡，其余收进一行可展开的开关里。
 		// 单账号时直接平铺原卡；展开状态只是组件内临时状态，不持久化，切号成功后自动收起。
-		function CodexAccountGroup({ cards, onSwitch, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, renderCard }) {
+		function CodexAccountGroup({ cards, onSwitch, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, autoMode, renderCard }) {
 			const [expanded, setExpanded] = React.useState(false);
 			// 切换结束后只有成功才收起；失败时保留目标卡和错误提示，方便处理。
 			const wasSwitching = React.useRef(false);
@@ -337,7 +389,12 @@ window.__ModuleLoader__.load({
 				if (switching !== null) wasSwitching.current = true;
 				else if (wasSwitching.current) { wasSwitching.current = false; if (!switchError) setExpanded(false); }
 			}, [switching, switchError]);
-			if (cards.length <= 1) return cards.map((p) => renderCard(p));
+			const manualHint = canSwitch && cards.some((p) => p.account?.switchable && !p.account.active)
+				? e("div", { style: css.muted }, "手动切换需确认，影响所有 GPT 会话的新请求。",
+					autoMode === "on" ? "仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%。" : null) : null;
+			if (cards.length <= 1) return manualHint
+				? e("div", { style: css.codexGroup }, manualHint, cards.map((p) => renderCard(p)))
+				: cards.map((p) => renderCard(p));
 			const active = cards.filter((p) => p.account?.active === true);
 			const others = cards.filter((p) => p.account?.active !== true);
 			const ordered = [...active, ...others];
@@ -354,6 +411,7 @@ window.__ModuleLoader__.load({
 			const hiddenErrorTarget = switchError && !visible.some((p) => p.id === switchErrorTarget)
 				? cards.find((p) => p.id === switchErrorTarget) : null;
 			return e("div", { style: css.codexGroup, "data-codex-group": expanded ? "expanded" : "collapsed" },
+				expanded || !active.length ? manualHint : null,
 				hiddenErrorTarget ? e("div", { role: "alert", style: css.error },
 					`切换到 ${accountName(hiddenErrorTarget.account)}：${switchError}`) : null,
 				e("div", { style: css.codexGroupGrid },
@@ -387,14 +445,22 @@ window.__ModuleLoader__.load({
 			const cardsById = new Map(cards.map((p) => [p.id, p]));
 			const eligible = cards.filter(eligibleAutoPlan);
 			const options = [...new Set([...eligible.map((p) => p.id), ...chosen])];
-			const label = (id) => accountName(cardsById.get(id)?.account);
 			const engaged = auto.mode !== "off";
-			const modeLabel = autoSwitchModes[auto.mode];
+			const changed = rosterKey !== autoRosterKey(chosen);
+			const modeLabel = auto.supported ? autoSwitchModes[auto.mode] : "不可用";
 			const status = typeof auto.status === "string" ? auto.status.trim() : "";
+			// Only known routine messages can be tucked away. New host warnings stay visible by default.
+			const routine = auto.supported && (status === modeLabel || (auto.mode === "off" && status === "自动换号未开启")
+				|| (auto.mode === "on" && ["等待后台检查", "仍在使用当前 Plus，无需换号"].includes(status))
+				|| (auto.mode === "paused" && status === "已暂停 · 手动恢复后继续"));
+			const notice = routine ? "" : status || (auto.supported ? "" : "当前环境不支持自动换号。");
 			const last = auto.lastSwitch;
 			const lastAt = Number.isFinite(last?.at) ? formatLocalDateTime(last.at) : null;
 			const lastSwitch = lastAt && typeof last.from === "string" && typeof last.to === "string"
-				? `上次自动换号：${last.from} → ${last.to} · ${lastAt}` : null;
+				? e("div", { className: "ua-meta" },
+					e("span", null, `上次切换  ${last.from} → ${last.to}`),
+					e("time", { title: lastAt, dateTime: new Date(last.at).toISOString() },
+						dayKey(last.at) === dayKey(Date.now()) ? `今天 ${lastAt.slice(11)}` : lastAt)) : null;
 			const validSelected = chosen.every((id) => eligibleAutoPlan(cardsById.get(id)));
 			const selectionHint = !validSelected ? "部分已选账号的套餐无法确认或不符合条件。请先查询额度，或取消勾选。"
 				: eligible.length < 2 || !eligible.some((p) => eligibleAutoPlan(p) === "Plus")
@@ -402,54 +468,64 @@ window.__ModuleLoader__.load({
 					: chosen.length < 2 || !chosen.some((id) => eligibleAutoPlan(cardsById.get(id)) === "Plus")
 						? "请至少选择两个账号，其中至少一个是 Plus。" : null;
 			const needsActive = !chosen.includes(activeId);
-			const button = (text, onClick, unavailable = false, expanded) => e("button", {
-				type: "button", disabled: disabled || unavailable, onClick, "aria-expanded": expanded,
-				style: disabled || unavailable ? { ...css.button, ...css.buttonDisabled } : css.button,
+			const activeHint = "当前账号未参与；请先手动切到参与账号，再恢复自动换号。";
+			const button = (text, onClick, props) => e("button", {
+				type: "button", onClick, ...props, disabled: disabled || !!props?.disabled,
 			}, text);
 			async function applyChange(next, ids) {
 				if (await onChange(next, ids)) setDraft(null);
 			}
-			return e("div", { style: css.autoSwitch, role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
-				e("div", { style: css.headRow },
-					e("span", { style: css.providerName }, "Codex 自动换号"),
-					e("span", { style: css.planChip, role: "status" }, auto.supported ? modeLabel : "不可用"),
-					e("div", { style: { flex: 1 } }),
-					auto.supported ? e("div", { style: css.autoActions },
-						button(editing ? "取消编辑" : engaged ? "管理参与账号" : "设置参与账号",
-							() => setDraft(editing ? null : { from, accountIds: [...auto.accountIds] }), false, editing),
-						auto.mode === "paused" ? button(operation === "resume" ? "恢复中…" : "恢复自动换号",
-							() => applyChange("resume")) : null,
-						engaged ? button(operation === "disable" ? "关闭中…" : "关闭自动换号",
-							() => applyChange("disable")) : null) : null),
-				auto.supported || !status ? e("div", { style: css.muted }, auto.supported
-					? "只在选中的已授权账号之间自动切换，影响所有 GPT 会话的新请求。"
-					: "当前环境不支持自动换号。") : null,
-				status && status !== modeLabel && status !== "自动换号未开启" ? e("div", { role: "status", style: css.muted }, status) : null,
-				!editing && auto.accountIds.length > 0 ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } },
-					`${engaged ? "参与账号" : "已保存账号"}：${auto.accountIds.map(label).join("、")}`) : null,
-				!editing && auto.supported && auto.mode === "paused" && needsActive ? e("div", { style: css.muted },
-					"当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
-				lastSwitch ? e("div", { style: { ...css.muted, overflowWrap: "anywhere" } }, lastSwitch) : null,
-				editing ? e("div", null,
-					e("div", { style: css.muted }, "当前 Plus 的 5 小时额度已用 ≥80% 或确认周额度耗尽时，优先切到合格 Plus，必要时尝试 Pro Lite 兜底。否则，周额度剩余 ≤5% 时，仅尝试切到周额度剩余 >5% 且额度、模型均可用的已选 Plus。有合格 Plus 时会从 Pro Lite 切回；Plus 目标的 5 小时额度须已用 <80%。不因网络错误换号，不更改模型。自动换号开启时，手动切换不会暂停；目标须在参与名单中。Plus 目标的 5 小时额度须已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 按原有额度校验；套餐无法确认或已变化时不能切换。目标不在名单中时，请先加入参与名单或关闭自动换号。自动换号关闭时，手动切换不会开启它。"),
-					e("fieldset", { style: css.autoOptions, disabled },
-						e("legend", { style: css.muted }, "选择参与账号（新账号不会自动加入）"),
-						e("div", { style: css.headRow }, options.map((id) => {
-							const plan = eligibleAutoPlan(cardsById.get(id));
-							return e("label", { key: id, style: css.autoOption },
+			return e("div", { className: "ul-auto", role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
+				e("style", null, autoStyles),
+				e("div", { className: "ua-head" },
+					e("div", { className: "ua-summary" },
+						e("div", { className: "ua-title" },
+							e("span", { style: css.providerName }, "Codex 自动换号"),
+							e("span", { className: "ua-state", role: "status", "data-mode": auto.supported ? auto.mode : "unavailable", title: status || undefined }, modeLabel),
+							auto.accountIds.length ? e("span", { style: css.muted }, engaged
+								? `${auto.accountIds.length} 个账号参与` : `已保存 ${auto.accountIds.length} 个账号`) : null),
+						notice ? e("div", { role: "status", className: "ua-notice" }, notice) : null,
+						!editing && auto.supported && auto.mode === "paused" && needsActive ? e("div", { style: css.muted }, activeHint) : null,
+						lastSwitch),
+					auto.supported ? e("div", { className: "ua-actions" },
+						button(editing ? changed ? "取消编辑" : "收起" : engaged ? "管理账号" : "设置参与账号",
+							() => setDraft(editing ? null : { from, accountIds: [...auto.accountIds] }), { "aria-expanded": editing }),
+						auto.mode === "paused" && !changed ? button(operation === "resume" ? "恢复中…" : "恢复自动换号",
+							() => applyChange("resume")) : null) : null),
+				editing ? e("div", { className: "ua-editor" },
+					e("fieldset", { disabled },
+						e("legend", null, `已选 ${chosen.length} 个账号 · 新账号需手动加入`),
+						e("div", { className: "ua-list" }, options.map((id) => {
+							const card = cardsById.get(id);
+							const account = card?.account;
+							const plan = eligibleAutoPlan(card);
+							const showSnapshot = account?.displayName && account.displayName !== account.label;
+							return e("label", { key: id, className: "ua-row" },
 								e("input", { type: "checkbox", checked: chosen.includes(id), onChange: (event) => {
 									const checked = event.target.checked;
 									setDraft((prev) => ({ ...prev, accountIds: checked
 										? [...new Set([...prev.accountIds, id])] : prev.accountIds.filter((entry) => entry !== id) }));
 								} }),
-								e("span", null, `${label(id)} · ${plan ?? "不可参与"}${id === activeId ? " · 当前使用" : ""}`));
+								e("span", null, account?.displayName || accountName(account),
+									id === activeId ? e("span", { className: "ua-current" }, "当前使用") : null),
+								e("span", { className: "ua-snapshot" }, showSnapshot ? `快照 ${account.label}` : null),
+								e("span", { className: "ua-plan" }, plan ?? "不可参与"));
 						}))),
-					selectionHint ? e("div", { style: css.muted }, selectionHint)
-						: needsActive ? e("div", { style: css.muted }, "当前账号未参与；请先手动切到参与账号，再恢复自动换号。") : null,
-					e("div", { style: { ...css.autoActions, marginTop: 6 } },
+					selectionHint || needsActive ? e("div", { role: "status", className: "ua-notice" }, selectionHint || activeHint) : null,
+					e("details", null,
+						e("summary", null, "换号规则"),
+						e("ul", null,
+							e("li", null, "只在已选账号间切换，影响所有 GPT 会话的新请求。不更改模型，不因网络错误换号。"),
+							e("li", null, "Plus 的 5 小时额度已用 ≥80% 或周额度耗尽时，优先换到可用的 Plus，必要时用 Pro Lite 兜底。Plus 恢复可用后切回。"),
+							e("li", null, "否则，周额度剩余 ≤5% 时，只尝试换到周额度剩余 >5% 且额度、模型均可用的 Plus。目标 Plus 的 5 小时额度须已用 <80%。"),
+							e("li", null, "手动切换不会暂停自动换号。切到名单外的账号前，请先加入参与名单或关闭自动换号。关闭后，手动切换不会开启它。"),
+							e("li", null, "开启期间手动切到 Plus，需确认 5 小时已用 <80%、周额度剩余 >5%；额度无法确认时不能切换。Pro Lite 仍需校验额度。套餐无法确认或已变化时不能切换。"))),
+					e("div", { className: "ua-foot" },
+						engaged ? button(operation === "disable" ? "关闭中…" : "关闭自动换号",
+							() => applyChange("disable"), { className: "ua-quiet" }) : null,
 						button(operation === "enable" ? "保存中…" : auto.mode === "on" ? "保存参与账号"
 							: auto.mode === "paused" ? "保存并恢复" : "开启自动换号",
-							() => applyChange("enable", chosen), selectionHint !== null || (engaged && rosterKey === autoRosterKey(chosen))))) : null);
+							() => applyChange("enable", chosen), { className: "ua-save", disabled: selectionHint !== null || (engaged && !changed) }))) : null);
 		}
 
 		async function readQuotaSnapshot(signal) {
@@ -778,14 +854,12 @@ window.__ModuleLoader__.load({
 					}, state.busy ? "查询中…（几秒）" : "查询额度与权益")),
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
-				canSwitch ? e("div", { style: { ...css.muted, margin: "4px 0 8px" } }, "手动切换为全局生效，影响所有 GPT 会话的新请求；点击后需再次确认。") : null,
 				auto ? e(AutoSwitchControls, { auto, cards: codexCards, activeId: activeCodex(state.data)?.id, disabled,
 					operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
-				canSwitch && auto?.mode === "on" ? e("div", { style: css.muted }, "手动切换仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%。") : null,
 				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
 					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
-					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, renderCard }),
+					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, autoMode: auto?.mode, renderCard }),
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 

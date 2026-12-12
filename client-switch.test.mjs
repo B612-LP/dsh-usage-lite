@@ -272,6 +272,21 @@ test('expanding reveals every account with the active one first; collapsing retu
   assert.deepEqual(codexIds(app.render()), [current.id]);
 });
 
+test('manual switch guidance appears alongside switch targets, not the collapsed active account', () => {
+  for (const mode of ['on', 'off']) {
+    const data = { ...snapshot, autoSwitch: { supported: true, mode, accountIds: [current.id, target.id] } };
+    const app = setup({ data });
+    const hints = () => nodes(app.render(), (n) => n.type === 'div' && n.children[0]?.startsWith?.('手动切换需确认'));
+    assert.equal(hints().length, 0);
+    toggle(app.render()).props.onClick();
+    const copy = hints()[0].children.join('');
+    assert.match(copy, /影响所有 GPT 会话的新请求/);
+    assert.equal(copy.includes('仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%'), mode === 'on');
+    toggle(app.render()).props.onClick();
+    assert.equal(hints().length, 0);
+  }
+});
+
 test('a single Codex account renders flat with no toggle', () => {
   const app = setup({ data: { ...snapshot, providers: [current, glm] } });
   const tree = app.render();

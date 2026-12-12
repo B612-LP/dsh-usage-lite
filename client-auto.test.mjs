@@ -107,13 +107,13 @@ function nodes(tree, predicate) {
   return [...(predicate(tree) ? [tree] : []), ...nodes(tree.children, predicate)];
 }
 function text(tree) {
-  if (tree == null || typeof tree === 'boolean') return '';
+  if (tree == null || typeof tree === 'boolean' || tree.type === 'style') return '';
   if (Array.isArray(tree)) return tree.map(text).join(' ');
   return typeof tree === 'object' ? text(tree.children) : String(tree);
 }
 const button = (app, label) => nodes(app.render(), (n) => n.type === 'button' && text(n) === label)[0];
 const options = (app) => nodes(app.render(), (n) => n.type === 'label');
-const checkbox = (app, alias) => options(app).find((n) => text(n).trim().startsWith(`${alias} ·`))?.children[0];
+const checkbox = (app, alias) => options(app).find((n) => n.children[1].children[0] === alias)?.children[0];
 const choose = (app, alias, checked = true) => checkbox(app, alias).props.onChange({ target: { checked } });
 
 async function selectRoster(app) {
@@ -141,8 +141,9 @@ test('auto-switch selections and confirmation disambiguate duplicate display nam
   const b = { ...lite, account: { ...lite.account, displayName: '同名' } };
   const app = setup({ data: snapshot('off', [], { providers: [a, b] }), allow: () => false });
   button(app, '设置参与账号').props.onClick();
-  assert.match(text(app.render()), /同名（快照：alpha）/);
-  assert.match(text(app.render()), /同名（快照：beta）/);
+  const [first, second] = options(app);
+  assert.match(text(first), /同名\s+当前使用\s+快照 alpha\s+Plus/);
+  assert.match(text(second), /同名\s+快照 beta\s+Pro Lite/);
   for (const option of options(app)) option.children[0].props.onChange({ target: { checked: true } });
   await button(app, '开启自动换号').props.onClick();
   assert.match(app.prompts[0], /同名（快照：alpha）、同名（快照：beta）/);
@@ -181,8 +182,9 @@ test('enabling sends exact selection, retains roster, and newcomers stay out unt
   assert.equal(opts.headers['content-type'], 'application/json');
   assert.equal(opts.headers['x-usage-lite-action'], 'auto-switch');
   assert.deepEqual(JSON.parse(opts.body), { operation: 'enable', accountIds: roster, rosterTag: 'a'.repeat(64) });
-  assert.match(text(app.render()), /参与账号：alpha、beta/);
-  button(app, '管理参与账号').props.onClick();
+  assert.match(text(app.render()), /2 个账号参与/);
+  assert.doesNotMatch(text(app.render()), /alpha|beta|spare/);
+  button(app, '管理账号').props.onClick();
   assert.equal(checkbox(app, 'alpha').props.checked, true);
   assert.equal(checkbox(app, 'beta').props.checked, true);
   assert.equal(checkbox(app, 'spare').props.checked, false);
@@ -193,11 +195,45 @@ test('enabling sends exact selection, retains roster, and newcomers stay out unt
   assert.deepEqual(JSON.parse(app.calls[1].opts.body), { operation: 'enable', accountIds: [...roster, spare.id], rosterTag: 'a'.repeat(64) });
 });
 
-test('manual switch guidance stays visible and does not promise an automatic pause', () => {
+test('summary hides routine messages but surfaces unfamiliar status and keeps full switch time', () => {
+  const data = snapshot('on', roster);
+  data.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now };
+  const app = setup({ data });
+  for (const status of ['等待后台检查', '仍在使用当前 Plus，无需换号']) {
+    data.autoSwitch.status = status;
+    const tree = app.render();
+    assert.ok(!text(tree).includes(status));
+    assert.match(text(tree), /已开启.*2 个账号参与.*上次切换\s+beta → alpha/);
+    assert.equal(nodes(tree, (n) => n.type === 'time')[0].props.dateTime, new Date(now).toISOString());
+    assert.ok(nodes(tree, (n) => n.props?.title === status).length);
+  }
+  data.autoSwitch.status = '无法确认当前套餐';
+  assert.match(text(app.render()), /无法确认当前套餐/);
+});
+
+test('managing a draft and cancelling never writes or changes the committed count', () => {
+  const app = setup({ data: snapshot('on', roster, { providers: [plus, lite, spare] }) });
+  assert.equal(button(app, '管理账号').props['aria-expanded'], false);
+  assert.equal(button(app, '关闭自动换号'), undefined);
+  button(app, '管理账号').props.onClick();
+  assert.equal(button(app, '收起').props['aria-expanded'], true);
+  choose(app, 'spare');
+  assert.match(text(app.render()), /2 个账号参与.*已选 3 个账号/);
+  button(app, '取消编辑').props.onClick();
+  assert.equal(options(app).length, 0);
+  button(app, '管理账号').props.onClick();
+  assert.equal(checkbox(app, 'spare').props.checked, false);
+  assert.equal(app.calls.length, 0);
+});
+
+test('rules are tucked into the editor and do not promise an automatic pause', () => {
   const app = setup({ data: snapshot('on', roster) });
-  assert.match(text(app.render()), /手动切换仅限参与账号；Plus 目标须确认 5 小时已用 <80%、周额度剩余 >5%/);
-  button(app, '管理参与账号').props.onClick();
-  const copy = text(app.render());
+  assert.doesNotMatch(text(app.render()), /手动切换|换号规则/);
+  button(app, '管理账号').props.onClick();
+  const rules = nodes(app.render(), (n) => n.type === 'details')[0];
+  assert.ok(!rules.props?.open);
+  const copy = text(rules);
+  assert.match(copy, /换号规则/);
   assert.match(copy, /手动切换不会暂停/);
   assert.match(copy, /额度无法确认时不能切换/);
   assert.match(copy, /先加入参与名单或关闭自动换号/);
@@ -207,7 +243,7 @@ test('manual switch guidance stays visible and does not promise an automatic pau
 
 test('pending plans direct to the quota query; saved but ineligible accounts can be removed', () => {
   const app = setup({ data: snapshot('on', [...roster, ineligible[3].id]) });
-  button(app, '管理参与账号').props.onClick();
+  button(app, '管理账号').props.onClick();
   assert.equal(checkbox(app, 'stale').props.checked, true);
   assert.match(text(app.render()), /套餐无法确认或不符合条件/);
   assert.equal(button(app, '保存参与账号').props.disabled, true);
@@ -226,12 +262,16 @@ test('paused reason and switch history are visible; resume and close send no con
   paused.autoSwitch.status = '手动切换后已暂停';
   paused.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now };
   const app = setup({ data: paused, fetch: async (_url, opts) => response(snapshot(JSON.parse(opts.body).operation === 'resume' ? 'on' : 'off', roster)) });
-  assert.match(text(app.render()), /已暂停.*手动切换后已暂停.*上次自动换号：beta → alpha/);
+  assert.match(text(app.render()), /已暂停.*手动切换后已暂停.*上次切换\s+beta → alpha/);
   await button(app, '恢复自动换号').props.onClick();
+  button(app, '管理账号').props.onClick();
   await button(app, '关闭自动换号').props.onClick();
   assert.deepEqual(app.calls.map(({ opts }) => JSON.parse(opts.body)), [{ operation: 'resume' }, { operation: 'disable' }]);
   assert.equal(app.prompts.length, 0);
-  assert.match(text(app.render()), /未开启.*已保存账号：alpha、beta/);
+  assert.match(text(app.render()), /未开启.*已保存 2 个账号/);
+  button(app, '设置参与账号').props.onClick();
+  assert.equal(checkbox(app, 'alpha').props.checked, true);
+  assert.equal(checkbox(app, 'beta').props.checked, true);
 });
 
 test('authorized validation reports the host reason; an unknown outcome reconciles without a retry', async () => {
@@ -319,8 +359,9 @@ test('late status never overrides a foreground renewal or disable; polling skips
     app.mount();
     await settle();
     const late = app.tick(30_000);
+    if (action === '关闭自动换号') button(app, '管理账号').props.onClick();
     const operation = button(app, action).props.onClick();
-    assert.equal(button(app, '管理参与账号').props.disabled, true);
+    assert.equal(button(app, action === '关闭自动换号' ? '收起' : '管理账号').props.disabled, true);
     oldStatus.resolve(response(snapshot('paused', roster)));
     await late;
     await app.tick(30_000); // still locked by the foreground operation: no overlapping status GET
