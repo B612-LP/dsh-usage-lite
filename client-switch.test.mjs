@@ -308,7 +308,7 @@ test('manual switch guidance appears alongside switch targets, not the collapsed
   }
 });
 
-test('reserve preview totals only verified spare percentage points; the table still shows all accounts', () => {
+test('reserve preview shows near-term availability and the table still shows all accounts', () => {
   const extra = (label) => ({ ...third, id: `openai-codex:${label}`, account: { ...third.account, label } });
   const outside = extra('outside'), pending = extra('old'), high = extra('high');
   const providers = [outside, high, third, pending, current, target].map((p) => ({ ...p,
@@ -317,13 +317,13 @@ test('reserve preview totals only verified spare percentage points; the table st
     ],
   }));
   const autoSwitch = { supported: true, mode: 'on', accountIds: providers.slice(1).map((p) => p.id), reserve: {
-    [current.id]: { status: 'current', spare: 0 }, [target.id]: { status: 'ready', spare: 81 },
-    [third.id]: { status: 'ready', spare: 81 }, [high.id]: { status: 'five-hour', spare: 0 },
-    [pending.id]: { status: 'unavailable', spare: 0 },
+    [current.id]: { status: 'current' }, [target.id]: { status: 'ready' },
+    [third.id]: { status: 'ready' }, [high.id]: { status: 'cooling', resetAt: Date.now() + 38 * 60000 },
+    [pending.id]: { status: 'unavailable' },
   } };
   const app = setup({ data: { ...snapshot, providers, autoSwitch } });
   const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ur-metrics'));
-  assert.equal(metrics(), '2 个可接班周储备 1.62 份1 个待更新');
+  assert.equal(metrics(), '2 个可接班1 个冷却中最快 38 分钟后恢复');
   assert.deepEqual(codexIds(app.render()), [current.id]);
   app.expand();
   const tree = app.render();
@@ -332,12 +332,44 @@ test('reserve preview totals only verified spare percentage points; the table st
   const rows = nodes(tree, (n) => n.props?.['data-status']);
   assert.deepEqual(nodes(rows[1], (n) => n.type === 'i').map((n) => n.props.style['--pct']), ['7%', '14%']);
   assert.equal(text(rows[1]), 'gamma7%14%可接班');
-  assert.equal(text(rows[3]), 'high80%14%5h ≥80%');
-  assert.equal(text(rows[4]), 'old——待更新');
+  assert.equal(text(rows[3]), 'high80%14%冷却中');
+  assert.equal(text(rows[4]), 'old——待确认');
   assert.equal(text(rows[5]), 'outside7%14%未参与');
+  assert.match(text(tree), /待确认账号不计入/);
+  assert.doesNotMatch(text(tree), /周储备|待更新/);
+  autoSwitch.reserve[third.id] = autoSwitch.reserve[target.id] = { status: 'unavailable' };
+  assert.equal(metrics(), '可接班数待确认1 个冷却中最快 38 分钟后恢复');
   assert.equal(app.calls.length, 0);
-  autoSwitch.reserve[third.id] = autoSwitch.reserve[target.id] = { status: 'unavailable', spare: 0 };
-  assert.equal(metrics(), '3 个待更新');
+});
+
+test('countdown follows the first known reset, never promoting a stale sample', (t) => {
+  const base = Date.now();
+  let now = base;
+  t.mock.method(Date, 'now', () => now);
+  const minute = 60000;
+  const later = { status: 'cooling', resetAt: base + 65 * minute, validUntil: base + 10 * minute };
+  const first = { status: 'cooling', resetAt: base + 5 * minute, validUntil: base + 5 * minute };
+  const autoSwitch = { supported: true, mode: 'on', accountIds: [current.id, target.id, third.id],
+    reserve: { [target.id]: later, [third.id]: first } };
+  const app = setup({ data: { ...snapshot, providers: [current, target, third], autoSwitch } });
+  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ur-metrics'));
+  assert.equal(metrics(), '0 个可接班2 个冷却中最快 5 分钟后恢复');
+  app.expand();
+  assert.deepEqual(rowButtons(app.render()).map(text), ['alpha', 'gamma', 'beta']);
+  first.resetAt = null;
+  assert.equal(metrics(), '0 个可接班2 个冷却中最快 1 小时 5 分钟后恢复');
+  first.resetAt = first.validUntil;
+  now = first.resetAt - 1;
+  assert.match(metrics(), /最快 1 分钟后恢复/);
+  now = first.resetAt;
+  assert.equal(metrics(), '可接班数待确认1 个冷却中最快 1 小时后恢复');
+  later.resetAt = null;
+  assert.equal(metrics(), '可接班数待确认1 个冷却中');
+  now = later.validUntil;
+  assert.equal(metrics(), '可接班数待确认');
+  autoSwitch.reserve[third.id] = { status: 'ready', validUntil: now + minute };
+  assert.equal(metrics(), '1 个可接班');
+  assert.equal(app.calls.length, 0);
 });
 
 test('a single Codex account renders flat with no toggle', () => {

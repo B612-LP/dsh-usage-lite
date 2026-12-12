@@ -105,9 +105,9 @@ test("reserve is a read-only, identity-bound view of enrolled non-current Plus q
   await enable(h, ["alpha", "beta", "backup"]);
   const { autoSwitch } = await h.get(true);
   assert.deepEqual(autoSwitch.reserve, {
-    [ids.alpha]: { status: "current", spare: 0 },
-    [ids.beta]: { status: "ready", spare: 81 },
-    [ids.backup]: { status: "other-plan", spare: 0 },
+    [ids.alpha]: { status: "current" },
+    [ids.beta]: { status: "ready", validUntil: Date.now() + 600000 },
+    [ids.backup]: { status: "other-plan" },
   });
   const calls = h.requests.length;
   assert.deepEqual((await h.get()).autoSwitch.reserve, autoSwitch.reserve);
@@ -125,17 +125,28 @@ test("reserve applies both strict Plus thresholds and rejects stale or reset sam
   const { open, quota } = await accounts(t);
   const h = open();
   await enable(h, ["alpha", "beta"]);
-  for (const [input, status, spare = 0] of [
-    [plus(79, 94), "ready", 1], [plus(0, 0), "ready", 95],
-    [plus(80, 0), "five-hour"], [plus(0, 95), "weekly"],
-    [plus(0, 0, { allowed: false }), "unavailable"], [other("plus"), "unavailable"],
-    [plus(0, 0, { primary_window: { ...window(0, 18000), reset_at: Math.floor(Date.now() / 1000) } }), "unavailable"],
-    [plus(0, 0, { secondary_window: { ...window(0, 604800), reset_after_seconds: 0 } }), "unavailable"],
-    [plus(5), "ready", 81], [json({}, 503), "unavailable"],
+  const validUntil = Date.now() + 600000;
+  const ready = { status: "ready", validUntil }, weekly = { status: "weekly", validUntil };
+  const unavailable = { status: "unavailable" };
+  const cooling = { status: "cooling", validUntil, resetAt: null };
+  const resetAt = Math.floor(Date.now() / 1000) * 1000 + 90_000;
+  for (const [input, expected] of [
+    [plus(79, 94), ready], [plus(0, 0), ready], [plus(80, 94), cooling],
+    [plus(0, 95), weekly], [plus(80, 95), weekly], [plus(100, 100), weekly],
+    [plus(100, 20, { allowed: false, limit_reached: true }), cooling],
+    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_at: resetAt / 1000, reset_after_seconds: 200 } }),
+      { ...cooling, resetAt, validUntil: resetAt }],
+    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_after_seconds: 3600 } }),
+      { ...cooling, resetAt: Date.now() + 3600000 }],
+    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_after_seconds: 86400 } }), cooling],
+    [plus(0, 0, { allowed: false }), unavailable], [other("plus"), unavailable],
+    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_at: Math.floor(Date.now() / 1000) } }), unavailable],
+    [plus(0, 0, { secondary_window: { ...window(0, 604800), reset_after_seconds: 0 } }), unavailable],
+    [plus(5), ready], [json({}, 503), unavailable],
   ]) {
     quota.b = input;
     const view = await h.get(true);
-    assert.deepEqual(view.autoSwitch.reserve[ids.beta], { status, spare });
+    assert.deepEqual(view.autoSwitch.reserve[ids.beta], expected);
     assert.equal(activeId(view), ids.alpha);
   }
 });

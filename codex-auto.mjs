@@ -32,18 +32,27 @@ function reserveView(roster, entries, providers, now = Date.now()) {
   return Object.fromEntries(roster.map((member) => {
     const entry = entries.find((item) => item.id === member.id);
     const card = providers.find((item) => item.id === member.id);
-    const row = (status, spare = 0) => [member.id, { status, spare }];
+    const row = (status, details) => [member.id, { status, ...details }];
     if (entry?.account.active) return row("current");
     if (!matches(entry, member)) return row("unavailable");
     if (member.plan !== "plus") return row("other-plan");
-    if (card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now
-        || now - card.lastSuccessAt >= RESERVE_TTL_MS || !Array.isArray(card.windows)
-        || card.windows.some((w) => Number.isFinite(w?.resetAt) ? w.resetAt <= now
-          : Number.isFinite(w?.resetAfterSeconds) && card.lastSuccessAt + w.resetAfterSeconds * 1000 <= now)) return row("unavailable");
+    if (card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
     const reason = codexManualPlusQuotaReason(card);
-    if (reason) return row(reason);
+    if (reason === "unavailable") return row(reason);
+    const resetTime = (w) => Number.isFinite(w.resetAt) ? w.resetAt
+      : Number.isFinite(w.resetAfterSeconds) ? card.lastSuccessAt + w.resetAfterSeconds * 1000 : Infinity;
+    const validUntil = Math.min(card.lastSuccessAt + RESERVE_TTL_MS, ...card.windows.map(resetTime));
+    if (validUntil <= now) return row("unavailable");
+    if (!reason) return row("ready", { validUntil });
+
+    // Manual checks report the five-hour limit first. A weekly blocker survives that reset.
     const week = card.windows.find((w) => w.windowSeconds === 604800);
-    return row("ready", 100 - week.usedPercent - CODEX_AUTO_PLUS_WEEKLY_RESERVE);
+    if (100 - week.usedPercent <= CODEX_AUTO_PLUS_WEEKLY_RESERVE) return row("weekly", { validUntil });
+    const five = card.windows.find((w) => w.windowSeconds === 18000);
+    const at = resetTime(five);
+    // Same clock-skew tolerance as candidate scheduling. Never invent a reset time.
+    const resetAt = at <= card.lastSuccessAt + five.windowSeconds * 1000 + 5 * 60_000 ? at : null;
+    return row("cooling", { validUntil, resetAt });
   }));
 }
 

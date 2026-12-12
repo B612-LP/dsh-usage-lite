@@ -205,13 +205,13 @@ window.__ModuleLoader__.load({
 			.ul-reserve .ur-detail-cell { padding: 2px 10px 12px; background: var(--wash); }
 			.ul-reserve .ur-note { border-top: 1px solid var(--line); padding-top: 8px; color: var(--muted); font-size: 11px; }
 			@container (max-width: 475px) {
+				.ul-reserve .ur-metrics { order: 1; width: 100%; }
+				.ul-reserve .ur-count { border: 0; padding: 0; }
 				.ul-reserve .ur-value i { display: none; }
 				.ul-reserve .ur-window { width: 67px; }
 				.ul-reserve .ur-status { width: 62px; }
 			}
 			@container (max-width: 390px) {
-				.ul-reserve .ur-metrics { order: 1; width: 100%; }
-				.ul-reserve .ur-count { border: 0; padding: 0; }
 				.ul-reserve table { font-size: 11px; }
 				.ul-reserve .ur-window { width: 60px; }
 				.ul-reserve .ur-window + .ur-window { width: 54px; }
@@ -436,21 +436,29 @@ window.__ModuleLoader__.load({
 		}
 
 		const reserveLabels = {
-			current: "当前", ready: "可接班", "five-hour": "5h ≥80%", weekly: "周 ≥95%",
-			unavailable: "待更新", outside: "未参与", "other-plan": "非 Plus", unknown: "—",
+			current: "当前", ready: "可接班", cooling: "冷却中", weekly: "周 ≥95%",
+			unavailable: "待确认", outside: "未参与", "other-plan": "非 Plus", unknown: "—",
 		};
-		const reserveRule = "可接班：已参与的备用 Plus，5 小时已用 <80%，本周已用 <95%。周储备只算可接班账号，每号预留 5% 后合计。1 份相当于一个 Plus 的完整周额度。";
+		const reserveRule = "仅统计已参与且本周已用 <95% 的备用 Plus。5 小时已用 <80% 可接班，≥80% 冷却至重置。";
 
-		function reserveRows(cards, auto) {
+		function reserveRows(cards, auto, now) {
 			const names = cards.map((p) => p.account?.displayName || p.account?.label);
 			return cards.map((p, i) => {
 				const sample = auto?.reserve?.[p.id];
 				const status = p.account?.active ? "current" : !auto?.reserve ? "unknown"
-					: !auto.accountIds.includes(p.id) ? "outside" : sample?.status ?? "unavailable";
+					: !auto.accountIds.includes(p.id) ? "outside"
+					: sample?.validUntil <= now ? "unavailable" : sample?.status ?? "unavailable";
 				const name = names[i] && names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : accountName(p.account);
-				const rank = status === "current" ? 0 : status === "ready" ? 1 : status === "outside" ? 3 : 2;
-				return { p, name, rank, status, spare: sample?.spare ?? 0 };
-			}).sort((a, b) => a.rank - b.rank);
+				const rank = { current: 0, ready: 1, cooling: 2, outside: 4 }[status] ?? 3;
+				const resetAt = status === "cooling" && Number.isFinite(sample.resetAt) ? sample.resetAt : Infinity;
+				return { p, name, rank, status, resetAt };
+			}).sort((a, b) => a.rank - b.rank || a.resetAt - b.resetAt);
+		}
+
+		function recoveryTime(resetAt, now) {
+			const minutes = Math.ceil((resetAt - now) / 60_000);
+			if (minutes < 60) return `${minutes} 分钟`;
+			return `${Math.floor(minutes / 60)} 小时` + (minutes % 60 ? ` ${minutes % 60} 分钟` : "");
 		}
 
 		function reserveWindow(p, seconds) {
@@ -478,10 +486,13 @@ window.__ModuleLoader__.load({
 			if (cards.length <= 1) return manualHint
 				? e("div", { style: css.codexGroup }, manualHint, cards.map((p) => renderCard(p)))
 				: cards.map((p) => renderCard(p));
-			const rows = reserveRows(cards, auto);
-			const ready = rows.filter((row) => row.status === "ready");
-			const pending = rows.filter((row) => row.status === "unavailable").length;
-			const weeks = (ready.reduce((total, row) => total + row.spare, 0) / 100).toFixed(2);
+			const now = Date.now();
+			const rows = reserveRows(cards, auto, now);
+			const ready = rows.filter((row) => row.status === "ready").length;
+			const cooling = rows.filter((row) => row.status === "cooling");
+			const firstReset = cooling[0]?.resetAt;
+			const pending = rows.some((row) => row.status === "unavailable");
+			const rule = reserveRule + (pending ? " 待确认账号不计入，点「查询额度与权益」可更新。" : "");
 			const stats = auto?.reserve && auto.accountIds.length > 0 && rows[0].status === "current" && canSwitch;
 			const shownId = expanded ? detailId : rows[0].p.id;
 			const hiddenErrorTarget = switchError && shownId !== switchErrorTarget ? cards.find((p) => p.id === switchErrorTarget) : null;
@@ -489,12 +500,10 @@ window.__ModuleLoader__.load({
 				e("style", null, reserveStyles),
 				e("div", { className: "ur-head" },
 					e("span", { style: css.providerName }, "Codex"),
-					stats ? e("div", { className: "ur-metrics", title: reserveRule, role: "status" },
-						ready.length || !pending ? [
-							e("b", { key: "count", className: "ur-count" }, `${ready.length} 个可接班`),
-							e("span", { key: "weeks" }, "周储备 ", e("b", null, weeks), " 份"),
-						] : null,
-						pending ? e("span", null, `${pending} 个待更新`) : null) : null,
+					stats ? e("div", { className: "ur-metrics", title: `${rule} 恢复时间按 5 小时窗口重置估算。`, role: "status" },
+						e("b", { className: "ur-count" }, !ready && pending ? "可接班数待确认" : `${ready} 个可接班`),
+						cooling.length ? e("span", null, `${cooling.length} 个冷却中`) : null,
+						Number.isFinite(firstReset) ? e("span", null, `最快 ${recoveryTime(firstReset, now)}后恢复`) : null) : null,
 					e("button", { type: "button", className: "ur-toggle", disabled, "aria-expanded": expanded,
 						onClick: () => { setExpanded((prev) => !prev); setDetailId(null); },
 					}, expanded ? "收起明细" : `全部 ${rows.length} 个账号`)),
@@ -519,7 +528,7 @@ window.__ModuleLoader__.load({
 								p.account?.switchable && !p.account.active ? manualHint : null)) : null,
 						];
 					}))) : renderCard(rows[0].p, true),
-				expanded && stats ? e("div", { className: "ur-note" }, reserveRule) : null,
+				expanded && stats ? e("div", { className: "ur-note" }, rule) : null,
 				!expanded && !rows[0].p.account?.active ? manualHint : null);
 		}
 
