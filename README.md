@@ -8,9 +8,9 @@ and renders it as a settings page (totals, daily trend, per-model and per-worksp
 
 ## 功能
 
-- 汇总卡片：总 Tokens / 输入（未缓存）/ 缓存读（含命中率）/ 缓存写 / 输出（含推理）
-- 时间范围切换：7 天 / 30 天 / 全部
-- 按天用量柱状图、按模型排行、按工作区排行
+- 汇总卡片：合计（含缓存）/ 未缓存输入 / 输出 / 缓存命中率
+- 时间范围切换：全部 / 今天 / 近 7 天 / 近 30 天（工作区排行始终统计全部时间）
+- 按天用量柱状图、按模型排行、按工作区排行；窄面板自动分行，无需横向滚动。悬停合计或柱形可查看缓存读写及非零推理用量。
 - 增量索引：首次全量扫描后只重读新增/变更的会话，快照持久化到 `~/.dsh/usage-lite/index.json`
 
 ## 安装
@@ -31,8 +31,8 @@ dsh plugin add github:ChrisLou-bioinfo/dsh-usage-lite
 - 只统计 `assistant/message` 事件上 `data.usage` 且 `data.message.source.kind === "model"` 的样本
   （流式 `assistant/attempt` 里的 usage 是过程值，忽略）。
 - **跳过 `inheritedEventCount` 之前的事件**：fork/resume 会话继承的父会话事件不重复计数。
-- `total = input + output + cacheRead + cacheWrite`；`reasoning` 单列（若 provider 上报）。
-- 缓存命中率 = `cacheRead / (cacheRead + input)`；provider 不上报缓存时显示 "—"。
+- `total = input + output + cacheRead + cacheWrite`；`reasoning` 属于输出明细，不重复计入合计。
+- 缓存命中率 = `cacheRead / (cacheRead + input)`；分母为零时显示“—”。
 
 ## 数据流
 

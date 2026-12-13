@@ -103,7 +103,10 @@ window.__ModuleLoader__.load({
 			border: "1px solid var(--dsw-alias-border-subtle, var(--dsw-alias-border-l2))",
 		};
 		const css = {
-			wrap: { display: "flex", flexDirection: "column", gap: 18, fontSize: 13, color: "var(--dsw-alias-label-primary, inherit)", lineHeight: 1.5 },
+			wrap: {
+				containerType: "inline-size", width: "100%", minWidth: 0, overflowWrap: "anywhere",
+				display: "flex", flexDirection: "column", gap: 18, fontSize: 13, color: "var(--dsw-alias-label-primary, inherit)", lineHeight: 1.5,
+			},
 			headRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" },
 			title: { fontSize: 15, fontWeight: 600, margin: 0 },
 			muted: { color: "var(--dsw-alias-label-secondary, #888)", fontSize: 12 },
@@ -112,7 +115,7 @@ window.__ModuleLoader__.load({
 				background: "var(--dsw-alias-interactive-bg, transparent)",
 				color: "inherit", borderRadius: 8, padding: "4px 12px", cursor: "pointer", fontSize: 12,
 			},
-			rangeRow: { display: "flex", gap: 6 },
+			rangeRow: { display: "flex", gap: 6, flexWrap: "wrap" },
 			rangeBtn: (active) => ({
 				// 文字永远继承正文色（深浅主题都可读）；选中态用半透明底+加粗区分，
 				// 不用「品牌色底 + 白字」——暗色主题品牌变量偏浅，会白字白底隐身。
@@ -122,35 +125,24 @@ window.__ModuleLoader__.load({
 				fontWeight: active ? 600 : 400,
 				borderRadius: 999, padding: "3px 12px", cursor: "pointer", fontSize: 12,
 			}),
-			cards: { display: "flex", gap: 10, flexWrap: "wrap" },
-			card: {
-				flex: "1 1 130px", minWidth: 128, borderRadius: 10, padding: "10px 14px",
-				background: "var(--dsw-alias-bg-layer-3, rgba(127,127,127,.08))",
-				border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.2))",
-			},
+			card: { ...quotaSurface, minWidth: 0, padding: "10px 12px" },
 			cardLabel: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #888)", marginBottom: 2 },
 			cardValue: { fontSize: 18, fontWeight: 600, fontVariantNumeric: "tabular-nums" },
-			cardSub: { fontSize: 11, color: "var(--dsw-alias-label-secondary, #888)" },
 			chart: { display: "flex", alignItems: "flex-end", gap: 2, height: 96, padding: "6px 2px 0", borderRadius: 10, background: "var(--dsw-alias-bg-layer-3, rgba(127,127,127,.08))" },
 			bar: (ratio, has) => ({
-				flex: "1 1 0", minWidth: 3, height: has ? `${Math.max(3, Math.round(ratio * 100))}%` : "2px",
+				flex: "1 1 0", minWidth: 0, height: has ? `${Math.max(3, Math.round(ratio * 100))}%` : "2px",
 				background: has ? "var(--dsw-alias-brand-primary, #4b7bec)" : "var(--dsw-alias-border-subtle, rgba(127,127,127,.25))",
 				borderRadius: 2,
 			}),
-			table: { width: "100%", borderCollapse: "collapse", fontSize: 12, fontVariantNumeric: "tabular-nums" },
-			th: { textAlign: "right", padding: "4px 8px", borderBottom: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.3))", color: "var(--dsw-alias-label-secondary, #888)", fontWeight: 500, whiteSpace: "nowrap" },
-			thLeft: { textAlign: "left", padding: "4px 8px", borderBottom: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.3))", color: "var(--dsw-alias-label-secondary, #888)", fontWeight: 500, whiteSpace: "nowrap" },
-			td: { textAlign: "right", padding: "4px 8px", borderBottom: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.12))", whiteSpace: "nowrap" },
-			tdLeft: { textAlign: "left", padding: "4px 8px", borderBottom: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.12))", whiteSpace: "nowrap", maxWidth: 260, overflow: "hidden", textOverflow: "ellipsis" },
 			sectionTitle: { fontSize: 13, fontWeight: 600, margin: "4px 0 6px" },
 			error: { color: "#c0392b", fontSize: 12 },
 			quotaGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
-			providerCard: { ...quotaSurface, flex: "1 1 300px", padding: "10px 14px" },
+			providerCard: { ...quotaSurface, flex: "1 1 300px", minWidth: 0, padding: "10px 14px" },
 			providerHead: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
 			providerName: { fontWeight: 600, fontSize: 13 },
 			planChip: { fontSize: 11, lineHeight: "16px", padding: "0 8px", borderRadius: 999, border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.35))", color: "var(--dsw-alias-label-secondary, #888)" },
 			windowRow: { marginTop: 9 },
-			windowHead: { display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12, marginBottom: 3 },
+			windowHead: { display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "2px 8px", fontSize: 12, marginBottom: 3 },
 			track: { height: 6, borderRadius: 3, background: "var(--dsw-alias-border-subtle, rgba(127,127,127,.25))", overflow: "hidden" },
 			fill: (ratio) => ({
 				width: `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`, height: "100%", borderRadius: 3,
@@ -159,6 +151,40 @@ window.__ModuleLoader__.load({
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
 			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 },
 		};
+
+		// Size to the settings pane, not the viewport. Names share the remaining space and can wrap.
+		const statsStyles = `
+			.ul-stats-cards { display: grid; gap: 10px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+			.ul-stats-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+			.ul-stats-table tr { border-bottom: 1px solid var(--dsw-alias-border-l1); }
+			.ul-stats-table th, .ul-stats-table td { padding: 6px 4px; text-align: right; white-space: normal; overflow-wrap: anywhere; }
+			.ul-stats-table th { color: var(--dsw-alias-label-secondary); font-weight: 500; }
+			.ul-stats-table th:not(:first-child) { width: 6.5em; }
+			.ul-stats-table th:last-child { width: 8em; }
+			.ul-stats-table :is(th, td):first-child { text-align: left; padding-left: 0; }
+			.ul-stats-table :is(th, td):last-child { padding-right: 0; }
+			.ul-stats-table td:last-child { font-weight: 600; }
+			.ul-stats-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+			.ul-stats-name small, .ul-stats-label { font-size: 11px; font-weight: 400; color: var(--dsw-alias-label-secondary); }
+			.ul-stats-label { display: none; }
+			@container (max-width: 529px) {
+				.ul-stats-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			}
+			@container (max-width: 489px) {
+				.ul-stats-table, .ul-stats-table tbody { display: block; }
+				.ul-stats-table thead { display: none; }
+				.ul-stats-table tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 8px 0; }
+				.ul-stats-table td { padding: 0; text-align: left; }
+				.ul-stats-table td:first-child { grid-column: 1 / -1; font-weight: 500; }
+				.ul-stats-label { display: block; }
+			}
+			@container (max-width: 329px) {
+				.ul-stats-table tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			}
+			@container (max-width: 249px) {
+				.ul-stats-cards { grid-template-columns: minmax(0, 1fr); }
+			}
+		`;
 
 		const reserveStyles = `
 			.ul-reserve {
@@ -216,6 +242,12 @@ window.__ModuleLoader__.load({
 				.ul-reserve .ur-window { width: 60px; }
 				.ul-reserve .ur-window + .ur-window { width: 54px; }
 				.ul-reserve .ur-status { width: 52px; }
+			}
+			@container (max-width: 230px) {
+				.ul-reserve th { white-space: normal; }
+				.ul-reserve .ur-window, .ul-reserve .ur-window + .ur-window, .ul-reserve .ur-status { width: 22%; }
+				.ul-reserve .ur-value { display: inline; }
+				.ul-reserve .ur-name span { white-space: normal; }
 			}
 		`;
 
@@ -276,53 +308,45 @@ window.__ModuleLoader__.load({
 		`;
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
-		function SummaryCard(label, value, sub) {
-			return e("div", { key: label, style: css.card },
+		function usageDetails({ input = 0, cacheRead = 0, cacheWrite = 0, output = 0, reasoning = 0 }) {
+			return `未缓存输入 ${formatInt(input)} · 缓存读 ${formatInt(cacheRead)} · 缓存写 ${formatInt(cacheWrite)} · 输出 ${formatInt(output)}`
+				+ (reasoning > 0 ? `（含推理 ${formatInt(reasoning)}）` : "");
+		}
+
+		function SummaryCard(label, value, title) {
+			return e("div", { key: label, style: css.card, title },
 				e("div", { style: css.cardLabel }, label),
-				e("div", { style: css.cardValue }, value),
-				sub === void 0 ? null : e("div", { style: css.cardSub }, sub));
+				e("div", { style: css.cardValue }, value));
 		}
 
-		function ModelTable({ models }) {
-			if (models.length === 0) return e("div", { style: css.muted }, "所选时间范围内没有模型调用记录。");
-			const rows = models.slice(0, 40).map((m, i) => e("tr", { key: `${m.provider}\u0000${m.model}\u0000${i}` },
-				e("td", { style: css.tdLeft, title: `${m.provider} / ${m.model}` }, `${m.provider} / ${m.model}`),
-				e("td", { style: css.td }, formatInt(m.calls)),
-				e("td", { style: css.td }, formatCompact(m.input)),
-				e("td", { style: css.td }, formatCompact(m.cacheRead)),
-				e("td", { style: css.td }, formatCompact(m.cacheWrite)),
-				e("td", { style: css.td }, formatCompact(m.output)),
-				e("td", { style: css.td }, m.reasoning > 0 ? formatCompact(m.reasoning) : "—"),
-				e("td", { style: css.td }, e("b", null, formatCompact(m.total)))));
-			return e("table", { style: css.table },
-				e("thead", null, e("tr", null,
-					e("th", { style: css.thLeft }, "模型"),
-					e("th", { style: css.th }, "调用"),
-					e("th", { style: css.th }, "输入"),
-					e("th", { style: css.th }, "缓存读"),
-					e("th", { style: css.th }, "缓存写"),
-					e("th", { style: css.th }, "输出"),
-					e("th", { style: css.th }, "推理"),
-					e("th", { style: css.th }, "合计"))),
-				e("tbody", null, rows));
+		function SummaryCards({ totals }) {
+			const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 } = totals;
+			const grand = input + output + cacheRead + cacheWrite;
+			const hit = rate(cacheRead, input);
+			return e("div", { className: "ul-stats-cards" },
+				SummaryCard("合计（含缓存）", formatCompact(grand), `合计 ${formatInt(grand)}\n${usageDetails(totals)}`),
+				SummaryCard("未缓存输入", formatCompact(input), formatInt(input)),
+				SummaryCard("输出", formatCompact(output), formatInt(output)),
+				SummaryCard("缓存命中率", hit === null ? "—" : `${(hit * 100).toFixed(1)}%`, `缓存读 ${formatInt(cacheRead)} · 缓存写 ${formatInt(cacheWrite)}`));
 		}
 
-		function WorkspaceTable({ workspaces }) {
-			const rows = workspaces.filter((w) => w.total > 0).slice(0, 40).map((w, i) => e("tr", { key: `${w.label}\u0000${i}` },
-				e("td", { style: css.tdLeft, title: w.cwd ?? "" }, w.label),
-				e("td", { style: css.td }, formatInt(w.sessions)),
-				e("td", { style: css.td }, formatCompact(w.input)),
-				e("td", { style: css.td }, formatCompact(w.output)),
-				e("td", { style: css.td }, formatCompact(w.total))));
-			if (rows.length === 0) return null;
-			return e("table", { style: css.table },
-				e("thead", null, e("tr", null,
-					e("th", { style: css.thLeft }, "工作区"),
-					e("th", { style: css.th }, "会话"),
-					e("th", { style: css.th }, "输入"),
-					e("th", { style: css.th }, "输出"),
-					e("th", { style: css.th }, "合计"))),
-				e("tbody", null, rows));
+		function UsageTable({ rows, byModel }) {
+			if (!rows.length) return byModel ? e("div", { style: css.muted }, "所选时间范围内没有模型调用记录。") : null;
+			const headers = [byModel ? "模型" : "工作区", byModel ? "调用" : "会话", "未缓存输入", "输出", "合计（含缓存）"];
+			const metric = (index, value, title) => e("td", { title }, e("span", { className: "ul-stats-label" }, headers[index]), value);
+			return e("table", { className: "ul-stats-table", "aria-label": `按${headers[0]}统计用量` },
+				e("thead", null, e("tr", null, headers.map((label) => e("th", { key: label, scope: "col" }, label)))),
+				e("tbody", null, rows.slice(0, 40).map((row, i) => {
+					const count = byModel ? row.calls : row.sessions;
+					const name = byModel ? row.model : row.label;
+					return e("tr", { key: `${name}\u0000${i}` },
+						e("td", { title: byModel ? `${row.provider} / ${name}` : row.cwd },
+							e("div", { className: "ul-stats-name" }, e("span", null, name), byModel ? e("small", null, row.provider) : null)),
+						metric(1, count >= 1e6 ? formatCompact(count) : formatInt(count), formatInt(count)),
+						metric(2, formatCompact(row.input), formatInt(row.input)),
+						metric(3, formatCompact(row.output), formatInt(row.output)),
+						metric(4, formatCompact(row.total), `合计 ${formatInt(row.total)}\n${usageDetails(row)}`));
+				})));
 		}
 
 		function DailyChart({ days }) {
@@ -332,7 +356,7 @@ window.__ModuleLoader__.load({
 			return e("div", { style: css.chart },
 				window.map((d) => e("div", {
 					key: d.date,
-					title: `${d.date} · 合计 ${formatInt(d.total)}（输入 ${formatInt(d.input)} / 输出 ${formatInt(d.output)} / 缓存读 ${formatInt(d.cacheRead)} / 缓存写 ${formatInt(d.cacheWrite)}）`,
+					title: `${d.date} · 合计 ${formatInt(d.total)}\n${usageDetails(d)}`,
 					style: css.bar(max > 0 ? d.total / max : 0, d.total > 0),
 				})));
 		}
@@ -1007,11 +1031,10 @@ window.__ModuleLoader__.load({
 
 			const view = sliceByRange(state.data, state.range);
 			const t = view.totals;
-			const grand = (t.input ?? 0) + (t.output ?? 0) + (t.cacheRead ?? 0) + (t.cacheWrite ?? 0);
-			const hit = rate(t.cacheRead ?? 0, t.input ?? 0);
 			const updated = new Date(state.data.generatedAt).toLocaleTimeString("zh-CN", { hour12: false });
 
 			return e("div", { style: css.wrap },
+				e("style", null, statsStyles),
 				e("div", { style: css.headRow },
 					e("div", { style: { flex: 1 } },
 						e("div", { style: css.title }, "Token 用量总览"),
@@ -1026,19 +1049,14 @@ window.__ModuleLoader__.load({
 						key: r.id, style: css.rangeBtn(state.range === r.id),
 						onClick: () => setState((prev) => ({ ...prev, range: r.id })),
 					}, r.label))),
-				e("div", { style: css.cards },
-					SummaryCard("总 Tokens", formatCompact(grand), formatInt(grand)),
-					SummaryCard("输入（未缓存）", formatCompact(t.input ?? 0)),
-					SummaryCard("缓存读", formatCompact(t.cacheRead ?? 0), hit === null ? null : `命中率 ${(hit * 100).toFixed(1)}%`),
-					SummaryCard("缓存写", formatCompact(t.cacheWrite ?? 0)),
-					SummaryCard("输出", formatCompact(t.output ?? 0), (t.reasoning ?? 0) > 0 ? `含推理 ${formatCompact(t.reasoning)}` : void 0)),
+				e(SummaryCards, { totals: t }),
 				e(DailyChart, { days: view.days }),
 				e("div", null,
 					e("div", { style: css.sectionTitle }, "按模型"),
-					e(ModelTable, { models: view.models })),
+					e(UsageTable, { rows: view.models, byModel: true })),
 				e("div", null,
 					e("div", { style: css.sectionTitle }, "按工作区（全部时间）"),
-					e(WorkspaceTable, { workspaces: view.workspaces })));
+					e(UsageTable, { rows: view.workspaces.filter((w) => w.total > 0), byModel: false })));
 		}
 
 		// ── 设置页导航图标 ─────────────────────────────────────────────────────

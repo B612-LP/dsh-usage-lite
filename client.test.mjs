@@ -11,7 +11,7 @@ class FixedDate extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
 }
-vm.runInNewContext(source.replace('exports.apply = apply;', 'exports.QuotaProviderCard = QuotaProviderCard; exports.humanizeReset = humanizeReset; exports.apply = apply;'), {
+vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaProviderCard, humanizeReset, SummaryCards, UsageTable, sliceByRange, apply });'), {
   window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   Date: FixedDate,
 });
@@ -21,6 +21,42 @@ function text(tree) {
   if (typeof tree !== 'object') return String(tree);
   return text(tree.children);
 }
+
+const usage = { input: 20, output: 30, cacheRead: 80, cacheWrite: 5, reasoning: 12, calls: 3 };
+
+test('summary keeps the cache hit rate and counts cached tokens but not reasoning twice', () => {
+  const cards = client.SummaryCards({ totals: usage });
+  assert.equal(text(cards), '合计（含缓存） 135 未缓存输入 20 输出 30 缓存命中率 80.0%');
+  assert.match(cards.children[0].props.title, /缓存读 80 · 缓存写 5 · 输出 30（含推理 12）/);
+  const empty = client.SummaryCards({ totals: {} });
+  assert.match(text(empty), /缓存命中率 —/);
+  assert.doesNotMatch(empty.children[0].props.title, /推理|NaN/);
+});
+
+test('date-filtered model rows use five columns with labeled narrow-layout metrics', () => {
+  const cell = { ...usage, provider: 'example', model: 'long-model-name'.repeat(6), date: '2026-06-15' };
+  const { models } = client.sliceByRange({ cells: [cell, { ...cell, date: '2026-06-14' }] }, 'today');
+  const table = client.UsageTable({ rows: models, byModel: true });
+  const [head, body] = table.children;
+  assert.equal(text(head), '模型 调用 未缓存输入 输出 合计（含缓存）');
+  const cells = body.children[0][0].children;
+  assert.equal(cells.length, 5);
+  assert.equal(text(cells[0]), `${cell.model} example`);
+  assert.equal(text(cells.slice(1)), '调用 3 未缓存输入 20 输出 30 合计（含缓存） 135');
+  assert.match(cells[4].props.title, /合计 135\n.*缓存读 80 · 缓存写 5 · 输出 30（含推理 12）/);
+  assert.doesNotMatch(text(table), /缓存读|缓存写|推理/);
+  assert.match(text(client.UsageTable({ rows: [], byModel: true })), /没有模型调用记录/);
+});
+
+test('workspace rows show sessions rather than calls and omit zero reasoning in details', () => {
+  const row = { ...usage, label: 'project', cwd: '/project', sessions: 7, reasoning: 0, total: 135 };
+  const [head, body] = client.UsageTable({ rows: [row], byModel: false }).children;
+  assert.equal(text(head), '工作区 会话 未缓存输入 输出 合计（含缓存）');
+  assert.match(text(body), /project\s+会话 7/);
+  assert.doesNotMatch(body.children[0][0].children[4].props.title, /推理/);
+  assert.equal(client.UsageTable({ rows: [], byModel: false }), null);
+});
+
 test('account identity and active badge render without hiding quota windows', () => {
   const p = { id: 'openai-codex:second', label: 'OpenAI Codex (ChatGPT)', account: { email: 'second@example.test', label: 'second', active: true },  plan: 'prolite', status: 'ok', windows: [] };
   const rendered = text(client.QuotaProviderCard({ p }));
