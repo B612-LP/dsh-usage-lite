@@ -71,7 +71,7 @@ dsh plugin add github:ChrisLou-bioinfo/dsh-usage-lite
 
 本 fork 在上游基础上增加了「订阅额度」功能（设置 → 用量统计 → 订阅额度）：
 
-- 查询 OpenAI Codex、智谱 GLM Coding 和 MiniMax M Plan 的窗口额度。
+- 查询 OpenAI Codex、智谱 GLM Coding 和 MiniMax M Plan 的窗口额度。仅在配置了 `MINIMAX_CN_API_KEY` 时显示和查询 MiniMax，删除配置后不再显示旧额度。
 - Codex 额外按账号查询上游订阅接口的 `active_until`，在账号卡显示「权益有效至」（本地时间），与额度重置时间分开；上游未提供或查询失败时明确提示，已有的旧值标注可能过期及上次成功查询时间。该接口并非公开接口，时间随上游状态变化。
 - `GET /usage-lite/quotas` 返回缓存和当前账号；缓存超过 10 分钟时，打开页面自动只读查询。不论是自动查询、`POST /usage-lite/quotas/refresh` 还是旧 `?refresh=1`，都不写凭据。
 - 启用续期后，手动点「查询额度与权益」只会为 **DSH 当前使用** 的 Codex 账号处理已过期或 `401`：同一轮最多续期一次并补查一次。`403`、`429`、网络异常、额度用尽等不会触发；也不会自动切号。续期成功、补查失败时保留新凭据并标明上次成功的额度时间。

@@ -715,10 +715,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     };
   }
 
-  async function queryMiniMaxQuota() {
+  const miniMaxIdentity = { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null };
+  const readMiniMaxKey = async () => refValue(await readCredentials(), "MINIMAX_CN_API_KEY");
+
+  async function queryMiniMaxQuota(key) {
     const base = { plan: null, windows: [], note: null, error: null };
-    const key = refValue(await readCredentials(), "MINIMAX_CN_API_KEY");
-    if (!key) return { ...base, status: "unconfigured", error: "credentials refs 里没有 MINIMAX_CN_API_KEY" };
     const { status, text, timedOut } = await quotaRequest("https://www.minimax.cn/v1/token_plan/remains", {
       headers: [`Authorization: Bearer ${key}`, "Content-Type: application/json"],
     });
@@ -810,8 +811,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const identities = [
       ...accounts.map((entry) => ({ ...publicAccount(entry), accountTag: accountTag(entry.payload?.accountId) })),
       { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null },
-      { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null },
     ];
+    if (await readMiniMaxKey()) identities.push(miniMaxIdentity);
     const providers = identities.map(({ accountTag: tag, ...identity }) => {
       const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
       return { ...quotaBase(), ...cached, ...identity,
@@ -907,7 +908,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       },
     }));
     queries.push({ identity: { id: "zai-coding-cn", label: "智谱 GLM Coding Pro", accountTag: null }, query: async () => ({ quota: await queryGlmQuota() }) });
-    queries.push({ identity: { id: "minimax-cn", label: "MiniMax M Plan", accountTag: null }, query: async () => ({ quota: await queryMiniMaxQuota() }) });
+    const miniMaxKey = await readMiniMaxKey();
+    if (miniMaxKey) queries.push({ identity: miniMaxIdentity, query: async () => ({ quota: await queryMiniMaxQuota(miniMaxKey) }) });
     const results = await Promise.all(queries.map(async ({ query, identity }) => {
       try { return [identity, await query()]; }
       catch (error) {

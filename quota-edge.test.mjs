@@ -171,20 +171,34 @@ test("MiniMax M Plan quota exposes 5-hour and weekly windows as percentages", as
   assert.doesNotMatch(await readFile(join(f.home, "usage-lite", "quotas.json"), "utf8"), /FAKE-MM-KEY/);
 });
 
-test("MiniMax card reports unconfigured without calling the network, and surfaces API or transport errors", async (t) => {
+test("removing MiniMax hides cached quotas immediately and skips subsequent queries", async (t) => {
   const f = await fixture(t);
-  await writeFile(f.livePath, "refs:\n  ZAI_CODING_CN_API_KEY: FAKE-GLM-KEY\n", { mode: 0o600 });
-  let unconfigured = host(t, f, { quotaRequest: async () => quotaReply() });
-  let data = await unconfigured.get(true);
-  let mm = data.providers.find((p) => p.id === "minimax-cn");
-  assert.deepEqual([mm.status, mm.windows], ["unconfigured", []]);
-  assert.match(mm.error, /MINIMAX_CN_API_KEY/);
-  assert.equal(unconfigured.requests.filter((r) => r.url.includes("minimax.cn")).length, 0);
+  const glm = "refs:\n  ZAI_CODING_CN_API_KEY: FAKE-GLM-KEY\n";
+  const both = `${glm}  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n`;
+  await writeFile(f.livePath, both, { mode: 0o600 });
+  const h = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn") ? minimaxReply() : quotaReply() });
+  const miniMax = (data) => data.providers.find((p) => p.id === "minimax-cn");
+  assert.equal(miniMax(await h.get(true)).status, "ok");
 
+  await writeFile(f.livePath, glm);
+  assert.equal(miniMax(await h.get()), undefined);
+  assert.equal(miniMax(await host(t, f).get()), undefined);
+  const refreshed = await h.get(true);
+  assert.equal(miniMax(refreshed), undefined);
+  assert.ok(refreshed.providers.some((p) => p.id === "zai-coding-cn"));
+  assert.equal(h.requests.filter((r) => r.url.includes("minimax.cn")).length, 1);
+  assert.doesNotMatch(await readFile(join(f.home, "usage-lite", "quotas.json"), "utf8"), /minimax-cn/);
+
+  await writeFile(f.livePath, both);
+  assert.equal(miniMax(await h.get()).status, "pending");
+});
+
+test("configured MiniMax surfaces API or transport errors", async (t) => {
+  const f = await fixture(t);
   await writeFile(f.livePath, "refs:\n  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n", { mode: 0o600 });
   const rejected = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn")
     ? { status: 200, timedOut: false, text: JSON.stringify({ base_resp: { status_code: 1004, status_msg: "login fail" } }) } : quotaReply() });
-  mm = (await rejected.get(true)).providers.find((p) => p.id === "minimax-cn");
+  let mm = (await rejected.get(true)).providers.find((p) => p.id === "minimax-cn");
   assert.deepEqual([mm.status, mm.error], ["error", "MiniMax 接口：login fail"]);
 
   const timedOut = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn") ? { status: 0, text: "", timedOut: true } : quotaReply() });

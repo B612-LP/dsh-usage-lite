@@ -20,7 +20,7 @@ test("subscriptions use the matching account credentials, isolate results from q
   });
   const pending = await h.get();
   assert.equal(card(pending, "alpha").subscription.status, "pending");
-  assert.equal(Object.hasOwn(pending.providers.find((p) => p.id === "minimax-cn"), "subscription"), false);
+  assert.equal(Object.hasOwn(pending.providers.find((p) => p.id === "zai-coding-cn"), "subscription"), false);
   const result = await h.get(true);
   assert.equal(card(result, "alpha").status, "error");
   assert.equal(card(result, "alpha").subscription.status, "ok");
