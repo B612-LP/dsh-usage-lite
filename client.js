@@ -97,6 +97,11 @@ window.__ModuleLoader__.load({
 		}
 
 		// ── 样式（走 dsw 设计变量，带回退值） ────────────────────────────────
+		const quotaSurface = {
+			borderRadius: 10,
+			background: "var(--dsw-alias-bg-layer-3, var(--dsw-alias-bg-layer-1))",
+			border: "1px solid var(--dsw-alias-border-subtle, var(--dsw-alias-border-l2))",
+		};
 		const css = {
 			wrap: { display: "flex", flexDirection: "column", gap: 18, fontSize: 13, color: "var(--dsw-alias-label-primary, inherit)", lineHeight: 1.5 },
 			headRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" },
@@ -140,11 +145,7 @@ window.__ModuleLoader__.load({
 			sectionTitle: { fontSize: 13, fontWeight: 600, margin: "4px 0 6px" },
 			error: { color: "#c0392b", fontSize: 12 },
 			quotaGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
-			providerCard: {
-				flex: "1 1 300px", borderRadius: 10, padding: "10px 14px",
-				background: "var(--dsw-alias-bg-layer-3, rgba(127,127,127,.08))",
-				border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.2))",
-			},
+			providerCard: { ...quotaSurface, flex: "1 1 300px", padding: "10px 14px" },
 			providerHead: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
 			providerName: { fontWeight: 600, fontSize: 13 },
 			planChip: { fontSize: 11, lineHeight: "16px", padding: "0 8px", borderRadius: 999, border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.35))", color: "var(--dsw-alias-label-secondary, #888)" },
@@ -164,7 +165,6 @@ window.__ModuleLoader__.load({
 				--muted: var(--dsw-alias-label-secondary); --line: var(--dsw-alias-border-l1);
 				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
 				container-type: inline-size; flex: 1 1 100%; min-width: 0; padding: 10px 14px;
-				border: 1px solid var(--line); border-radius: 10px; background: var(--wash);
 				font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 			}
 			.ul-reserve .ur-head, .ul-reserve .ur-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
@@ -225,8 +225,7 @@ window.__ModuleLoader__.load({
 				--muted: var(--dsw-alias-label-secondary);
 				--line: var(--dsw-alias-border-l1);
 				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-				container-type: inline-size; margin: 10px 0; padding: 11px 14px; border: 1px solid var(--line);
-				border-radius: 10px; background: var(--wash); overflow-wrap: anywhere; font-size: 12px;
+				container-type: inline-size; margin: 10px 0; padding: 11px 14px; overflow-wrap: anywhere; font-size: 12px;
 			}
 			.ul-auto .ua-head, .ul-auto .ua-actions, .ul-auto .ua-title, .ul-auto .ua-meta, .ul-auto .ua-foot {
 				display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
@@ -496,7 +495,7 @@ window.__ModuleLoader__.load({
 			const stats = auto?.reserve && auto.accountIds.length > 0 && rows[0].status === "current" && canSwitch;
 			const shownId = expanded ? detailId : rows[0].p.id;
 			const hiddenErrorTarget = switchError && shownId !== switchErrorTarget ? cards.find((p) => p.id === switchErrorTarget) : null;
-			return e("div", { className: "ul-reserve", "data-codex-group": expanded ? "expanded" : "collapsed" },
+			return e("div", { className: "ul-reserve", style: quotaSurface, "data-codex-group": expanded ? "expanded" : "collapsed" },
 				e("style", null, reserveStyles),
 				e("div", { className: "ur-head" },
 					e("span", { style: css.providerName }, "Codex"),
@@ -587,7 +586,7 @@ window.__ModuleLoader__.load({
 			async function applyChange(next, ids) {
 				if (await onChange(next, ids)) setDraft(null);
 			}
-			return e("div", { className: "ul-auto", role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
+			return e("div", { className: "ul-auto", style: quotaSurface, role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
 				e("style", null, autoStyles),
 				e("div", { className: "ua-head" },
 					e("div", { className: "ua-summary" },
