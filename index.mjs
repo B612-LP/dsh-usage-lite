@@ -814,6 +814,14 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   const codexIdentity = (entry) => ({ ...publicAccount(entry), accountTag: accountTag(entry.payload?.accountId) });
 
+  // Use the host clock and the card's own successful quota read, not a batch or subscription timestamp.
+  const OPEN_QUOTA_TTL = 10 * 60_000;
+  function dueOnOpen(identity, cached) {
+    if (identity.id !== glmIdentity.id && !(identity.account?.active && identity.accountTag)) return false;
+    const last = cached?.lastSuccessAt;
+    return !Number.isFinite(last) || last <= 0 || Date.now() - last >= OPEN_QUOTA_TTL;
+  }
+
   // Discovery is local-only on every GET, including cached responses after a switch.
   async function currentQuotaSnapshot() {
     const accounts = await discoverCodexAccounts(dshHome);
@@ -825,9 +833,11 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       await persistQuotas();
     }
     const snapshot = quotaSnapshot ?? emptyQuotaSnapshot();
-    const providers = identities.map(({ accountTag: tag, ...identity }) => {
+    const providers = identities.map((source) => {
+      const { accountTag: tag, ...identity } = source;
       const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
       return { ...quotaBase(), ...cached, ...identity,
+        ...(dueOnOpen(source, cached) ? { refreshOnOpen: true } : {}),
         ...(identity.providerId === "openai-codex" ? { accountTag: tag, subscription: cached.subscription ?? subscriptionBase() } : {}) };
     });
     return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: renewable,
@@ -949,17 +959,25 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     // The legacy, bodyless owner POST explicitly refreshes quotas only, never
     // subscription dates or tokens. No GET (including ?refresh=1) uses this path.
     const { id, scope = "quota" } = selection ?? {};
+    // Another window may already have refreshed, or the active account may have changed since GET.
+    const skipFresh = (identity) => selection?.onOpen && !dueOnOpen(identity,
+      cachedQuota(quotaSnapshot, identity.id, identity.accountTag));
     if (!selection || id === "codex-all" || validId(id)) {
       const accounts = await discoverCodexAccounts(dshHome);
       const entries = validId(id) ? accounts.filter((entry) => entry.id === id && activeTagOf(entry) === selection.accountTag) : accounts;
       if (!entries.length) throw new AccountSwitchError("Codex 账号已变化，请刷新后重试", 409);
       for (const entry of entries) {
-        jobs.push(refreshCard(codexIdentity(entry), scope, () => scope === "subscription"
+        const identity = codexIdentity(entry);
+        if (skipFresh(identity)) return;
+        jobs.push(refreshCard(identity, scope, () => scope === "subscription"
           ? queryCodexSubscription(entry.payload)
           : queryCodexQuota(entry.payload, entry.account, { strictIdentity: true })));
       }
     }
-    if (!selection || id === glmIdentity.id) jobs.push(refreshCard(glmIdentity, scope, queryGlmQuota));
+    if (!selection || id === glmIdentity.id) {
+      if (skipFresh(glmIdentity)) return;
+      jobs.push(refreshCard(glmIdentity, scope, queryGlmQuota));
+    }
     if (!selection || id === miniMaxIdentity.id) {
       const key = await readMiniMaxKey();
       if (key) jobs.push(refreshCard(miniMaxIdentity, scope, () => queryMiniMaxQuota(key)));
@@ -1077,7 +1095,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   const validRefreshBody = (body) => (matchesKeys(body, ["id", "scope"]) && body.scope === "quota"
     && ["codex-all", glmIdentity.id, miniMaxIdentity.id].includes(body.id))
     || (matchesKeys(body, ["id", "scope", "accountTag"]) && validId(body.id) && validTag(body.accountTag)
-      && ["quota", "subscription"].includes(body.scope));
+      && ["quota", "subscription"].includes(body.scope))
+    || (body?.onOpen === true && body.scope === "quota" && (
+      (matchesKeys(body, ["id", "scope", "onOpen"]) && body.id === glmIdentity.id)
+      || (matchesKeys(body, ["id", "scope", "accountTag", "onOpen"]) && validId(body.id) && validTag(body.accountTag))));
   const validManualBody = (body) => matchesKeys(body, ["expectedActiveId", "expectedActiveAccountTag"])
     && validId(body.expectedActiveId) && validTag(body.expectedActiveAccountTag);
   const validSwitchBody = (body) => matchesKeys(body, ["id", "expectedActiveId", "expectedActiveAccountTag", "confirmed"])

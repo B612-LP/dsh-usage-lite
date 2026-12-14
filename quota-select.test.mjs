@@ -150,3 +150,56 @@ test("an unauthorized read remains read-only; explicit renewal refreshes the act
   assert.equal(h.requests.length, 2);
   assert.equal(h.subscriptionRequests.length, 0);
 });
+
+test("on-open quota markers use independent success times; guarded reads skip fresh and inactive cards", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = await setup(t);
+  const h = host(t, f, { quotaRequest: async (url) => url.includes("bigmodel") ? glmReply : quotaReply(),
+    subscriptionRequest: async () => subscriptionReply });
+  const due = async () => (await h.get()).providers.filter(p => p.refreshOnOpen).map(p => p.id).sort();
+  const open = (p) => refresh(h, { ...p, onOpen: true });
+  assert.deepEqual(await due(), [alpha.id, glm.id]);
+  assert.equal(h.requests.length, 0);
+  await open(alpha);
+  now += 60_000;
+  await open(glm);
+  await open(alpha); // delayed request after another window refreshed
+  await open(glm);
+  assert.equal(h.requests.length, 2);
+  now += 9 * 60_000 - 1;
+  await refresh(h, { ...alpha, scope: "subscription" });
+  assert.deepEqual(await due(), []);
+  now++;
+  assert.deepEqual(await due(), [alpha.id]);
+  await refresh(h, glm); // manual always bypasses the guard
+  assert.equal(h.requests.length, 3);
+  assert.deepEqual(await due(), [alpha.id]);
+  await f.current(grant("b"));
+  await open(alpha);
+  assert.deepEqual(await due(), [beta.id]);
+  assert.equal(h.requests.length, 3);
+  for (const invalid of [all, { ...glm, id: "minimax-cn" }, { ...beta, scope: "subscription" }]) {
+    assert.equal((await open(invalid)).status, 400);
+  }
+  assert.equal(h.requests.length, 3);
+  assert.equal(h.subscriptionRequests.length, 1);
+  assert.equal(h.refreshes.length + f.store.calls, 0);
+});
+
+test("a failed quota refresh does not make expired data fresh", async (t) => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const f = await setup(t);
+  let fail = false;
+  const h = host(t, f, { quotaRequest: async () => fail ? { status: 401 } : quotaReply() });
+  const before = await refresh(h, alpha);
+  now += 600_000;
+  fail = true;
+  const after = await refresh(h, { ...alpha, onOpen: true });
+  assert.equal(card(after, alpha).lastSuccessAt, card(before, alpha).lastSuccessAt);
+  assert.equal(card(after, alpha).status, "stale");
+  assert.equal(card(await h.get(), alpha).refreshOnOpen, true);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.refreshes.length + f.store.calls, 0);
+});

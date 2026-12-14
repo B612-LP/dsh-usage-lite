@@ -97,7 +97,7 @@ const renewButton = (app) => button(app, '续期当前账号');
 const paths = ({ calls }) => calls.map(({ url }) => url.split('?')[0]);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-test('mount only reads cache, even with an old snapshot', async () => {
+test('without due cards mount only reads cache regardless of the batch timestamp', async () => {
   for (const old of [false, true]) {
     const data = { ...snapshot, queriedAt: Date.now() - (old ? 11 * 60_000 : 0) };
     const app = setup({ data: null, fetch: async () => response(data) });
@@ -389,4 +389,51 @@ test('unmount aborts provider reads, ignoring late results', async () => {
   pending.resolve(response());
   await op;
   assert.equal(app.updates, updates);
+});
+
+test('opening shows cache and starts only due active and GLM reads in parallel, not on re-render or reopen', async () => {
+  const codexWait = deferred(), glmWait = deferred();
+  const mark = (p) => ({ ...p, refreshOnOpen: true });
+  const cached = { ...snapshot, providers: all.providers.map(mark) };
+  let view = cached;
+  const app = setup({ data: null, fetch: async (url, options) => url !== refresh ? response(view)
+    : JSON.parse(options.body).id === glm.id ? glmWait.promise : codexWait.promise });
+  app.mount();
+  await flush();
+  assert.equal(app.state.data, cached);
+  assert.deepEqual(paths(app), [quotas, refresh, refresh]);
+  assert.deepEqual(app.calls.slice(1).map(c => JSON.parse(c.options.body)), [
+    { id: current.id, accountTag: current.accountTag, scope: 'quota', onOpen: true },
+    { id: glm.id, scope: 'quota', onOpen: true },
+  ]);
+  const freshGlm = { ...glm, status: 'ok', lastSuccessAt: 200 };
+  glmWait.resolve(response({ ...all, providers: [current, target, freshGlm, mini] }));
+  await flush();
+  assert.equal(app.state.data.providers[2].lastSuccessAt, 200);
+  assert.equal(app.state.data.providers[0], cached.providers[0]);
+  codexWait.resolve(response({ ...all, providers: [{ ...current, lastSuccessAt: 201 }, target, glm, mini] }));
+  await flush();
+  view = app.state.data;
+  assert.equal(view.providers[0].lastSuccessAt, 201);
+  assert.equal(view.providers[2].lastSuccessAt, 200);
+  app.expand(); app.render();
+  assert.equal(app.timers.size, 0);
+  app.unmount(); app.mount();
+  await flush();
+  assert.deepEqual(paths(app), [quotas, refresh, refresh, quotas]);
+  app.unmount();
+});
+
+test('on-open selects one due card independently and refuses ambiguous active identity', async () => {
+  for (const [codexDue, glmDue, tag, expected] of [
+    [true, false, current.accountTag, [current.id]], [false, true, current.accountTag, [glm.id]], [true, true, 'other', [glm.id]],
+  ]) {
+    const view = { ...all, activeAccountTag: tag, providers: [{ ...current, refreshOnOpen: codexDue },
+      target, { ...glm, refreshOnOpen: glmDue }, mini] };
+    const app = setup({ data: null, fetch: async () => response(view) });
+    app.mount();
+    await flush();
+    assert.deepEqual(app.calls.slice(1).map(c => JSON.parse(c.options.body).id), expected);
+    app.unmount();
+  }
 });

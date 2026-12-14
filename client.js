@@ -998,6 +998,13 @@ window.__ModuleLoader__.load({
 						const data = await readQuotaSnapshot();
 						if (version !== requestVersion.current) return;
 						setState((prev) => ({ ...prev, data, error: null }));
+						// Only the initial snapshot may start upstream reads, never a status poll or re-render.
+						const active = activeCodex(data);
+						if (active?.refreshOnOpen && active.accountTag && active.accountTag === data.activeAccountTag) {
+							void query("openai-codex", { id: active.id, accountTag: active.accountTag, scope: "quota", onOpen: true });
+						}
+						const glm = data.providers.find((p) => p.id === "zai-coding-cn");
+						if (glm?.refreshOnOpen) void query(glm.id, { id: glm.id, scope: "quota", onOpen: true });
 					} catch {
 						if (version === requestVersion.current) setState((prev) => ({ ...prev, error: "读取额度缓存失败，请刷新页面后重试。" }));
 					}
