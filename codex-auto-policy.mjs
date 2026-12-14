@@ -31,11 +31,19 @@ export function codexManualPlusQuotaReason(quota) {
   if (!windows) return 'unavailable';
   if (windows.get(WEEK).usedPercent === 100) return 'weekly';
   if (windows.get(FIVE).usedPercent === 100) return 'five-hour';
-  return codexAutoTargetEligible(quota, 'plus') ? null : 'unavailable';
+  return quota.allowed && quota.windows.every((w) => w.usedPercent < 100) ? null : 'unavailable';
 }
 
+// Reserve headroom applies only to automatic targets, never to the active grant.
+const fiveHourCooling = (w) => w.windowSeconds === FIVE && w.usedPercent >= 80;
+export function coolingWindow(quota) {
+  const short = windowsOf(quota, quota?.plan)?.get(FIVE);
+  return short && fiveHourCooling(short) ? short : null;
+}
+const blocksStandby = (w) => fiveHourCooling(w) || w.usedPercent === 100;
+
 export function codexAutoTargetEligible(quota, plan) {
-  return !!windowsOf(quota, plan) && quota.allowed && quota.windows.every((w) => w.usedPercent < 100);
+  return !!windowsOf(quota, plan) && quota.allowed && !quota.windows.some(blocksStandby);
 }
 
 export function resetTime(window, observedAt) {
@@ -47,7 +55,7 @@ export function resetTime(window, observedAt) {
 
 export function coolingUntil(quota, observedAt) {
   if (!windowsOf(quota, quota?.plan)) return null;
-  const resets = quota.windows.filter((w) => w.usedPercent === 100).map((w) => resetTime(w, observedAt));
+  const resets = quota.windows.filter(blocksStandby).map((w) => resetTime(w, observedAt));
   return resets.length && resets.every((at) => at !== null) ? Math.max(...resets) : null;
 }
 

@@ -312,7 +312,7 @@ test('only a validated standby is ready, while the expanded cache still shows ev
   const outside = extra('outside'), pending = extra('old'), high = extra('high');
   const providers = [outside, high, third, pending, current, target].map((p) => ({ ...p,
     status: p === pending ? 'stale' : 'ok', windows: [
-      { windowSeconds: 604800, usedPercent: 14 }, { windowSeconds: 18000, usedPercent: p === high ? 100 : 7 },
+      { windowSeconds: 604800, usedPercent: 14 }, { windowSeconds: 18000, usedPercent: p === high ? 80 : 7 },
     ],
   }));
   const autoSwitch = { supported: true, mode: 'on', accountIds: providers.slice(1).map((p) => p.id),
@@ -333,7 +333,9 @@ test('only a validated standby is ready, while the expanded cache still shows ev
   assert.deepEqual(nodes(rows[1], (n) => n.type === 'i').map((n) => n.props.style['--pct']), ['7%', '14%']);
   assert.equal(text(rows[1]), 'beta7%14%热备');
   assert.equal(text(rows[2]), 'gamma7%14%候选');
-  assert.equal(text(rows[3]), 'high100%14%冷却中');
+  assert.equal(text(rows[3]), 'high80%14%冷却中');
+  rowButtons(tree)[3].props.onClick();
+  assert.match(text(app.render()), /5 小时已用 80% ≥ 80% · .*重置，重新校验前不参与自动接力/);
   assert.equal(text(rows[4]), 'old——待确认');
   assert.equal(text(rows[5]), 'outside7%14%未参与');
   assert.match(text(tree), /额度缓存/);

@@ -11,16 +11,16 @@ test('only standby has a recurring deadline; successful observations never sched
   assert.equal(KEEPALIVE, 5 * minute);
   assert.equal(VALIDITY, 6 * minute);
   const s = createCodexAutoSchedule();
-  for (const used of [0, 60, 79, 80, 95, 99.99]) {
+  for (const used of [0, 60, 79, 79.99]) {
     s.record('a', quota(used), now);
     assert.ok(s.due('a', now));
     assert.ok(s.due('b', now));
   }
 });
 
-test('a full window sleeps until its reset, but a manual observation can release it early', () => {
+test('a high five-hour window sleeps until its reset, but a manual observation can release it early', () => {
   const s = createCodexAutoSchedule();
-  s.record('a', quota(100), now);
+  s.record('a', quota(80), now);
   assert.equal(s.due('a', now + 240 * minute - 1), false);
   assert.equal(s.due('a', now + 240 * minute), true);
   s.record('a', quota(100), now);

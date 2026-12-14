@@ -256,7 +256,7 @@ test('rules are tucked into the editor and do not promise an automatic pause', (
   const app = setup({ data: snapshot('on', roster) });
   assert.doesNotMatch(text(app.render()), /手动切换|换号规则/);
   button(app, '参与名单').props.onClick();
-  const rules = nodes(app.render(), (n) => n.type === 'details')[0];
+  const rules = nodes(app.render(), (n) => n.type === 'details' && text(n).includes('换号规则'))[0];
   assert.ok(!rules.props?.open);
   const copy = text(rules);
   assert.match(copy, /换号规则/);
@@ -265,7 +265,8 @@ test('rules are tucked into the editor and do not promise an automatic pause', (
   assert.match(copy, /先加入参与名单或关闭自动换号/);
   assert.match(copy, /手动切换不会开启/);
   assert.match(copy, /明确额度耗尽.*每 5 分钟评估热备/);
-  assert.doesNotMatch(copy, /手动换号会暂停自动换号|80%|95%/);
+  assert.match(copy, /备用账号 5 小时已用 ≥ 80% 时冷却.*当前账号不提前切换/);
+  assert.doesNotMatch(copy, /手动换号会暂停自动换号|95%/);
 });
 
 test('pending plans direct to the quota query; saved but ineligible accounts can be removed', () => {

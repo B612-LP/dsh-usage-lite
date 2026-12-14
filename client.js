@@ -134,21 +134,11 @@ window.__ModuleLoader__.load({
 				borderRadius: 2,
 			}),
 			sectionTitle: { fontSize: 13, fontWeight: 600, margin: "4px 0 6px" },
-			error: { color: "var(--dsw-alias-state-danger-primary, #c0392b)", fontSize: 12 },
+			error: { color: "var(--dsw-alias-state-error-primary)", fontSize: 12 },
 			quotaGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
-			providerCard: { ...quotaSurface, flex: "1 1 300px", minWidth: 0, padding: "10px 14px" },
-			providerHead: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
-			providerName: { fontWeight: 600, fontSize: 13 },
-			planChip: { fontSize: 11, lineHeight: "16px", padding: "0 8px", borderRadius: 999, border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.35))", color: "var(--dsw-alias-label-secondary, #888)" },
-			windowRow: { marginTop: 9 },
-			windowHead: { display: "flex", flexWrap: "wrap", justifyContent: "space-between", gap: "2px 8px", fontSize: 12, marginBottom: 3 },
-			track: { height: 6, borderRadius: 3, background: "var(--dsw-alias-border-subtle, rgba(127,127,127,.25))", overflow: "hidden" },
-			fill: (ratio) => ({
-				width: `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`, height: "100%", borderRadius: 3,
-				background: ratio >= 0.9 ? "var(--dsw-alias-state-danger-primary, #e05252)" : ratio >= 0.7 ? "var(--dsw-alias-state-warn-primary, #e08e2b)" : "var(--dsw-alias-brand-primary, #4b7bec)",
-			}),
+			providerCard: { ...quotaSurface, flex: "1 1 100%", minWidth: 0, padding: "14px 16px" },
+			providerName: { fontWeight: 650, fontSize: 15 },
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
-			codexGroup: { ...quotaSurface, flex: "1 1 100%", padding: "10px 14px", minWidth: 0 },
 		};
 
 		// Size to the settings pane, not the viewport. Names share the remaining space and can wrap.
@@ -185,6 +175,50 @@ window.__ModuleLoader__.load({
 			}
 		`;
 
+		const quotaStyles = `
+			.ul-quota {
+				--muted: var(--dsw-alias-label-secondary); --line: var(--dsw-alias-border-l1);
+				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
+				font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; container-type: inline-size;
+			}
+			.ul-quota :is(.uq-head, .uq-tools, .uq-title, .uq-owner, .uq-data, .uq-actions) {
+				display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px;
+			}
+			.ul-quota .uq-head, .ul-quota .uq-data { justify-content: space-between; }
+			.ul-quota .uq-tools { color: var(--muted); margin-left: auto; font-size: 11px; }
+			.ul-quota .uq-plan { font-size: 11px; font-weight: 500; padding: 1px 7px; border-radius: 5px; background: var(--wash); }
+			.ul-quota .uq-action, .ul-quota .uq-extra summary {
+				display: inline-flex; align-items: center; gap: 6px; font: inherit; font-size: 12px; color: inherit;
+				border: 0; cursor: pointer; border-radius: 6px; padding: 4px 8px; background: transparent;
+			}
+			.ul-quota .uq-refresh { color: var(--dsw-alias-label-primary); background: var(--wash); }
+			.ul-quota .uq-action:enabled:hover, .ul-quota .uq-extra summary:hover { background: color-mix(in srgb, currentColor 10%, transparent); }
+			.ul-quota .uq-action:disabled { opacity: .55; cursor: default; }
+			.ul-quota .uq-extra { color: var(--muted); }
+			.ul-quota .uq-extra summary { list-style: none; margin-left: -7px; padding-inline: 7px; gap: 8px; color: var(--dsw-alias-label-primary); }
+			.ul-quota .uq-extra summary::after { content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg); }
+			.ul-quota .uq-extra[open] summary::after { transform: translateY(1px) rotate(225deg); }
+			.ul-quota .uq-extra[open] { width: 100%; }
+			.ul-quota .uq-actions { padding: 8px; background: var(--wash); border-radius: 8px; }
+			.ul-quota .uq-actions button { color: var(--dsw-alias-label-primary); }
+			.ul-quota .uq-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 26px; margin-top: 12px; }
+			.ul-quota .uq-pair > :only-child { grid-column: 1 / -1; }
+			.ul-quota .uq-owner { flex-wrap: nowrap; min-width: 0; margin-top: 5px; color: var(--muted); }
+			.ul-quota .uq-owner div { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-weight: 500; color: var(--dsw-alias-label-primary); }
+			.ul-quota .uq-owner span { flex: none; }
+			.ul-quota .uq-data { font-weight: 500; align-items: baseline; }
+			.ul-quota .uq-data strong { font-weight: 600; font-size: 19px; letter-spacing: -.03em; line-height: 1.25; }
+			.ul-quota .uq-track { overflow: hidden; height: 6px; margin: 7px 0; background: var(--dsw-alias-border-l1); border-radius: 6px; }
+			.ul-quota .uq-track i { display: block; height: 100%; border-radius: inherit; background: var(--dsw-alias-brand-primary); }
+			.ul-quota [data-level=high] i { background: var(--dsw-alias-state-warn-primary); }
+			.ul-quota [data-level=full] i { background: var(--dsw-alias-state-error-primary); }
+			.ul-quota .uq-caption { color: var(--muted); font-size: 11px; }
+			@container (max-width: 405px) {
+				.ul-quota .uq-pair { grid-template-columns: minmax(0, 1fr); }
+				.ul-quota .uq-tools { margin-left: 0; }
+			}
+		`;
+
 		const reserveStyles = `
 			.ul-reserve {
 				--muted: var(--dsw-alias-label-secondary); --line: var(--dsw-alias-border-l1);
@@ -192,12 +226,12 @@ window.__ModuleLoader__.load({
 				container-type: inline-size; min-width: 0;
 				font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 			}
-			.ul-reserve .ur-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-top: 9px; }
-			.ul-reserve .ur-detail { padding-top: 10px; }
+			.ul-reserve .ur-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-bottom: 6px; }
+			.ul-reserve .ur-detail-cell .ur-detail { padding-top: 10px; }
 			.ul-reserve .ur-toggle, .ul-reserve .ur-name {
 				font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; text-align: left; padding: 0;
 			}
-			.ul-reserve .ur-toggle { display: flex; align-items: center; gap: 9px; border: 1px solid var(--dsw-alias-border-l2); padding: 3px 10px; border-radius: 7px; margin-left: auto; }
+			.ul-reserve .ur-toggle { display: flex; align-items: center; gap: 8px; border: 0; padding: 4px 7px; border-radius: 6px; margin-left: auto; }
 			.ul-reserve .ur-toggle::after, .ul-reserve .ur-name::before {
 				content: ''; flex: none; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg);
 			}
@@ -217,6 +251,8 @@ window.__ModuleLoader__.load({
 			.ul-reserve .ur-window { width: 20%; }
 			.ul-reserve .ur-status { width: 74px; color: var(--muted); }
 			.ul-reserve [data-status=standby] .ur-status { color: var(--dsw-alias-state-success-primary); }
+			.ul-reserve :is([data-status=cooling], [data-status=weekly]) .ur-status { color: var(--dsw-alias-state-warn-primary); }
+			.ul-reserve [data-status=cooling] td:nth-child(2) i::before { background: var(--dsw-alias-state-warn-primary); }
 			.ul-reserve [data-status=current] { font-weight: 600; }
 			.ul-reserve [data-status=current] .ur-status { color: inherit; }
 			.ul-reserve .ur-value { display: inline-flex; gap: 6px; align-items: center; justify-content: flex-end; }
@@ -249,13 +285,14 @@ window.__ModuleLoader__.load({
 				--muted: var(--dsw-alias-label-secondary);
 				--line: var(--dsw-alias-border-l1);
 				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-				container-type: inline-size; padding-bottom: 9px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-size: 12px;
+				container-type: inline-size; margin-top: 8px; padding-top: 10px; border-top: 1px solid var(--line); overflow-wrap: anywhere; font-size: 12px;
 			}
 			.ul-auto .ua-head, .ul-auto .ua-actions, .ul-auto .ua-title, .ul-auto .ua-meta, .ul-auto .ua-foot {
 				display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
 			}
-			.ul-auto .ua-head, .ul-auto .ua-foot { justify-content: space-between; gap: 8px 12px; }
-			.ul-auto .ua-summary { flex: 1 1 250px; min-width: 0; }
+			.ul-auto .ua-head, .ul-auto .ua-foot { justify-content: space-between; gap: 4px 8px; }
+			.ul-auto .ua-actions { gap: 4px; margin-left: auto; }
+			.ul-auto .ua-summary { flex: 1 1 225px; min-width: 0; }
 			.ul-auto .ua-state { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); }
 			.ul-auto .ua-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--dsw-alias-state-idle-primary); }
 			.ul-auto .ua-state[data-mode=on]::before { background: var(--dsw-alias-state-success-primary); }
@@ -264,7 +301,7 @@ window.__ModuleLoader__.load({
 			.ul-auto .ua-notice { margin-top: 6px; color: var(--dsw-alias-state-warn-primary); }
 			.ul-auto button {
 				display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: inherit; font: inherit;
-				cursor: pointer; border: 1px solid var(--dsw-alias-border-l2); padding: 5px 11px; background: transparent; border-radius: 8px;
+				cursor: pointer; border: 0; padding: 4px 7px; background: transparent; border-radius: 6px;
 			}
 			.ul-auto button[aria-expanded]::after {
 				content: ''; width: 5px; height: 5px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg);
@@ -391,14 +428,14 @@ window.__ModuleLoader__.load({
 		}
 
 		function QuotaWindow({ w }) {
-			const pct = typeof w.usedPercent === "number" ? Math.max(0, Math.min(100, w.usedPercent)) : null;
+			const pct = Number.isFinite(w.usedPercent) ? Math.max(0, Math.min(100, w.usedPercent)) : null;
+			const label = ({ "5 小时窗口": "5 小时", "周窗口（7 天）": "7 天", "周窗口": "7 天" })[w.label] ?? w.label;
 			const reset = humanizeReset(w.resetAfterSeconds ?? null, w.resetAt ?? null);
-			const right = [pct === null ? null : `已用 ${pct}%`, w.detail, reset].filter(Boolean).join(" · ");
-			return e("div", { style: css.windowRow },
-				e("div", { style: css.windowHead },
-					e("span", null, w.label),
-					right === "" ? null : e("span", { style: css.muted }, right)),
-				e("div", { style: css.track }, e("div", { style: css.fill((pct ?? 0) / 100) })));
+			return e("div", { "data-level": pct === 100 ? "full" : pct >= 80 ? "high" : "normal" },
+				e("div", { className: "uq-data" }, e("span", null, `${label}已用`), e("strong", null, pct === null ? "—" : `${pct}%`)),
+				e("div", { className: "uq-track", "aria-hidden": true }, e("i", { style: { width: `${pct ?? 0}%` } })),
+				w.detail ? e("div", null, w.detail) : null,
+				reset || w.resetAt != null ? e("div", { className: "uq-caption" }, reset ?? "已到重置时间，请刷新额度") : null);
 		}
 
 		// Keep the stable snapshot name visible even when multiple accounts share a display name.
@@ -416,54 +453,54 @@ window.__ModuleLoader__.load({
 		}
 
 		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, embedded = false,
-			switchError = null, onQuery, querying, queryDisabled, onRenew }) {
+			switchError = null, onQuery, querying, queryDisabled, onRenew, manage }) {
 			const account = p.account;
 			const windows = p.windows ?? [];
 			const stale = p.status === "stale";
 			const codex = p.providerId === "openai-codex";
 			const name = codex ? accountName(account) : p.label ?? p.id;
-			const action = (label, handler, blocked, busy) => handler ? e("button", {
+			const plan = ({ plus: "Plus", prolite: "Pro Lite", pro: "Pro" })[p.plan] ?? p.plan;
+			const action = (label, handler, blocked, busy, refresh = false) => handler ? e("button", {
 				type: "button", disabled: blocked, onClick: handler, "aria-label": `${label} ${name}`,
-				style: { ...css.button, ...(blocked ? css.buttonDisabled : {}) },
-			}, busy ? "查询中…" : label) : null;
-			return e("div", embedded ? { className: "ur-detail" } : { style: css.providerCard },
-				e("div", { style: css.providerHead },
-					e("span", { style: css.providerName }, embedded ? accountName(account) : p.label ?? p.id),
-					p.plan ? e("span", { style: css.planChip }, p.plan) : null,
-					account?.active === true ? e("span", { style: css.planChip }, "DSH 当前使用") : null,
-					onQuery ? e("span", { style: { marginLeft: "auto" } },
-						action("刷新额度", () => onQuery("quota"), queryDisabled, querying === "quota")) : null),
-				account && !embedded ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
-					accountName(account)) : null,
-				codex ? e("div", { style: { ...css.muted, ...css.providerHead, marginTop: 4 } },
-					e("span", { title: `权益缓存：${cacheTime(p.subscription?.lastSuccessAt)}` }, subscriptionText(p.subscription)),
-					action("查询权益", onQuery && (() => onQuery("subscription")), queryDisabled, querying === "subscription"),
-					e("span", { style: { flex: 1 } }),
-					action("续期当前账号", onRenew, disabled),
-					canSwitch !== false && account?.switchable === true && account.active !== true
-						? e("button", {
-							type: "button",
-							style: { ...css.button, ...(disabled ? css.buttonDisabled : {}) },
-							disabled,
-							"aria-label": `切换使用 ${accountName(account)}`,
-							onClick: () => { void onSwitch?.(p); },
-						}, switching === p.id ? "切换中…" : "切换使用") : null) : null,
+				className: refresh ? "uq-action uq-refresh" : "uq-action", "aria-busy": !!busy,
+			}, ...(refresh ? [e("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
+				e("path", { d: "M21 4v6h-6 M3 20v-6h6 M21 10a9 9 0 0 0-16-3 M3 14a9 9 0 0 0 16 3" }))] : []), busy ? "查询中…" : label) : null;
+			return e("div", embedded ? { className: "ur-detail" } : { className: "ul-quota", style: css.providerCard },
+				e("div", { className: "uq-head" },
+					e("div", { className: "uq-title" },
+						e("span", { style: css.providerName }, codex ? "Codex" : name),
+						plan ? e("span", { className: "uq-plan" }, plan) : null),
+					e("div", { className: "uq-tools" },
+						p.status === "ok" ? e("span", null, `额度缓存 · ${cacheTime(p.lastSuccessAt)}`) : null,
+						action("刷新额度", onQuery && (() => onQuery("quota")), queryDisabled, querying === "quota", true))),
+				account ? e("div", { className: "uq-owner", title: name },
+					e("span", null, account.active ? "当前" : "账号"), e("div", null, name)) : null,
 				switchError ? e("div", { role: "alert", style: { ...css.error, marginTop: 6, overflowWrap: "anywhere" } },
 					`切换到 ${accountName(account)}：${switchError}`) : null,
-				p.status === "ok" ? e("div", { style: { ...css.muted, marginTop: 4 } }, `额度缓存 · ${cacheTime(p.lastSuccessAt)}`) : null,
 				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
 				stale && Number.isFinite(p.staleAt) ? e("div", { style: { ...css.muted, marginTop: 6 } },
 					`上次成功于 ${new Date(p.staleAt).toLocaleString("zh-CN", { hour12: false })}`) : null,
 				p.status === "ok" || stale
 					? [
-						...windows.map((w, i) => e(QuotaWindow, { key: `${p.id}\u0000${i}`, w })),
+						windows.length ? e("div", { className: "uq-pair", key: "windows" }, windows.map((w, i) => e(QuotaWindow, { key: `${p.id}\u0000${i}`, w }))) : null,
 						p.note ? e("div", { style: { ...css.muted, marginTop: 6 } }, p.note) : null,
 						p.status === "ok" && windows.length === 0 && !p.note ? e("div", { style: { ...css.muted, marginTop: 6 } }, "接口没有返回窗口额度。") : null,
 					]
 					: null,
 				p.status === "pending" ? e("div", { style: { ...css.muted, marginTop: 6 } }, "尚未查询。") : null,
 				p.status === "unconfigured" ? e("div", { style: { ...css.muted, marginTop: 6 } }, p.error ?? "未找到该 provider 的凭据。") : null,
-				p.status === "error" ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "查询失败。") : null);
+				p.status === "error" ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "查询失败。") : null,
+				codex ? e("div", { className: "uq-head", style: { marginTop: 10 } },
+					e("details", { className: "uq-extra" },
+						e("summary", null, onRenew ? "权益与续期" : "订阅权益"),
+						e("div", { className: "uq-actions" },
+							e("span", { title: `权益缓存：${cacheTime(p.subscription?.lastSuccessAt)}` }, subscriptionText(p.subscription)),
+							action("查询权益", onQuery && (() => onQuery("subscription")), queryDisabled, querying === "subscription"),
+							action("续期当前账号", onRenew, disabled))),
+					manage,
+					canSwitch !== false && account?.switchable === true && !account.active
+						? e("button", { type: "button", style: css.button, disabled, "aria-label": `切换使用 ${name}`,
+							onClick: () => { void onSwitch?.(p); } }, switching === p.id ? "切换中…" : "切换使用") : null) : null);
 		}
 
 		function activeCodex(data) {
@@ -493,6 +530,15 @@ window.__ModuleLoader__.load({
 			}).sort((a, b) => a.rank - b.rank || a.resetAt - b.resetAt);
 		}
 
+		function reserveReason({ p, status, resetAt }) {
+			if (status === "weekly") return "7 天额度已用尽，重置后重新校验。";
+			if (status !== "cooling") return null;
+			const used = p.windows?.find((w) => w.windowSeconds === 18000)?.usedPercent;
+			const reason = Number.isFinite(used) ? `5 小时已用 ${used}% ≥ 80%` : "5 小时额度冷却中";
+			const until = Number.isFinite(resetAt) ? ` · ${cacheTime(resetAt)} 重置` : "";
+			return `${reason}${until}，重新校验前不参与自动接力。`;
+		}
+
 		function reserveWindow(p, seconds) {
 			const used = p.windows?.find((w) => w?.windowSeconds === seconds)?.usedPercent;
 			if (p.status !== "ok" || !Number.isFinite(used) || used < 0 || used > 100) return "—";
@@ -516,41 +562,45 @@ window.__ModuleLoader__.load({
 			const manualHint = canSwitch && cards.some((p) => p.account?.switchable && !p.account.active)
 				? e("div", { style: css.muted }, "手动切换需确认，影响所有 GPT 会话的新请求。",
 					auto?.mode === "on" ? "仅限已参与且额度可用的账号。" : null) : null;
-			if (cards.length <= 1) return e("div", null, manualHint, cards.map((p) => renderCard(p, !!auto)));
+			if (cards.length <= 1) return e("div", null, manualHint, cards.map((p) => renderCard(p, true)));
+			const manage = e("button", { type: "button", className: "ur-toggle", disabled, "aria-expanded": expanded,
+				onClick: () => { setExpanded((prev) => !prev); setDetailId(null); },
+			}, expanded ? "收起明细" : `管理账号 · ${rows.length}`);
 			const shownId = expanded ? detailId : rows[0].p.id;
 			const hiddenErrorTarget = switchError && shownId !== switchErrorTarget ? cards.find((p) => p.id === switchErrorTarget) : null;
 			return e("div", { className: "ul-reserve", "data-codex-group": expanded ? "expanded" : "collapsed" },
 				e("style", null, reserveStyles),
-				e("div", { className: "ur-head" },
-					!auto ? e("span", { style: css.providerName }, "Codex") : null,
-					expanded ? e("span", { style: css.muted }, "额度缓存") : null,
-					expanded ? e("button", { type: "button", disabled: queryDisabled, onClick: queryAll,
-						style: { ...css.button, ...(queryDisabled ? css.buttonDisabled : {}) },
-					}, queryingAll ? "查询中…" : "刷新全部 Codex 额度") : null,
-					e("button", { type: "button", className: "ur-toggle", disabled, "aria-expanded": expanded,
-						onClick: () => { setExpanded((prev) => !prev); setDetailId(null); },
-					}, expanded ? "收起明细" : `管理账号 · ${rows.length}`)),
+				expanded ? e("div", { className: "ur-head" },
+					e("span", { style: css.providerName }, "Codex"),
+					e("span", { style: css.muted }, "额度缓存"),
+					e("button", { type: "button", disabled: queryDisabled, onClick: queryAll,
+						className: "uq-action uq-refresh",
+					}, queryingAll ? "查询中…" : "刷新全部 Codex 额度"), manage) : null,
+				expanded && auto?.mode === "on" ? e("div", { className: "uq-caption" }, "备用账号 5 小时已用 ≥ 80% 时冷却，重置后重新校验。") : null,
 				hiddenErrorTarget ? e("div", { role: "alert", style: css.error },
 					`切换到 ${accountName(hiddenErrorTarget.account)}：${switchError}`) : null,
 				expanded ? e("table", { "aria-label": "Codex 全部账号额度" },
 					e("thead", null, e("tr", null,
 						e("th", { scope: "col" }, "账号"), e("th", { scope: "col", className: "ur-window" }, "5 小时已用"),
 						e("th", { scope: "col", className: "ur-window", title: "当前 7 天额度窗口的已用比例" }, "本周已用"), e("th", { scope: "col", className: "ur-status" }, "状态"))),
-					e("tbody", null, rows.map(({ p, name, status }) => {
+					e("tbody", null, rows.map((row) => {
+						const { p, name, status } = row;
+						const reason = reserveReason(row);
 						const open = p.id === detailId;
 						return [
 							e("tr", { key: p.id, className: open ? "ur-row ur-open" : "ur-row", "data-status": status },
 								e("td", null, e("button", {
-									type: "button", className: "ur-name", disabled, title: `${accountName(p.account)} · 额度缓存：${cacheTime(p.lastSuccessAt ?? p.staleAt)}`,
+									type: "button", className: "ur-name", disabled, title: reason ?? `${accountName(p.account)} · 额度缓存：${cacheTime(p.lastSuccessAt ?? p.staleAt)}`,
 									"aria-expanded": open, "aria-label": `${accountName(p.account)} 额度详情`,
 									onClick: () => setDetailId(open ? null : p.id),
 								}, e("span", null, name))),
 								e("td", null, reserveWindow(p, 18000)), e("td", null, reserveWindow(p, 604800)),
 								e("td", { className: "ur-status" }, reserveLabels[status])),
-							open ? e("tr", { key: `detail:${p.id}` }, e("td", { colSpan: 4, className: "ur-detail-cell" }, renderCard(p, true),
+							open ? e("tr", { key: `detail:${p.id}` }, e("td", { colSpan: 4, className: "ur-detail-cell" },
+								reason ? e("div", { style: { paddingTop: 8, color: "var(--muted)" } }, reason) : null, renderCard(p, true),
 								p.account?.switchable && !p.account.active ? manualHint : null)) : null,
 						];
-					}))) : renderCard(rows[0].p, true),
+					}))) : renderCard(rows[0].p, true, manage),
 				!expanded && !rows[0].p.account?.active ? manualHint : null);
 		}
 
@@ -616,7 +666,6 @@ window.__ModuleLoader__.load({
 				e("div", { className: "ua-head" },
 					e("div", { className: "ua-summary" },
 						e("div", { className: "ua-title" },
-							e("span", { style: css.providerName }, "Codex"),
 							e("span", { className: "ua-state", role: "status", "data-mode": auto.supported ? auto.mode : "unavailable", title: routine ? undefined : status || undefined }, `自动换号${modeLabel}`),
 							auto.accountIds.length ? e("span", { style: css.muted }, engaged
 								? `${auto.accountIds.length} 个账号参与` : `已保存 ${auto.accountIds.length} 个账号`) : null,
@@ -657,6 +706,7 @@ window.__ModuleLoader__.load({
 						e("ul", null,
 							e("li", null, "只在已选账号间切换，影响所有 GPT 会话的新请求。不更改模型，不因网络错误换号。"),
 							e("li", null, "仅在明确额度耗尽后自动切换。每 5 分钟评估热备，优先选择周剩余额度多、重置时间近的账号。"),
+							e("li", null, "备用账号 5 小时已用 ≥ 80% 时冷却，不参与自动接力。当前账号不提前切换。"),
 							e("li", null, "手动切换不会暂停自动换号。切到名单外的账号前，请先加入参与名单或关闭自动换号。关闭后，手动切换不会开启它。"),
 							e("li", null, "开启期间，目标账号套餐或额度无法确认时不能切换。"))),
 					e("div", { className: "ua-foot" },
@@ -1019,13 +1069,13 @@ window.__ModuleLoader__.load({
 			const canSwitch = state.data?.canSwitch !== false;
 			const active = activeCodex(state.data);
 			const tag = state.data?.activeAccountTag;
-			const renderCard = (p, embedded = false) => {
+			const renderCard = (p, embedded = false, manage = null) => {
 				const codex = p.providerId === "openai-codex";
 				const lane = codex ? p.providerId : p.id;
 				const pending = state.querying?.[lane];
 				const hasTag = typeof p.accountTag === "string" && p.accountTag;
 				return e(QuotaProviderCard, {
-					key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, embedded,
+					key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, embedded, manage,
 					switchError: p.id === state.switchErrorTarget ? state.error : null,
 					queryDisabled: writing || !!pending, querying: pending?.id === p.id ? pending.scope : null,
 					onQuery: codex && !hasTag ? null : (scope) => query(lane, { id: p.id, scope, ...(codex ? { accountTag: p.accountTag } : {}) }),
@@ -1037,19 +1087,20 @@ window.__ModuleLoader__.load({
 			const rows = reserveRows(codexCards, auto, now);
 			const pending = state.querying?.["openai-codex"];
 			return e("div", null,
+				e("style", null, quotaStyles),
 				e("div", { style: css.sectionTitle }, "订阅额度"),
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
 				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
 					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
-					auto || codexCards.length ? e("div", { style: css.codexGroup },
-						auto ? e(AutoSwitchControls, { auto, cards: codexCards, rows, activeId: active?.id, disabled,
-							operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
+					auto || codexCards.length ? e("div", { className: "ul-quota", style: css.providerCard },
 						e(CodexAccountGroup, { cards: codexCards, rows, switching: state.switching, switchError: state.error,
 							switchErrorTarget: state.switchErrorTarget, disabled: writing, canSwitch, auto, renderCard,
 							queryAll: () => query("openai-codex", { id: "codex-all", scope: "quota" }),
-							queryDisabled: writing || !!pending, queryingAll: pending?.id === "codex-all" })) : null,
+							queryDisabled: writing || !!pending, queryingAll: pending?.id === "codex-all" }),
+						auto ? e(AutoSwitchControls, { auto, cards: codexCards, rows, activeId: active?.id, disabled,
+							operation: state.autoOperation, onChange: configureAutoSwitch }) : null) : null,
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 
@@ -1114,75 +1165,6 @@ window.__ModuleLoader__.load({
 					e(UsageTable, { rows: view.workspaces.filter((w) => w.total > 0), byModel: false })));
 		}
 
-		// ── 设置页导航图标 ─────────────────────────────────────────────────────
-		// 宿主 ui-settings-general 的 navIcon(id) 按 id 硬编码图标，第三方分区一律
-		// 回落齿轮 ⇒ 与「设置」撞色。settings.section 槽位契约只有 id/order/label，
-		// 没有 icon 字段。解法（与 dsh-usage-heatmap 等生态插件一致）：按本插件的
-		// label 文本认领自己那一行、打 data 标记，再用独立样式表把齿轮换成柱状图
-		// （CSS mask 只读 alpha，颜色用 currentColor 自动跟随 hover/active 主题色）。
-		// 只标记可见文本与 label 完全相等的那一行，不碰外壳结构；宿主 DOM 变化时静默失效。
-		var NAV_ICON_MARKER = "data-ul-nav-icon";
-		var NAV_ROW_SELECTOR = '[role="dialog"] nav button';
-		var NAV_ICON_MASK = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cg fill='%23000'%3E%3Crect x='2' y='9' width='3.2' height='5' rx='.8'/%3E%3Crect x='6.4' y='5' width='3.2' height='9' rx='.8'/%3E%3Crect x='10.8' y='2' width='3.2' height='12' rx='.8'/%3E%3C/g%3E%3C/svg%3E\")";
-		function navIconCss() {
-			return [
-				"[" + NAV_ICON_MARKER + "] > svg { display: none; }",
-				"[" + NAV_ICON_MARKER + "]::before {",
-				"  content: '';",
-				"  flex: none;",
-				"  width: 16px;",
-				"  height: 16px;",
-				"  background-color: currentColor;",
-				"  -webkit-mask-image: " + NAV_ICON_MASK + ";",
-				"  mask-image: " + NAV_ICON_MASK + ";",
-				"  -webkit-mask-repeat: no-repeat;",
-				"  mask-repeat: no-repeat;",
-				"  -webkit-mask-position: center;",
-				"  mask-position: center;",
-				"  -webkit-mask-size: 16px 16px;",
-				"  mask-size: 16px 16px;",
-				"}"
-			].join("\n");
-		}
-		function installNavIcon() {
-			if (typeof document === "undefined" || !document.body) return function () {};
-			var tag = document.createElement("style");
-			tag.id = "ul-usage-lite-nav-icon-style";
-			tag.textContent = navIconCss();
-			document.head.appendChild(tag);
-			var disposed = false;
-			var scheduled = false;
-			function sync() {
-				scheduled = false;
-				if (disposed) return;
-				if (!document.querySelector('[role="dialog"]')) return;
-				var rows = document.querySelectorAll(NAV_ROW_SELECTOR);
-				for (var i = 0; i < rows.length; i++) {
-					var row = rows[i];
-					if (String(row.textContent || "").trim() === "用量统计") row.setAttribute(NAV_ICON_MARKER, "");
-					else row.removeAttribute(NAV_ICON_MARKER);
-				}
-			}
-			function schedule() {
-				if (scheduled || disposed) return;
-				scheduled = true;
-				(typeof queueMicrotask === "function" ? queueMicrotask : function (f) { setTimeout(f, 0); })(sync);
-			}
-			sync();
-			var observer = null;
-			try {
-				observer = new MutationObserver(schedule);
-				observer.observe(document.body, { childList: true, subtree: true });
-			} catch {}
-			return function () {
-				disposed = true;
-				try { if (observer) observer.disconnect(); } catch {}
-				var marked = document.querySelectorAll("[" + NAV_ICON_MARKER + "]");
-				for (var i = 0; i < marked.length; i++) try { marked[i].removeAttribute(NAV_ICON_MARKER); } catch {}
-				try { tag.remove(); } catch {}
-			};
-		}
-
 		// ── 注册 ─────────────────────────────────────────────────────────────
 		function apply(ctx) {
 			try {
@@ -1197,8 +1179,6 @@ window.__ModuleLoader__.load({
 			} catch (error) {
 				console.error("[dsh-usage-lite] failed to register settings section", error);
 			}
-			if (ctx.effect) ctx.effect(() => installNavIcon(), "dsh-usage-lite: settings nav icon");
-			else installNavIcon();
 		}
 
 		const inject = ["slots"];

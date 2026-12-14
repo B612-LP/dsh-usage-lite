@@ -11,10 +11,12 @@ const plus = (short = 10, weekly = 20, overrides) => ({ status: 'ok', complete: 
 const lite = (used, overrides) => plus(0, 0, { plan: 'prolite', windows: [week(used)], ...overrides });
 const blocked = { allowed: false, limitReached: true };
 
-test('no headroom is reserved at 80% five-hour or 95% weekly', () => {
-  for (const value of [0, 80, 95, 99.999]) {
+test('only automatic targets reserve headroom at 80% five-hour, not weekly', () => {
+  for (const value of [0, 79.999, 80, 95, 99.999]) {
     const q = plus(value, value);
-    assert.ok(codexAutoTargetEligible(q, 'plus'));
+    assert.equal(codexAutoTargetEligible(q, 'plus'), value < 80);
+    assert.ok(codexAutoTargetEligible(plus(79, value), 'plus'));
+    assert.equal(codexAutoTargetEligible(lite(0, { windows: [week(0), five(value)] }), 'prolite'), value < 80);
     assert.equal(codexManualPlusQuotaReason(q), null);
     assert.equal(codexAutoExhausted(q, 'plus'), false);
   }
@@ -76,8 +78,9 @@ test('rank by full weekly remainder divided by fractional days, clamped to at le
   }
 });
 
-test('cooling respects the last exhausted window and validates reset bounds', () => {
-  assert.equal(coolingUntil(plus(99, 99), now), null);
+test('cooling respects the last blocking window and validates reset bounds', () => {
+  assert.equal(coolingUntil(plus(79.99, 99), now), null);
+  assert.equal(coolingUntil(plus(80, 99), now), now + 300_000);
   assert.equal(coolingUntil(plus(100, 20), now), now + 300_000);
   assert.equal(coolingUntil(plus(100, 100, blocked), now), now + 2 * day);
   assert.equal(coolingUntil(lite(100, blocked), now), now + 2 * day);

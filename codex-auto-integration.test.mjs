@@ -58,7 +58,7 @@ async function setup(t, plans = ['plus', 'plus', 'plus']) {
 
 test('fixed five-minute checks only verify one standby; no active or whole-pool polling', async (t) => {
   const h = await setup(t, Array(20).fill('plus'));
-  h.replies.b = quota(99, 99);
+  h.replies.b = quota(79.99, 99);
   await h.auto.tick();
   for (let i = 0; i < 9; i++) { h.advance(30_000); await h.auto.tick(); }
   assert.deepEqual(h.calls, ['quota:b', 'models:b']);
@@ -67,6 +67,31 @@ test('fixed five-minute checks only verify one standby; no active or whole-pool 
   assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'models:b']);
   assert.equal(h.hot(), 'openai-codex:b');
   assert.equal(h.store.read().lastSwitch, null);
+});
+
+test('a high-scoring standby cools on observation and must requalify after reset', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  assert.equal(h.hot(), 'openai-codex:b');
+  const high = quota(80, 0);
+  high.windows[0].resetAt = Date.now() + 10 * minute;
+  h.cache('b', high);
+  h.auto.observeManualQuota(accountTag('b'), high);
+  assert.equal(h.hot(), undefined);
+  h.calls.length = 0;
+  await h.auto.tick();
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  h.advance(5 * minute); h.replies.b = quota(79, 0); await h.auto.tick();
+  assert.deepEqual(h.calls.slice(-2), ['quota:b', 'models:b']);
+  assert.equal(h.hot(), 'openai-codex:b');
+});
+
+test('cold recovery rejects a fresh 80% target even with all its weekly quota left', async (t) => {
+  const h = await setup(t);
+  h.replies.b = quota(80, 0);
+  assert.ok(await h.recover());
+  assert.deepEqual(h.calls.slice(0, 4), ['quota:b', 'quota:c', 'models:c', 'commit:c']);
 });
 
 test('confirmed exhaustion commits before any remote read, coalesces requests and recognizes a late peer', async (t) => {

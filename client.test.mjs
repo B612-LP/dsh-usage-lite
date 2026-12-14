@@ -11,7 +11,7 @@ class FixedDate extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
 }
-vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaProviderCard, humanizeReset, SummaryCards, UsageTable, sliceByRange, apply });'), {
+vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaWindow, QuotaProviderCard, humanizeReset, SummaryCards, UsageTable, sliceByRange, apply });'), {
   window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   Date: FixedDate,
 });
@@ -57,14 +57,25 @@ test('workspace rows show sessions rather than calls and omit zero reasoning in 
   assert.equal(client.UsageTable({ rows: [], byModel: false }), null);
 });
 
+test('paired quota meters show exact usage, resets and the 80% warning boundary', () => {
+  for (const [usedPercent, level] of [[79.99, 'normal'], [80, 'high'], [99, 'high'], [100, 'full']]) {
+    const meter = client.QuotaWindow({ w: { label: '5 小时窗口', usedPercent, resetAt: now + 3600000 } });
+    assert.equal(meter.props['data-level'], level);
+    assert.equal(meter.children[1].children[0].props.style.width, `${usedPercent}%`);
+    assert.ok(text(meter).includes(`5 小时已用 ${usedPercent}%`));
+    assert.match(text(meter), /1.0 小时后重置/);
+  }
+  assert.match(text(client.QuotaWindow({ w: { label: '周窗口', resetAt: now } })), /7 天已用 —.*已到重置时间/);
+});
+
 test('account identity and active badge render without hiding quota windows', () => {
-  const p = { id: 'openai-codex:second', label: 'OpenAI Codex (ChatGPT)', account: { email: 'second@example.test', label: 'second', active: true },  plan: 'prolite', status: 'ok', windows: [] };
+  const p = { id: 'openai-codex:second', providerId: 'openai-codex', label: 'OpenAI Codex (ChatGPT)', account: { email: 'second@example.test', label: 'second', active: true },  plan: 'prolite', status: 'ok', windows: [] };
   const rendered = text(client.QuotaProviderCard({ p }));
   assert.doesNotMatch(rendered, /second@example\.test/);
   assert.match(rendered, /second/);
-  assert.match(rendered, /DSH 当前使用/);
-  assert.match(rendered, /prolite/);
-  assert.doesNotMatch(text(client.QuotaProviderCard({ p: { ...p, account: { ...p.account, active: false } } })), /DSH 当前使用/);
+  assert.match(rendered, /当前 second/);
+  assert.match(rendered, /Pro Lite/);
+  assert.doesNotMatch(text(client.QuotaProviderCard({ p: { ...p, account: { ...p.account, active: false } } })), /当前 second/);
 });
 test('GLM cards remain compatible without account fields', () => {
   assert.match(text(client.QuotaProviderCard({ p: { id: 'glm', label: 'GLM', status: 'error', error: 'offline' } })), /offline/);

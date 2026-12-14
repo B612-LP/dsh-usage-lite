@@ -123,7 +123,7 @@ test("reserve is a read-only, identity-bound view of enrolled non-current Plus q
   assert.equal((await h.get(true)).autoSwitch.reserve[ids.beta].status, "unavailable");
 });
 
-test("reserve allows partial Plus windows up to exhaustion and rejects stale or reset samples", async (t) => {
+test("reserve cools high five-hour windows and rejects stale or reset samples", async (t) => {
   const { open, quota } = await accounts(t);
   const h = open();
   await enable(h, ["alpha", "beta"]);
@@ -133,8 +133,8 @@ test("reserve allows partial Plus windows up to exhaustion and rejects stale or 
   const cooling = { status: "cooling", validUntil, resetAt: null };
   const resetAt = Math.floor(Date.now() / 1000) * 1000 + 90_000;
   for (const [input, expected] of [
-    [plus(79, 94), ready], [plus(0, 0), ready], [plus(80, 94), ready],
-    [plus(0, 95), ready], [plus(99.99, 99.99), ready], [plus(80, 100), weekly], [plus(100, 100), weekly],
+    [plus(79, 94), ready], [plus(0, 0), ready], [plus(80, 94), cooling],
+    [plus(0, 95), ready], [plus(99.99, 99.99), cooling], [plus(79, 100), weekly], [plus(80, 100), cooling], [plus(100, 100), cooling],
     [plus(100, 20, { allowed: false, limit_reached: true }), cooling],
     [plus(100, 0, { primary_window: { ...window(100, 18000), reset_at: resetAt / 1000, reset_after_seconds: 200 } }),
       { ...cooling, resetAt, validUntil: resetAt }],
@@ -224,7 +224,7 @@ test("five-minute maintenance validates one standby, never the active or sleepin
   assert.equal(first.validUntil, Date.now() + 6 * 60_000);
   h.requests.length = 0;
   quota.a = plus(100, 14, { allowed: false, limit_reached: true });
-  quota.b = plus(99.99, 99.99);
+  quota.b = plus(79.99, 99.99);
   await h.tick({ advance: 299_999 });
   assert.deepEqual(h.requests, []);
   await h.tick({ advance: 1 });

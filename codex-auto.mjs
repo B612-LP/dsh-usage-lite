@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
 import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking,
-  coolingUntil, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
+  coolingUntil, coolingWindow, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload, sameGrant } from "./codex-renewal.mjs";
@@ -35,18 +35,25 @@ function reserveView(roster, entries, providers, now = Date.now()) {
     const row = (status, details) => [member.id, { status, ...details }];
     if (entry?.account.active) return row("current");
     if (!matches(entry, member)) return row("unavailable");
-    if (member.plan !== "plus") return row("other-plan");
     if ((card?.accountTag && card.accountTag !== member.tag) || card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
+    const short = coolingWindow(card);
+    if (short) {
+      const resetAt = resetTime(short, card.lastSuccessAt);
+      if (!resetAt && (short.resetAt != null || short.resetAfterSeconds != null)) return row("unavailable");
+      const validUntil = resetAt ?? card.lastSuccessAt + RESERVE_TTL_MS;
+      if (validUntil > now) return row("cooling", { validUntil, resetAt });
+    }
+    if (member.plan !== "plus") return row("other-plan");
     const reason = codexManualPlusQuotaReason(card);
-    if (reason === "unavailable" || card.windows.some((w) => (w.resetAt != null || w.resetAfterSeconds != null)
+    if ((short && reason !== "weekly") || reason === "unavailable" || card.windows.some((w) => (w.resetAt != null || w.resetAfterSeconds != null)
         && resetTime(w, card.lastSuccessAt) === null)) return row("unavailable");
     const deadline = (w) => resetTime(w, card.lastSuccessAt) ?? Infinity;
-    if (reason) {
-      const w = card.windows.find((w) => w.windowSeconds === (reason === "weekly" ? 604800 : 18000));
+    if (reason === "weekly") {
+      const w = card.windows.find((w) => w.windowSeconds === 604800);
       const resetAt = resetTime(w, card.lastSuccessAt);
       const validUntil = resetAt ?? card.lastSuccessAt + RESERVE_TTL_MS;
       if (validUntil <= now) return row("unavailable");
-      return reason === "weekly" ? row("weekly", { validUntil }) : row("cooling", { validUntil, resetAt });
+      return row("weekly", { validUntil });
     }
     const validUntil = Math.min(card.lastSuccessAt + RESERVE_TTL_MS, ...card.windows.map(deadline));
     return validUntil <= now ? row("unavailable") : row("ready", { validUntil });
@@ -106,7 +113,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       seen.add(seconds);
     }
     if (!seen.has(604800) || (plan === "plus" && !seen.has(18000))) return "missing-window";
-    return "quota-unavailable";
+    return coolingWindow(quota) ? "threshold" : "quota-unavailable";
   };
   const rosterTagFor = (entries) => createHmac("sha256", viewKey)
     .update(JSON.stringify(entries.filter(reviewable).map((entry) => [entry.id, tagOf(entry)]).sort())).digest("hex");
