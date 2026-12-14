@@ -10,7 +10,7 @@ const ENUMS = {
   status: new Set(["ok", "error", "unavailable", "unauthorized", "other"]),
   plan: new Set(["plus", "prolite", "other", "unknown"]),
   intent: new Set(["threshold", "recovery", "weekly", "exhausted"]),
-  outcome: new Set(["switched", "deferred", "rejected", "failed", "no-target", "hold", "current-unavailable", "not-enrolled", "no-models"]),
+  outcome: new Set(["ready", "switched", "deferred", "rejected", "failed", "no-target", "hold", "current-unavailable", "not-enrolled", "no-models"]),
   category: new Set(["quota-query", "account-switch", "unexpected", "state-read", "state-write", "catalog-query"]),
 };
 

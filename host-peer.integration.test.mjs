@@ -9,6 +9,9 @@ import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import * as usage from "./index.mjs";
+import { fixture, grant, key, block } from "./host-fixture.test-helpers.mjs";
+import { accountTag } from "./codex-renewal.mjs";
+import { createCodexAutoStore } from "./codex-auto-state.mjs";
 
 // Desktop: ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test host-peer.integration.test.mjs
 // DSH_INSTALL_DIR must be the CLI package directory from that same installation.
@@ -27,6 +30,62 @@ function importHostPackage(name) {
   const packageDir = dirname(requireFromCli.resolve(`@deepseek-ai/${name}/package.json`));
   return import(pathToFileURL(join(packageDir, "lib", "index.js")).href);
 }
+
+test("installed Cordis delivers a cloned error and commits a local standby before retry", { skip, timeout: 15_000 }, async (t) => {
+  const [{ Context }, { LocalCredentialProvider }] = await Promise.all([
+    importHostPackage("cordis"), importHostPackage("dsh-credentials-local"),
+  ]);
+  const ctx = new Context();
+  const f = await fixture(t);
+  f.disposers.push(() => ctx.fiber.dispose());
+  const source = grant("first");
+  await writeFile(f.livePath, `version: 1\nrecords:\n${block(source)}`, { mode: 0o600 });
+  await f.snapshot("first", source);
+  await f.snapshot("second", grant("second"));
+  const store = createCodexAutoStore(join(f.home, "usage-lite", "codex-auto-switch.json"));
+  store.write(store.read(), { mode: "on", roster: ["first", "second"].map((id) => ({
+    id: `openai-codex:${id}`, tag: accountTag(id), plan: "plus",
+  })), lastSwitch: null });
+  const selection = { provider: "openai-codex", model: "mock" };
+  ctx.provide("dshHomePath", (...parts) => join(f.home, ...parts));
+  ctx.provide("sessionQuery", { listSessions: async () => [] });
+  ctx.provide("agentDefaultModel", { currentSelection: () => selection });
+  ctx.provide("agents", { list: () => [] });
+  ctx.provide("webServer", { register: () => () => {} });
+  ctx.provide("tools", { register: () => () => {} });
+  await ctx.plugin(LocalCredentialProvider, { path: f.livePath, dshHome: f.home, watch: false }).await();
+  let tick;
+  const upstream = [];
+  await ctx.plugin(usage, {
+    scheduleCodexAutoTick(fn) { tick = fn; return () => {}; },
+    diagnosticLogger: { log: () => true },
+    quotaRequest: async (url, { headers }) => {
+      const model = url.includes("/codex/models");
+      upstream.push([headers.includes("chatgpt-account-id: second") ? "second" : "first", model ? "models" : "quota"]);
+      return { status: 200, text: JSON.stringify(model ? { models: [{ slug: "mock", visibility: "list" }] } : {
+        plan_type: "plus", rate_limit: { allowed: true, limit_reached: false,
+          primary_window: { used_percent: 10, limit_window_seconds: 18000 },
+          secondary_window: { used_percent: 3, limit_window_seconds: 604800 } },
+      }) };
+    },
+  }).await();
+  await tick();
+  assert.deepEqual(upstream, [["second", "quota"], ["second", "models"]]);
+  const signal = new AbortController().signal;
+  const agent = { session: { id: "offline" } };
+  const request = Object.freeze({ ...selection, sessionId: agent.session.id, signal });
+  const failure = { code: "QUOTA", message: "Codex error: usage_limit_reached" };
+  const stream = ctx.waterfall(ctx, "llm/stream", request, () => [{ type: "finish", reason: { kind: "error", failure } }]);
+  for await (const chunk of stream) assert.equal(chunk.reason.failure, failure);
+  const payload = { provider: selection.provider, turn: 1, step: 1, signal, agent, failure: structuredClone(failure) };
+  const start = performance.now();
+  const action = await ctx.waterfall(ctx, "agent/request-error", payload, async () => undefined);
+  t.diagnostic(`isolated Desktop error to retry: ${(performance.now() - start).toFixed(1)} ms`);
+  assert.deepEqual(action, { kind: "retry" });
+  assert.equal((await ctx.get("credentials").readRecord(key)).payload.accountId, "second");
+  assert.equal(upstream.filter(([id]) => id === "second").length, 2);
+  await tick();
+});
 
 const proxyHost = "usage-lite-proxy.test";
 const fakeKey = "test-only-zai-key";

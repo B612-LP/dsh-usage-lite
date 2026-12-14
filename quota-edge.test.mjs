@@ -6,6 +6,10 @@ import { discoverCodexAccounts } from "./index.mjs";
 import { accountTag } from "./codex-renewal.mjs";
 import { fixture, grant, host, quotaReply } from "./host-fixture.test-helpers.mjs";
 
+const refresh = (h, id) => h.request("/usage-lite/quotas/refresh", {
+  method: "POST", headers: { "x-usage-lite-action": "refresh-quota" }, body: { id, scope: "quota" },
+});
+
 test("malformed snapshots and JWT claims do not prevent independent discovery", async (t) => {
   const { home } = await fixture(t);
   for (const label of ["bad", "good"]) await mkdir(join(home, "accounts", label), { recursive: true });
@@ -33,12 +37,12 @@ test("old quota version is ignored and GLM quota fields remain unchanged", async
   assert.equal(cached.queriedAt, null);
   assert.ok(cached.providers.every((p) => p.status === "pending"));
   assert.equal(h.requests.length, 0);
-  const refreshed = await h.get(true);
+  const refreshed = await refresh(h, "zai-coding-cn");
   const glm = refreshed.providers.find((p) => p.id === "zai-coding-cn");
   assert.equal(glm.label, "智谱 GLM Coding Pro");
   assert.equal(glm.plan, "Pro");
   assert.equal(glm.status, "ok");
-  assert.deepEqual(glm.windows, [{ label: "5 小时窗口", usedPercent: 10, detail: "已用 10 / 100 · 剩 90 积分", resetAfterSeconds: null, resetAt: 12345 }]);
+  assert.deepEqual(glm.windows, [{ label: "5 小时窗口", usedPercent: 10, detail: "剩 90 / 100 积分", resetAfterSeconds: null, resetAt: 12345 }]);
   assert.deepEqual(h.requests, [{ url: "https://open.bigmodel.cn/api/monitor/usage/quota/limit", headers: ["Authorization: Bearer FAKE-GLM-KEY"] }]);
   assert.deepEqual(h.refreshes, []);
   assert.equal(f.store.calls, 0);
@@ -155,7 +159,7 @@ test("MiniMax M Plan quota exposes 5-hour and weekly windows as percentages", as
   const f = await fixture(t);
   await writeFile(f.livePath, "refs:\n  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n", { mode: 0o600 });
   const h = host(t, f, { quotaRequest: async (url, { headers }) => url.includes("minimax.cn") ? minimaxReply() : quotaReply() });
-  const data = await h.get(true);
+  const data = await refresh(h, "minimax-cn");
   const mm = data.providers.find((p) => p.id === "minimax-cn");
   assert.deepEqual([mm.label, mm.plan, mm.status, mm.note], ["MiniMax M Plan", "M Plan", "ok", null]);
   // 非 Codex 卡不带 account 字段，accountTag 对外剥离（与 GLM 卡一致）。
@@ -178,12 +182,12 @@ test("removing MiniMax hides cached quotas immediately and skips subsequent quer
   await writeFile(f.livePath, both, { mode: 0o600 });
   const h = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn") ? minimaxReply() : quotaReply() });
   const miniMax = (data) => data.providers.find((p) => p.id === "minimax-cn");
-  assert.equal(miniMax(await h.get(true)).status, "ok");
+  assert.equal(miniMax(await refresh(h, "minimax-cn")).status, "ok");
 
   await writeFile(f.livePath, glm);
   assert.equal(miniMax(await h.get()), undefined);
   assert.equal(miniMax(await host(t, f).get()), undefined);
-  const refreshed = await h.get(true);
+  const refreshed = await refresh(h, "zai-coding-cn");
   assert.equal(miniMax(refreshed), undefined);
   assert.ok(refreshed.providers.some((p) => p.id === "zai-coding-cn"));
   assert.equal(h.requests.filter((r) => r.url.includes("minimax.cn")).length, 1);
@@ -198,11 +202,11 @@ test("configured MiniMax surfaces API or transport errors", async (t) => {
   await writeFile(f.livePath, "refs:\n  MINIMAX_CN_API_KEY: FAKE-MM-KEY\n", { mode: 0o600 });
   const rejected = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn")
     ? { status: 200, timedOut: false, text: JSON.stringify({ base_resp: { status_code: 1004, status_msg: "login fail" } }) } : quotaReply() });
-  let mm = (await rejected.get(true)).providers.find((p) => p.id === "minimax-cn");
+  let mm = (await refresh(rejected, "minimax-cn")).providers.find((p) => p.id === "minimax-cn");
   assert.deepEqual([mm.status, mm.error], ["error", "MiniMax 接口：login fail"]);
 
   const timedOut = host(t, f, { quotaRequest: async (url) => url.includes("minimax.cn") ? { status: 0, text: "", timedOut: true } : quotaReply() });
-  mm = (await timedOut.get(true)).providers.find((p) => p.id === "minimax-cn");
+  mm = (await refresh(timedOut, "minimax-cn")).providers.find((p) => p.id === "minimax-cn");
   assert.deepEqual([mm.status, mm.error], ["error", "网络不通：请求超时（12s）"]);
   // 上一次成功缓存（rejected 之前没有成功）→ 这里仍不应把错误覆盖成 ok。
   assert.equal(mm.status, "error");

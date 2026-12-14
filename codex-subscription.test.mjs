@@ -8,6 +8,12 @@ import { deferred, fixture, grant, host, jwt, quotaReply } from "./host-fixture.
 const card = (data, label) => data.providers.find((p) => p.account?.label === label);
 const reply = (active_until) => ({ status: 200, text: JSON.stringify({ active_until }) });
 
+async function refreshSubscription(h, label) {
+  const { id, accountTag } = (await h.get()).providers.find((p) => p.account && (!label || p.account.label === label));
+  return h.request("/usage-lite/quotas/refresh", { method: "POST", headers: { "x-usage-lite-action": "refresh-quota" },
+    body: { id, accountTag, scope: "subscription" } });
+}
+
 test("subscriptions use the matching account credentials, isolate results from quotas and survive reload", async (t) => {
   const f = await fixture(t);
   const a = grant("account/a&b", { access: "FAKE-SECRET-A" });
@@ -21,7 +27,10 @@ test("subscriptions use the matching account credentials, isolate results from q
   const pending = await h.get();
   assert.equal(card(pending, "alpha").subscription.status, "pending");
   assert.equal(Object.hasOwn(pending.providers.find((p) => p.id === "zai-coding-cn"), "subscription"), false);
-  const result = await h.get(true);
+  await h.get(true);
+  assert.equal(h.subscriptionRequests.length, 0);
+  await refreshSubscription(h, "alpha");
+  const result = await refreshSubscription(h, "beta");
   assert.equal(card(result, "alpha").status, "error");
   assert.equal(card(result, "alpha").subscription.status, "ok");
   assert.equal(card(result, "alpha").subscription.activeUntil, "2027-08-07T23:23:45.000Z");
@@ -44,24 +53,25 @@ test("failed and unavailable refreshes retain only same-account values with dist
   await f.current(grant("a")); await f.snapshot("alpha", grant("a"));
   let next = reply("2027-01-02T03:04:05Z");
   const h = host(t, f, { quotaRequest: async () => quotaReply(), subscriptionRequest: async () => next });
-  const original = card(await h.get(true), "alpha").subscription;
+  await h.get(true);
+  const original = card(await refreshSubscription(h), "alpha").subscription;
   next = { status: 500, text: "TOKEN-OR-RAW-ERROR" };
-  let data = await h.get(true);
+  let data = await refreshSubscription(h);
   assert.equal(card(data, "alpha").status, "ok");
   assert.deepEqual(card(data, "alpha").subscription, { ...original, status: "stale", reason: "error" });
   next = reply(null);
-  data = await h.get(true);
+  data = await refreshSubscription(h);
   assert.deepEqual(card(data, "alpha").subscription, { ...original, status: "stale", reason: "unavailable" });
   await f.current(grant("new-account")); await f.snapshot("alpha", grant("new-account"));
   assert.equal(card(await h.get(), "alpha").subscription.status, "pending");
-  assert.equal(card(await h.get(true), "alpha").subscription.status, "unavailable");
+  assert.equal(card(await refreshSubscription(h), "alpha").subscription.status, "unavailable");
 });
 
 test("missing, invalid and arbitrary upstream data never become trusted expiry", async (t) => {
   const f = await fixture(t); await f.current(grant("a"));
   for (const value of ["{}", "[]", "not json", '{"active_until":123}', '{"active_until":"FAKE-SECRET"}', '{"active_until":"2027-01-01"}', '{"active_until":"2027-02-30T00:00:00Z"}', '{"active_until":"2027-01-01T24:00:00Z"}', '{"active_until":"2027-01-01T00:00:00+24:00"}', '{"active_until":"2027-01-01T00:00:00+12:60"}']) {
     const h = host(t, f, { quotaRequest: async () => quotaReply(), subscriptionRequest: async () => ({ status: 200, text: value }) });
-    const data = await h.get(true);
+    const data = await refreshSubscription(h);
     const subscription = data.providers.find((p) => p.account).subscription;
     assert.equal(subscription.status, "error");
     assert.equal(subscription.activeUntil, null);
@@ -73,17 +83,19 @@ test("a JWT explicitly claiming a different account is never used for subscripti
   const f = await fixture(t);
   await f.current(grant("a", { access: jwt("b") }));
   const h = host(t, f, { quotaRequest: async () => quotaReply(), subscriptionRequest: async () => assert.fail("mismatched token sent") });
-  const data = await h.get(true);
+  const data = await refreshSubscription(h);
   assert.equal(data.providers.find((p) => p.account).subscription.status, "error");
   assert.equal(h.subscriptionRequests.length, 0);
-  assert.equal(data.providers.find((p) => p.account).status, "ok");
+  assert.equal(data.providers.find((p) => p.account).status, "pending");
+  assert.equal((await h.get(true)).providers.find((p) => p.account).status, "error");
+  assert.equal(h.requests.length, 0);
 });
 
 test("account replacement during an in-flight request cannot expose the old account's date", async (t) => {
   const f = await fixture(t); await f.current(grant("a")); await f.snapshot("alpha", grant("a"));
   const started = deferred(), finish = deferred();
   const h = host(t, f, { quotaRequest: async () => quotaReply(), subscriptionRequest: async () => { started.resolve(); return finish.promise; } });
-  const refresh = h.get(true);
+  const refresh = refreshSubscription(h);
   await started.promise;
   await f.current(grant("b")); await f.snapshot("alpha", grant("b"));
   finish.resolve(reply("2027-01-01T00:00:00Z"));
@@ -98,12 +110,14 @@ test("expired grants are never sent, and explicit renewal uses the rotated match
   await f.current(expired); await f.snapshot("alpha", expired);
   const h = host(t, f, { renewalEnabled: true, quotaRequest: async () => quotaReply(), subscriptionRequest: async () => reply("2027-01-01T00:00:00Z"),
     refreshTokens: async () => ({ access: jwt("a", undefined, "ROTATED"), refresh: "ROTATED-REFRESH", expires: Date.now() + 3600000 }) });
-  const before = await h.get(true);
+  const before = await refreshSubscription(h);
   assert.equal(card(before, "alpha").subscription.status, "error");
   assert.equal(h.subscriptionRequests.length, 0);
   const renewed = await h.request("/usage-lite/quotas/renew", { method: "POST", headers: { "x-usage-lite-action": "renew-codex" }, body: { expectedActiveId: "openai-codex:alpha", expectedActiveAccountTag: accountTag("a") } });
   assert.equal(renewed.status, 200);
-  assert.equal(card(renewed, "alpha").subscription.status, "ok");
+  assert.equal(card(renewed, "alpha").subscription.status, "error");
+  assert.equal(h.subscriptionRequests.length, 0);
+  assert.equal(card(await refreshSubscription(h), "alpha").subscription.status, "ok");
   assert.equal(h.subscriptionRequests.length, 1);
   assert.ok(h.subscriptionRequests[0].headers.some((v) => v.includes("ROTATED")));
   assert.doesNotMatch(JSON.stringify(renewed), /ROTATED/);

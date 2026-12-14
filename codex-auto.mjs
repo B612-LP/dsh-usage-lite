@@ -1,11 +1,10 @@
-// Host-only control plane. Fresh account-bound reads drive decisions; the quota
-// panel's stale-while-revalidate cache is only for display.
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { CODEX_AUTO_PLUS_SWITCH_AT, CODEX_AUTO_PLUS_WEEKLY_RESERVE, CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT, codexManualPlusQuotaReason, codexAutoIntent, codexAutoTargetEligible, codexAutoTargetEligibleForReason, codexAutoWeeklyRanking, pickCodexAutoTarget } from "./codex-auto-policy.mjs";
+import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking,
+  coolingUntil, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
-import { createCodexAutoSchedule } from "./codex-auto-schedule.mjs";
-import { accessExpired, accountTag, CODEX_KEY, oauthPayload } from "./codex-renewal.mjs";
+import { createCodexAutoSchedule, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
+import { accessExpired, accountTag, CODEX_KEY, oauthPayload, sameGrant } from "./codex-renewal.mjs";
 
 const fail = (text, status = 409) => { throw new AccountSwitchError(text, status); };
 const tagOf = (entry) => accountTag(entry?.payload?.accountId);
@@ -22,12 +21,13 @@ const NOT_ENROLLED = "当前账号不在已授权名单中，未自动换号";
 const UNSUPPORTED = "当前宿主不支持安全自动换号";
 const NO_MODELS = "无法确认当前 Codex 模型，未自动换号";
 const NO_TARGET = "暂时没有额度和模型均可用的已授权账号";
-const HOLD = "仍在使用当前 Plus，无需换号";
-const CHECK_FAILED = "未能确认当前账号的额度与套餐，未自动换号";
-const MODEL_CATALOG_TTL_MS = 45_000; // bound the interval between live checks and committing
+const READY = "热备就绪";
+const CHECK_FAILED = "当前账号凭据已变化，未自动换号";
+const MAX_PROBES = 3;
+const SWITCH_MARGIN = 10 * 60_000;
 
 // Display only. The switch preflight still checks fresh quota and identity independently.
-const RESERVE_TTL_MS = 10 * 60_000; // match the quota panel's read-only refresh interval
+const RESERVE_TTL_MS = 10 * 60_000;
 function reserveView(roster, entries, providers, now = Date.now()) {
   return Object.fromEntries(roster.map((member) => {
     const entry = entries.find((item) => item.id === member.id);
@@ -36,23 +36,20 @@ function reserveView(roster, entries, providers, now = Date.now()) {
     if (entry?.account.active) return row("current");
     if (!matches(entry, member)) return row("unavailable");
     if (member.plan !== "plus") return row("other-plan");
-    if (card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
+    if ((card?.accountTag && card.accountTag !== member.tag) || card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
     const reason = codexManualPlusQuotaReason(card);
-    if (reason === "unavailable") return row(reason);
-    const resetTime = (w) => Number.isFinite(w.resetAt) ? w.resetAt
-      : Number.isFinite(w.resetAfterSeconds) ? card.lastSuccessAt + w.resetAfterSeconds * 1000 : Infinity;
-    const validUntil = Math.min(card.lastSuccessAt + RESERVE_TTL_MS, ...card.windows.map(resetTime));
-    if (validUntil <= now) return row("unavailable");
-    if (!reason) return row("ready", { validUntil });
-
-    // Manual checks report the five-hour limit first. A weekly blocker survives that reset.
-    const week = card.windows.find((w) => w.windowSeconds === 604800);
-    if (100 - week.usedPercent <= CODEX_AUTO_PLUS_WEEKLY_RESERVE) return row("weekly", { validUntil });
-    const five = card.windows.find((w) => w.windowSeconds === 18000);
-    const at = resetTime(five);
-    // Same clock-skew tolerance as candidate scheduling. Never invent a reset time.
-    const resetAt = at <= card.lastSuccessAt + five.windowSeconds * 1000 + 5 * 60_000 ? at : null;
-    return row("cooling", { validUntil, resetAt });
+    if (reason === "unavailable" || card.windows.some((w) => (w.resetAt != null || w.resetAfterSeconds != null)
+        && resetTime(w, card.lastSuccessAt) === null)) return row("unavailable");
+    const deadline = (w) => resetTime(w, card.lastSuccessAt) ?? Infinity;
+    if (reason) {
+      const w = card.windows.find((w) => w.windowSeconds === (reason === "weekly" ? 604800 : 18000));
+      const resetAt = resetTime(w, card.lastSuccessAt);
+      const validUntil = resetAt ?? card.lastSuccessAt + RESERVE_TTL_MS;
+      if (validUntil <= now) return row("unavailable");
+      return reason === "weekly" ? row("weekly", { validUntil }) : row("cooling", { validUntil, resetAt });
+    }
+    const validUntil = Math.min(card.lastSuccessAt + RESERVE_TTL_MS, ...card.windows.map(deadline));
+    return validUntil <= now ? row("unavailable") : row("ready", { validUntil });
   }));
 }
 
@@ -74,7 +71,7 @@ export function codexModelsForHost(ctx) {
 // Diagnostic objects contain only allowlisted values; neither account labels nor
 // raw provider responses/errors are sent to the callback. Account pseudonyms are
 // the first 12 hex digits of the existing account identity hash.
-export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, trySwitch, onDiagnostic }) {
+export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
   const store = createCodexAutoStore(statePath);
   const viewKey = randomBytes(32);
   const accountRef = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag) ? tag.slice(0, 12) : undefined;
@@ -109,8 +106,6 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       seen.add(seconds);
     }
     if (!seen.has(604800) || (plan === "plus" && !seen.has(18000))) return "missing-window";
-    const limit = plan === "plus" ? CODEX_AUTO_PLUS_SWITCH_AT : CODEX_AUTO_PRO_LITE_FIVE_HOUR_LIMIT;
-    if (quota.windows.some((window) => window.windowSeconds === 18000 && window.usedPercent >= limit)) return "threshold";
     return "quota-unavailable";
   };
   const rosterTagFor = (entries) => createHmac("sha256", viewKey)
@@ -121,30 +116,34 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   let note = null;
   const schedule = createCodexAutoSchedule();
   let generation = 0;
-  let knownRevision = null;
-  let activeTag = null;
-  let activeFailed = false;
-  let flightGeneration = null;
-  function recordSwitchQuota(payload, quota) {
-    if (flightGeneration === null) return;
-    recordSchedule(accountTag(payload?.accountId), quota, "candidate", flightGeneration);
-  }
+  let standby = null;
+  let nextCheck = 0;
+  let previous = null;
+  let emergencyAt = 0;
+  const failures = new Map();
+  const manualVersions = new Map();
+  const recoveries = new Map();
+  const fingerprint = (grant) => createHmac("sha256", viewKey)
+    .update(JSON.stringify([grant?.accountId, grant?.access, grant?.refresh, Number(grant?.expires || 0)])).digest("hex");
   function invalidateSchedule() {
     generation++;
+    standby = previous = note = null;
+    nextCheck = 0;
+    emergencyAt = 0;
+    failures.clear();
     schedule.invalidate();
-    activeFailed = false;
   }
-  function recordSchedule(tag, quota, role, expectedGeneration) {
+  function observeManualQuota(tag, quota) {
     if (disposed || !tag) return;
-    // Invalidation discards obsolete samples, but never discards an in-flight
-    // server-imposed Retry-After for the same account identity.
-    if (generation !== expectedGeneration) {
-      schedule.recordThrottle(tag, quota);
-      return;
+    manualVersions.set(tag, (manualVersions.get(tag) ?? 0) + 1);
+    schedule.record(tag, quota);
+    if (codexAutoTargetEligible(quota, quota?.plan)) failures.delete(tag);
+    if (standby?.tag === tag && !codexAutoTargetEligible(quota, standby.plan)) {
+      standby = null;
+      nextCheck = 0;
     }
-    const { nextAt, reason } = schedule.record(tag, quota, Date.now(), { role });
-    emit({ type: "schedule", account: accountRef(tag), nextAt, reason });
   }
+  function recordSwitchQuota(payload, quota) { observeManualQuota(accountTag(payload?.accountId), quota); }
 
   function requireState() {
     try { return store.read(); }
@@ -158,22 +157,28 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   function view(entries, providers) {
     let state;
     try { state = store.read(); }
-    catch { return { supported: false, mode: "off", accountIds: [], status: BAD_STATE, lastSwitch: null }; }
+    catch { return { supported: false, mode: "off", accountIds: [], status: BAD_STATE, standby: null, lastSwitch: null }; }
     const available = !disposed && supported();
     const active = entries.find((entry) => entry.account.active);
-    return { supported: available, mode: state.mode, accountIds: state.roster.map(({ id }) => id),
+    const hot = available && state.mode === "on" && currentStandby(state, active, entries);
+    return { supported: available, standby: hot ? { id: hot.id, checkedAt: hot.checkedAt, validUntil: hot.validUntil } : null, mode: state.mode, accountIds: state.roster.map(({ id }) => id),
       revision: state.revision, rosterTag: rosterTagFor(entries),
       reserve: available ? reserveView(state.roster, entries, providers) : null,
       status: !available ? UNSUPPORTED : state.mode === "paused" ? PAUSED : state.mode === "off" ? OFF
         : !state.roster.some((member) => matches(active, member)) ? NOT_ENROLLED
-          : note?.revision === state.revision ? note.text : WAIT,
+          : hot ? READY : note?.revision === state.revision ? note.text : WAIT,
       lastSwitch: state.lastSwitch };
   }
 
   async function fresh(entry, phase) {
+    const order = nextObservation();
+    const version = manualVersions.get(tagOf(entry));
+    const epoch = generation;
     try {
       const quota = await queryQuota(entry.payload, entry.account);
-      observeQuota(entry, quota);
+      schedule.recordThrottle(tagOf(entry), quota);
+      if (epoch !== generation || version !== manualVersions.get(tagOf(entry))) return null;
+      observeQuota(entry, quota, order);
       if (phase) { try { emit(quotaEvent(quota, tagOf(entry), phase)); } catch {} }
       return quota;
     } catch {
@@ -208,6 +213,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const { accountIds, accountId, rosterTag, expectedRevision } = body;
     if (disposed || !supported()) fail(UNSUPPORTED, 503);
     if (configuring) fail("正在验证自动换号名单，请稍候", 409);
+    const samples = new Map();
     configuring = true;
     invalidateSchedule();
     try {
@@ -261,7 +267,9 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         if (!reviewable(entry)) fail("请选择已保存且可切换的 Codex 账号", 422);
         const tag = tagOf(entry);
         if (current.roster.some((member) => member.tag === tag)) fail("该账号已在自动换号名单中", 409);
+        const checkedAt = Date.now();
         const quota = await fresh(entry);
+        samples.set(tagOf(entry), { fingerprint: fingerprint(entry.payload), quota, checkedAt });
         if (quota?.status !== "ok" || !isPaidPlan(quota.plan)) fail("名单只能包含最近查询确认的 Plus 或 Pro Lite 账号", 422);
         const latest = await accounts();
         const verified = latest.find((candidate) => matches(candidate, { id: accountId, tag }));
@@ -281,7 +289,9 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const selected = accountIds.map((id) => discovered.find((entry) => entry.id === id));
       if (!selected.every(reviewable)) fail("请选择已保存且可切换的 Codex 账号", 422);
       const roster = await Promise.all(selected.map(async (entry) => {
+        const checkedAt = Date.now();
         const quota = await fresh(entry);
+        samples.set(tagOf(entry), { fingerprint: fingerprint(entry.payload), quota, checkedAt });
         if (quota?.status !== "ok" || !isPaidPlan(quota.plan)) fail("名单只能包含最近查询确认的 Plus 或 Pro Lite 账号", 422);
         return { id: entry.id, tag: tagOf(entry), plan: quota.plan };
       }));
@@ -296,7 +306,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         save(current, { ...current, mode: "on", roster });
         return undefined;
       });
-    } finally { configuring = false; }
+    } finally {
+      configuring = false;
+      void tick(samples);
+    }
   }
 
   // Snapshot before any refresh or quota request, then recheck under the same
@@ -332,8 +345,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         if (!target || quota?.plan !== target.plan) unavailable();
         if (target.plan !== "plus") return;
         const reason = codexManualPlusQuotaReason(quota);
-        if (reason === "five-hour") throw new AccountSwitchError("目标 Plus 的 5 小时已用达到或超过 80%，未切换", 422, "AUTO_TARGET_FIVE_HOUR_LIMIT");
-        if (reason === "weekly") throw new AccountSwitchError("目标 Plus 的周剩余额度不超过 5%，未切换", 422, "AUTO_TARGET_WEEKLY_RESERVE");
+        if (reason === "five-hour") throw new AccountSwitchError("目标 Plus 的 5 小时额度已用尽，未切换", 422, "AUTO_TARGET_FIVE_HOUR_LIMIT");
+        if (reason === "weekly") throw new AccountSwitchError("目标 Plus 的周额度已用尽，未切换", 422, "AUTO_TARGET_WEEKLY_RESERVE");
         if (reason) unavailable();
       },
       beforeCommit() {
@@ -348,224 +361,306 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
 
   function assertOn(expected) {
     const latest = requireState();
-    if (disposed || configuring || generation !== expected.generation || latest.mode !== "on" || latest.revision !== expected.revision) fail("自动换号设置已变化，未切换");
+    if (disposed || configuring || !supported() || generation !== expected.generation || latest.mode !== "on" || latest.revision !== expected.revision) fail("自动换号设置已变化，未切换");
   }
 
-  async function run(state, entries, active, member, dueCandidates) {
-    const currentQuota = await fresh(active, "active");
-    recordSchedule(tagOf(active), currentQuota, "active", state.generation);
+  function validTarget(hot, fields) {
+    const now = Date.now();
+    const selected = models();
+    return hot.checkedAt <= now && now < hot.validUntil && schedule.due(hot.tag, now)
+      && fingerprint(fields) === hot.fingerprint && !accessExpired(fields, now + SWITCH_MARGIN)
+      && selected?.length && selected.every((model) => hot.catalog.includes(model))
+      && codexAutoTargetEligible(hot.quota, hot.plan);
+  }
+
+  function currentStandby(state, active, entries) {
+    const hot = standby;
+    if (!hot || hot.revision !== state.revision || !matches(active, hot.source)) return null;
+    const entry = entries.find((e) => matches(e, hot));
+    return entry && !entry.account.active && validTarget(hot, entry.payload) ? hot : null;
+  }
+
+  function snapshot() {
+    if (disposed || configuring || !supported()) return null;
+    const state = requireState();
+    return state.mode === "on" ? { ...state, generation } : null;
+  }
+
+  // Read only local state to choose a single challenger. A healthy incumbent
+  // wins ties. Unknown or expired data may prompt a check, but cannot authorize one.
+  function candidates(state, entries, source, incumbent, samples, now) {
+    const cards = cachedProviders();
+    const ranked = [];
+    for (const member of state.roster) {
+      const { tag, id, plan } = member;
+      if (tag === source.tag || !schedule.due(tag, now)) continue;
+      const entry = entries.find((e) => matches(e, member));
+      const reason = !entry ? "identity-mismatch" : !entry.payload.access ? "missing-access"
+        : accessExpired(entry.payload, now + SWITCH_MARGIN) ? "access-expired" : null;
+      if (reason) {
+        emit({ type: "candidate-excluded", reason, account: accountRef(tag) });
+        continue;
+      }
+      const sample = samples.get(tag);
+      const reused = sample && sample.fingerprint === fingerprint(entry.payload)
+        && now >= sample.checkedAt && now - sample.checkedAt < KEEPALIVE ? sample : null;
+      const card = reused ? { ...reused.quota, lastSuccessAt: reused.checkedAt }
+        : cards.find((p) => p.id === id && p.accountTag === tag && p.plan === plan && p.lastSuccessAt <= now);
+      if (card) {
+        const until = coolingUntil(card, card.lastSuccessAt);
+        if (until > now || (!until && !codexAutoTargetEligible(card, plan) && now - card.lastSuccessAt < KEEPALIVE)) continue;
+      }
+      const priority = standbyPriority(plan, card ?? (tag === incumbent?.tag ? incumbent.quota : null), now);
+      ranked.push({ member, entry, priority, reused });
+    }
+    // With a bounded batch, a broken high-ranked prefix must not monopolize
+    // every cold start. Try untested candidates before repeating failures.
+    ranked.sort((a, b) => (!incumbent && (failures.get(a.member.tag) ?? 0) - (failures.get(b.member.tag) ?? 0))
+      || b.priority - a.priority);
+    const old = ranked.find((candidate) => candidate.member.tag === incumbent?.tag);
+    if (!old) return ranked.slice(0, MAX_PROBES);
+    const better = ranked[0].priority > old.priority ? ranked[0] : null;
+    return [better, old, ...ranked.filter((candidate) => candidate !== old && candidate !== better)]
+      .filter(Boolean).slice(0, MAX_PROBES);
+  }
+
+  async function prepare(state, samples) {
+    const entries = await accounts();
     assertOn(state);
-    activeFailed = currentQuota?.status !== "ok";
-    const intent = currentQuota?.plan === member.plan ? codexAutoIntent(currentQuota) : null;
-    if (member.plan === "prolite" && !intent) activeFailed = true;
-    if (!intent) {
-      const hold = codexAutoTargetEligible(currentQuota, member.plan) && member.plan === "plus";
-      setNote(state, hold ? HOLD : CHECK_FAILED);
-      return hold ? "hold" : "current-unavailable";
-    }
-    const wanted = models();
-    if (!wanted?.length) { setNote(state, NO_MODELS); return "no-models"; }
-    const permitsFallback = intent === "threshold" || intent === "exhausted";
-    const scanNow = Date.now();
-    const enrolled = [];
-    for (const candidate of state.roster) {
-      const { id, plan, tag } = candidate;
-      if (id === active.id) continue;
-      if (!permitsFallback && plan !== "plus") {
-        emit({ type: "candidate-excluded", account: accountRef(tag), reason: intent === "weekly" ? "weekly-requires-plus" : "recovery-requires-plus" });
-        continue;
-      }
-      if (schedule.throttled(tag, scanNow)) continue;
-      if (plan === "plus" && schedule.cooling(tag, scanNow)) {
-        emit({ type: "candidate-excluded", account: accountRef(tag), reason: "candidate-wait" });
-        continue;
-      }
-      if (permitsFallback || (plan === "plus" && (intent === "weekly" || dueCandidates.has(tag)))) {
-        enrolled.push(candidate);
-      }
-    }
-    const results = await Promise.all(enrolled.map(async (authorized) => {
-      const entry = entries.find((candidate) => matches(candidate, authorized));
-      if (!entry) {
-        recordSchedule(authorized.tag, null, "candidate", state.generation);
-        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "identity-mismatch" });
-        return null;
-      }
-      if (!entry.payload?.access) {
-        recordSchedule(authorized.tag, { status: "error", unauthorized: true }, "candidate", state.generation);
-        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "missing-access" });
-        return null;
-      }
-      if (accessExpired(entry.payload, Date.now() + 10 * 60 * 1000)) {
-        recordSchedule(authorized.tag, { status: "error", unauthorized: true }, "candidate", state.generation);
-        emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason: "access-expired" });
-        return null;
-      }
-      const quota = await fresh(entry, "candidate");
-      recordSchedule(authorized.tag, quota, "candidate", state.generation);
-      if (quota?.plan === authorized.plan && codexAutoTargetEligibleForReason(quota, intent)) return { id: entry.id, quota, authorized, entry };
-      let reason = "quota-unavailable";
-      try { reason = intent === "weekly" && codexAutoTargetEligible(quota, authorized.plan) ? "weekly-threshold" : quotaReason(quota, authorized.plan); } catch {}
-      emit({ type: "candidate-excluded", account: accountRef(authorized.tag), reason });
-      return null;
-    }));
-    const candidates = results.filter(Boolean);
-    // A single ranking clock keeps retries and their diagnostics consistent.
-    const rankingNow = Date.now();
-    while (candidates.length) {
+    const active = entries.find((entry) => entry.account.active);
+    const source = state.roster.find((member) => matches(active, member));
+    if (!source) { standby = null; setNote(state, NOT_ENROLLED); return "not-enrolled"; }
+    if (!models()?.length) { standby = null; setNote(state, NO_MODELS); return "no-models"; }
+    const old = currentStandby(state, active, entries);
+    if (!old) standby = null;
+    const list = candidates(state, entries, source, old, samples, Date.now());
+    const incumbent = list.find((candidate) => candidate.member.tag === old?.tag);
+    if (!incumbent) standby = null;
+    for (const { entry, member, reused } of list) {
       assertOn(state);
-      const { target } = pickCodexAutoTarget({ active, activeQuota: currentQuota, candidates, now: rankingNow });
-      if (!target) break;
-      const index = candidates.findIndex(({ id }) => id === target.id);
-      const [{ authorized, entry }] = candidates.splice(index, 1);
-      let validatedAt;
-      let sourceAccess;
-      let sourceExpires;
-      const ref = accountRef(authorized.tag);
-      // Diagnostics are best effort and never forward policy inputs or raw responses.
-      let ranking = {};
-      try {
-        const detail = codexAutoWeeklyRanking(target.quota, rankingNow);
-        const bounded = (n, max) => typeof n === "number" && Number.isFinite(n) && n >= 0 && n <= max ? n : null;
-        const fallbackReasons = new Set(["ineligible", "plan-not-ranked", "invalid-now", "missing-reset", "invalid-reset", "reset-not-future", "reset-too-far"]);
-        // The policy uses the pre-reserve score for a low-weekly Plus only when
-        // no spendable Plus exists. Report the score actually used for this pick.
-        const score = target.quota.plan === "plus" && detail.weeklyRemaining <= CODEX_AUTO_PLUS_WEEKLY_RESERVE && detail.score !== null
-          ? detail.weeklyRemaining * Math.min(1, 86400 / detail.resetInSeconds) : detail.score;
-        ranking = { weeklyRemaining: bounded(detail.weeklyRemaining, 100), resetInSeconds: bounded(detail.resetInSeconds, 605100),
-          score: bounded(score, 100), fallbackReason: fallbackReasons.has(detail.fallbackReason) ? detail.fallbackReason : null };
-      } catch { /* A diagnostic failure must not affect a switch. */ }
-      emit({ type: "switch-attempt", account: ref, intent, ...ranking });
-      try {
-        const result = await trySwitch({ id: target.id, expectedActiveId: active.id, expectedActiveAccountTag: member.tag,
-          expectedTargetAccountTag: authorized.tag, allowRefresh: false,
-          validateTarget: async (targetPayload, quota) => {
-            assertOn(state);
-            try { emit(quotaEvent(quota, authorized.tag, "validate-target")); } catch {}
-            recordSchedule(authorized.tag, quota, "candidate", state.generation);
-            if (quota?.plan !== authorized.plan || !codexAutoTargetEligibleForReason(quota, intent)) {
-              let reason = "quota-unavailable";
-              try { reason = intent === "weekly" && codexAutoTargetEligible(quota, authorized.plan) ? "weekly-threshold" : quotaReason(quota, authorized.plan); } catch {}
-              emit({ type: "candidate-excluded", account: ref, phase: "validate-target", reason });
-              fail(NO_TARGET);
-            }
-            const startedAt = Date.now();
-            const source = oauthPayload(await credentials().readRecord(CODEX_KEY));
-            if (accountTag(source?.accountId) !== member.tag) {
-              emit({ type: "candidate-excluded", account: ref, reason: "source-changed" });
-              fail("当前账号已变化，未切换");
-            }
-            const [catalog, sourceQuota] = await Promise.all([queryCatalog(targetPayload), fresh({ ...active, payload: source }, "revalidation")]);
-            if (sourceQuota?.status !== "ok") {
-              recordSchedule(member.tag, sourceQuota, "active", state.generation);
-              activeFailed = true;
-            }
-            if (!Array.isArray(catalog) || !wanted.every((model) => catalog.includes(model))) {
-              emit({ type: "candidate-excluded", account: ref, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
-              fail(NO_TARGET);
-            }
-            const latestIntent = sourceQuota?.plan === member.plan ? codexAutoIntent(sourceQuota) : null;
-            if (latestIntent !== intent) {
-              emit({ type: "candidate-excluded", account: ref, reason: "source-changed" });
-              fail(CHECK_FAILED);
-            }
-            if (!codexAutoTargetEligibleForReason(quota, latestIntent)) fail(NO_TARGET);
-            assertOn(state);
-            validatedAt = startedAt;
-            sourceAccess = source.access;
-            sourceExpires = Number(source.expires);
-          },
-          beforeCommit: (current) => {
-            assertOn(state);
-            const currentModels = models();
-            if (validatedAt === undefined || Date.now() - validatedAt > MODEL_CATALOG_TTL_MS
-              || current?.access !== sourceAccess || Number(current.expires) !== sourceExpires || !(sourceExpires > Date.now())
-              || accessExpired(current) || !currentModels?.length || !currentModels.every((model) => wanted.includes(model))) {
-              emit({ type: "candidate-excluded", account: ref, phase: "commit", reason: "commit-precondition" });
-              fail("模型或登录状态已变化，未切换");
-            }
-          },
-        });
-        if (!result) { emit({ type: "switch-result", account: ref, outcome: "deferred" }); return "deferred"; }
-      } catch (error) {
-        emit({ type: "error", phase: "check", account: ref, category: error instanceof AccountSwitchError ? "account-switch" : "unexpected" });
-        emit({ type: "switch-result", account: ref, outcome: "rejected" });
-        if (!(error instanceof AccountSwitchError)) throw error;
-        if (schedule.throttled(member.tag)) break;
+      const { tag, plan } = member;
+      const account = accountRef(tag);
+      const grant = { ...entry.payload };
+      const checkedAt = reused?.checkedAt ?? Date.now();
+      const version = manualVersions.get(tag);
+      const quota = reused?.quota ?? await fresh(entry, "candidate");
+      assertOn(state);
+      if (version !== manualVersions.get(tag)) continue;
+      schedule.record(tag, quota);
+      if (!codexAutoTargetEligible(quota, plan)) {
+        if (standby?.tag === tag) standby = null;
+        if (!coolingUntil(quota, checkedAt)) failures.set(tag, checkedAt);
+        if (quota?.status === "ok" && quota.plan !== plan) schedule.defer(tag);
+        emit({ type: "candidate-excluded", account, reason: quotaReason(quota, plan) });
         continue;
       }
-      // Credential transaction has already committed; report success even if
-      // saving the informational lastSwitch field subsequently fails.
-      emit({ type: "switch-result", account: ref, outcome: "switched" });
-      if (!disposed) {
-        // Informational writes use the same lock as configuration/manual commit;
-        // a failure after the credential commit must not turn success into retry.
-        try {
-          await credentials().modifyRecord(CODEX_KEY, async () => {
-            const latest = requireState();
-            const saved = save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(entry), at: Date.now() } });
-            knownRevision = saved?.revision ?? null;
-            return undefined;
-          });
-        } catch { /* best effort */ }
+      const observed = { ...quota, lastSuccessAt: checkedAt };
+      // If a challenger's verified score no longer wins, recheck the incumbent.
+      if (standby === old && incumbent && old.tag !== tag && standbyPriority(plan, observed, Date.now()) <= incumbent.priority) continue;
+      let catalog;
+      try { catalog = await queryCatalog(grant); }
+      catch { emit({ type: "error", phase: "catalog", category: "catalog-query", account }); }
+      assertOn(state);
+      if (version !== manualVersions.get(tag)) continue;
+      if (!Array.isArray(catalog) || !models()?.every((model) => catalog.includes(model))) {
+        if (standby?.tag === tag) standby = null;
+        schedule.defer(tag);
+        failures.set(tag, checkedAt);
+        emit({ type: "candidate-excluded", account, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
+        continue;
       }
-      // The selected account has changed roles; cached schedules never authorize it.
-      schedule.invalidate(member.tag);
-      if (member.plan === "plus") recordSchedule(member.tag, currentQuota, "candidate", state.generation);
-      schedule.invalidate(authorized.tag);
-      activeTag = authorized.tag;
-      activeFailed = false;
-      return "switched";
+      const latest = await accounts();
+      assertOn(state);
+      if (!latest.some((e) => e.account.active && matches(e, source))) fail(NOT_ENROLLED);
+      const target = latest.find((e) => !e.account.active && matches(e, member));
+      const hot = { ...member, source, revision: state.revision, quota: observed, catalog: [...catalog],
+        fingerprint: fingerprint(grant), checkedAt, validUntil: checkedAt + VALIDITY };
+      if (!target || version !== manualVersions.get(tag) || !validTarget(hot, target.payload)) continue;
+      failures.delete(tag);
+      standby = hot;
+      nextCheck = checkedAt + KEEPALIVE;
+      note = null;
+      return "ready";
     }
-    if (intent === "weekly" || intent === "exhausted") {
-      const next = schedule.defer(member.tag);
-      if (next) emit({ type: "schedule", account: accountRef(member.tag), nextAt: next.at, reason: next.reason });
-    }
+    standby = null;
     setNote(state, NO_TARGET);
     return "no-target";
   }
 
-  function tick() {
-    if (flight || disposed || configuring || !supported()) return flight;
+  function tick(samples = new Map()) {
+    if (flight?.generation === generation) return flight.promise;
     let state;
-    try { state = store.read(); } catch {
+    try { state = snapshot(); } catch {
       emit({ type: "error", phase: "check", category: "state-read" });
       return;
     }
-    if (state.mode !== "on") return;
-    if (knownRevision !== null && knownRevision !== state.revision) invalidateSchedule();
-    knownRevision = state.revision;
-    state = { ...state, generation };
-    flightGeneration = generation;
-    flight = (async () => {
-      const entries = await accounts();
-      assertOn(state);
-      const active = entries.find((entry) => entry.account.active);
-      const member = state.roster.find((authorized) => matches(active, authorized));
-      const tag = tagOf(active);
-      if (activeTag !== null && activeTag !== tag) {
-        invalidateSchedule();
-        state.generation = generation;
-        flightGeneration = generation;
-      }
-      activeTag = tag ?? null;
-      if (!member) { setNote(state, NOT_ENROLLED); return; }
-      const dueCandidates = new Set(state.roster.filter(({ id, plan, tag: candidateTag }) =>
-        id !== active.id && plan === "plus" && schedule.due(candidateTag)).map(({ tag: candidateTag }) => candidateTag));
-      if (schedule.throttled(member.tag) || (member.plan === "plus" ? !schedule.due(member.tag)
-        : dueCandidates.size === 0 || (activeFailed && !schedule.due(member.tag)))) return;
-      emit({ type: "check-start" });
-      const outcome = await run(state, entries, active, member, dueCandidates);
-      emit({ type: "check-end", outcome });
-    })().catch(() => {
-      // Expected invalidations make in-flight work obsolete, not a new failure.
+    const now = Date.now();
+    if (!state || (nextCheck > now && nextCheck - now <= KEEPALIVE
+        && (!standby || standby.revision === state.revision))) return;
+    nextCheck = now + KEEPALIVE;
+    emit({ type: "check-start" });
+    const task = { generation };
+    flight = task;
+    task.promise = prepare(state, samples).then((outcome) => emit({ type: "check-end", outcome })).catch(() => {
       if (disposed || generation !== state.generation) return;
+      standby = null;
       emit({ type: "error", phase: "check", category: "unexpected" });
       emit({ type: "check-end", outcome: "failed" });
       setNote(state, "本轮未能完成检查，请刷新用量面板核对");
-    }).finally(() => { flight = null; flightGeneration = null; });
-    return flight;
+    }).finally(() => { if (flight === task) flight = null; });
+    return task.promise;
   }
 
-  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, tick, stop: () => { disposed = true; invalidateSchedule(); } };
+  // The old credential is already out of service. The retry and the new standby
+  // must not wait on a quota read whose only purpose is learning the reset time.
+  async function learnCooldown(source) {
+    const state = snapshot();
+    if (!state || schedule.throttled(source.tag)) return;
+    const entry = (await accounts()).find((e) => !e.account.active && matches(e, source));
+    assertOn(state);
+    if (!entry || accessExpired(entry.payload)) return;
+    const quota = await fresh(entry, "revalidation");
+    assertOn(state);
+    const until = coolingUntil(quota, Date.now());
+    if (until) schedule.defer(source.tag, until);
+  }
+
+  async function commit(state, active, source, hot, target, job) {
+    const account = accountRef(hot.tag);
+    const currentGrant = { ...active.payload };
+    const startedAt = Date.now();
+    const check = (fields) => {
+      assertOn(state);
+      if (!job.live() || !job.covers(hot.catalog) || standby !== hot || !validTarget(hot, fields) || Date.now() < startedAt
+          || Date.now() - startedAt > 45_000) fail(NO_TARGET);
+    };
+    let prepared = false;
+    emit({ type: "switch-attempt", account, intent: "exhausted", ...codexAutoWeeklyRanking(hot.quota, startedAt) });
+    try {
+      const result = await trySwitch({ id: hot.id, expectedActiveId: active.id, expectedActiveAccountTag: source.tag,
+        expectedTargetAccountTag: hot.tag, allowRefresh: false,
+        preparedQuota(fields, account) {
+          check(fields);
+          if (account?.active || !account?.switchable || account.label !== target.account.label) fail(NO_TARGET);
+          prepared = true;
+          return hot.quota;
+        },
+        validateTarget(fields, quota) {
+          check(fields);
+          if (!prepared || quota !== hot.quota) fail(NO_TARGET);
+        },
+        beforeCommit(current) {
+          check(target.payload);
+          if (!prepared || !sameGrant(currentGrant, current) || !current.access || !(Number(current.expires) > Date.now()) || accessExpired(current)) {
+            emit({ type: "candidate-excluded", account, phase: "commit", reason: "commit-precondition" });
+            fail(CHECK_FAILED);
+          }
+        },
+      });
+      if (!result) { emit({ type: "switch-result", account, outcome: "deferred" }); return false; }
+    } catch (error) {
+      emit({ type: "error", phase: "check", account, category: error instanceof AccountSwitchError ? "account-switch" : "unexpected" });
+      emit({ type: "switch-result", account, outcome: "rejected" });
+      if (standby === hot && job.live()) {
+        standby = null;
+        nextCheck = 0;
+        schedule.defer(hot.tag);
+        void tick();
+      }
+      return false;
+    }
+    emit({ type: "switch-result", account, outcome: "switched" });
+    // The transaction has committed. Neither a failed informational write nor a
+    // newer manual/configuration operation can turn that success into a failure.
+    if (state.generation !== generation || disposed) return true;
+    const epoch = ++generation;
+    standby = note = null;
+    nextCheck = 0;
+    schedule.defer(source.tag, job.until ?? Date.now() + KEEPALIVE);
+    try {
+      await credentials().modifyRecord(CODEX_KEY, async () => {
+        if (generation !== epoch || disposed) return;
+        const latest = requireState();
+        if (latest.revision === state.revision) {
+          save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(target), at: Date.now() } });
+        }
+      });
+    } catch { emit({ type: "error", phase: "commit", category: "state-write" }); }
+    if (epoch === generation && !disposed) {
+      previous = { source: source.tag, target: hot.tag, catalog: hot.catalog };
+      void tick();
+      if (!job.queried) {
+        void learnCooldown(source).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  async function attempt(job) {
+    const state = snapshot();
+    if (!state) return false;
+    const entries = await accounts();
+    assertOn(state);
+    const active = entries.find((entry) => entry.account.active);
+    const source = state.roster.find((member) => matches(active, member));
+    if (!source || !job.live()) return false;
+    if (source.tag !== job.sourceTag) {
+      job.catalog = previous?.catalog;
+      return previous?.source === job.sourceTag && previous.target === source.tag && job.covers(previous.catalog);
+    }
+    if (!job.confirmed) {
+      if (schedule.throttled(source.tag)) return false;
+      const quota = await fresh(active, "active");
+      assertOn(state);
+      job.queried = true;
+      if (!job.confirmed && !codexAutoExhausted(quota, source.plan)) return false;
+      job.until = coolingUntil(quota, Date.now());
+    }
+    if (!job.live()) return false;
+    let hot = currentStandby(state, active, entries);
+    let latest = entries;
+    if (!hot) {
+      // Join the existing warm-up if possible. An expired or invalid standby
+      // never authorizes a write, even if its replacement is still being checked.
+      if (standby) { standby = null; nextCheck = 0; }
+      // A background batch may have failed with untouched candidates left.
+      // Allow one additional bounded batch per minute for a real exhaustion.
+      if (flight?.generation !== generation && nextCheck > Date.now() && Date.now() >= emergencyAt) {
+        emergencyAt = Date.now() + 60_000;
+        nextCheck = 0;
+      }
+      await tick();
+      assertOn(state);
+      if (!standby || !job.live()) return false;
+      latest = await accounts();
+      assertOn(state);
+      const current = latest.find((entry) => entry.account.active);
+      if (!matches(current, source) || !sameGrant(current.payload, active.payload)) return false;
+      hot = currentStandby(state, current, latest);
+    }
+    if (!hot || !job.live() || !job.covers(hot.catalog)) return false;
+    job.catalog = hot.catalog;
+    const target = latest.find((entry) => matches(entry, hot));
+    return commit(state, active, source, hot, target, job);
+  }
+
+  function recover({ sourceTag, confirmed, signal, model } = {}) {
+    if (signal?.aborted || typeof sourceTag !== "string" || !/^[0-9a-f]{64}$/.test(sourceTag) || typeof confirmed !== "boolean"
+        || (model !== undefined && (typeof model !== "string" || !model.trim()))) return Promise.resolve(false);
+    let job = recoveries.get(sourceTag);
+    if (!job) {
+      const callers = [{ signal, model }];
+      job = { sourceTag, confirmed, callers, live: () => callers.some((caller) => !caller.signal?.aborted),
+        covers: (catalog) => callers.every((caller) => caller.signal?.aborted || !caller.model || catalog.includes(caller.model)) };
+      recoveries.set(sourceTag, job);
+      job.promise = attempt(job).catch(() => false).finally(() => recoveries.delete(sourceTag));
+    } else {
+      job.callers.push({ signal, model });
+      job.confirmed ||= confirmed;
+    }
+    return job.promise.then((ok) => ok && !signal?.aborted && (!model || !job.catalog || job.catalog.includes(model)));
+  }
+
+  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover,
+    stop: () => { disposed = true; invalidateSchedule(); } };
 }

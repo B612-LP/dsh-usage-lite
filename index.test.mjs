@@ -44,7 +44,7 @@ test("without snapshots there is one current card, including missing credentials
   assert.equal(codex(result)[0].id, "openai-codex:current");
   assert.equal(codex(result)[0].account.active, true);
   assert.equal(result.activeAccountTag, accountTag("current"));
-  assert.equal(result.providers.find((p) => p.id === "zai-coding-cn").status, "unconfigured");
+  assert.equal(result.providers.find((p) => p.id === "zai-coding-cn").status, "pending");
 });
 
 test("queries accounts independently; expired snapshots never send requests or refresh", async (t) => {

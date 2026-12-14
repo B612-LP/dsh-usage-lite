@@ -22,7 +22,6 @@ window.__ModuleLoader__.load({
 			{ id: "7d", label: "近 7 天" },
 			{ id: "30d", label: "近 30 天" },
 		];
-		const QUOTA_AUTO_REFRESH_MS = 10 * 60 * 1000;
 		const AUTO_SWITCH_POLL_MS = 30_000;
 		const RENEWAL_POLL_MS = 400;
 		const RENEWAL_POLL_LIMIT = 75; // at most 30 seconds of status polling at the nominal cadence
@@ -135,7 +134,7 @@ window.__ModuleLoader__.load({
 				borderRadius: 2,
 			}),
 			sectionTitle: { fontSize: 13, fontWeight: 600, margin: "4px 0 6px" },
-			error: { color: "#c0392b", fontSize: 12 },
+			error: { color: "var(--dsw-alias-state-danger-primary, #c0392b)", fontSize: 12 },
 			quotaGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
 			providerCard: { ...quotaSurface, flex: "1 1 300px", minWidth: 0, padding: "10px 14px" },
 			providerHead: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" },
@@ -146,10 +145,10 @@ window.__ModuleLoader__.load({
 			track: { height: 6, borderRadius: 3, background: "var(--dsw-alias-border-subtle, rgba(127,127,127,.25))", overflow: "hidden" },
 			fill: (ratio) => ({
 				width: `${Math.round(Math.min(1, Math.max(0, ratio)) * 100)}%`, height: "100%", borderRadius: 3,
-				background: ratio >= 0.9 ? "#e05252" : ratio >= 0.7 ? "#e08e2b" : "var(--dsw-alias-brand-primary, #4b7bec)",
+				background: ratio >= 0.9 ? "var(--dsw-alias-state-danger-primary, #e05252)" : ratio >= 0.7 ? "var(--dsw-alias-state-warn-primary, #e08e2b)" : "var(--dsw-alias-brand-primary, #4b7bec)",
 			}),
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
-			codexGroup: { flex: "1 1 100%", display: "flex", flexDirection: "column", gap: 10, minWidth: 0 },
+			codexGroup: { ...quotaSurface, flex: "1 1 100%", padding: "10px 14px", minWidth: 0 },
 		};
 
 		// Size to the settings pane, not the viewport. Names share the remaining space and can wrap.
@@ -190,14 +189,10 @@ window.__ModuleLoader__.load({
 			.ul-reserve {
 				--muted: var(--dsw-alias-label-secondary); --line: var(--dsw-alias-border-l1);
 				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-				container-type: inline-size; flex: 1 1 100%; min-width: 0; padding: 10px 14px;
+				container-type: inline-size; min-width: 0;
 				font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
 			}
-			.ul-reserve .ur-head, .ul-reserve .ur-metrics { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
-			.ul-reserve .ur-head { padding-bottom: 9px; border-bottom: 1px solid var(--line); }
-			.ul-reserve .ur-metrics { color: var(--muted); }
-			.ul-reserve .ur-metrics b { color: var(--dsw-alias-label-primary); font-weight: 600; }
-			.ul-reserve .ur-count { border-inline-start: 1px solid var(--dsw-alias-border-l2); padding-inline-start: 12px; }
+			.ul-reserve .ur-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; padding-top: 9px; }
 			.ul-reserve .ur-detail { padding-top: 10px; }
 			.ul-reserve .ur-toggle, .ul-reserve .ur-name {
 				font: inherit; color: inherit; background: transparent; border: 0; cursor: pointer; text-align: left; padding: 0;
@@ -221,7 +216,7 @@ window.__ModuleLoader__.load({
 			.ul-reserve th:first-child, .ul-reserve td:first-child { text-align: left; }
 			.ul-reserve .ur-window { width: 20%; }
 			.ul-reserve .ur-status { width: 74px; color: var(--muted); }
-			.ul-reserve [data-status=ready] .ur-status { color: var(--dsw-alias-state-success-primary); }
+			.ul-reserve [data-status=standby] .ur-status { color: var(--dsw-alias-state-success-primary); }
 			.ul-reserve [data-status=current] { font-weight: 600; }
 			.ul-reserve [data-status=current] .ur-status { color: inherit; }
 			.ul-reserve .ur-value { display: inline-flex; gap: 6px; align-items: center; justify-content: flex-end; }
@@ -229,10 +224,7 @@ window.__ModuleLoader__.load({
 			.ul-reserve .ur-value i { display: block; width: 36px; height: 4px; border-radius: 4px; overflow: hidden; background: var(--dsw-alias-border-l2); }
 			.ul-reserve .ur-value i::before { content: ''; display: block; height: 100%; width: var(--pct); background: var(--muted); border-radius: inherit; }
 			.ul-reserve .ur-detail-cell { padding: 2px 10px 12px; background: var(--wash); }
-			.ul-reserve .ur-note { border-top: 1px solid var(--line); padding-top: 8px; color: var(--muted); font-size: 11px; }
 			@container (max-width: 475px) {
-				.ul-reserve .ur-metrics { order: 1; width: 100%; }
-				.ul-reserve .ur-count { border: 0; padding: 0; }
 				.ul-reserve .ur-value i { display: none; }
 				.ul-reserve .ur-window { width: 67px; }
 				.ul-reserve .ur-status { width: 62px; }
@@ -257,7 +249,7 @@ window.__ModuleLoader__.load({
 				--muted: var(--dsw-alias-label-secondary);
 				--line: var(--dsw-alias-border-l1);
 				--wash: color-mix(in srgb, var(--dsw-alias-label-primary) 5%, transparent);
-				container-type: inline-size; margin: 10px 0; padding: 11px 14px; overflow-wrap: anywhere; font-size: 12px;
+				container-type: inline-size; padding-bottom: 9px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; font-size: 12px;
 			}
 			.ul-auto .ua-head, .ul-auto .ua-actions, .ul-auto .ua-title, .ul-auto .ua-meta, .ul-auto .ua-foot {
 				display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
@@ -416,29 +408,49 @@ window.__ModuleLoader__.load({
 				? `${account.displayName}（快照：${account.label}）` : account.label;
 		}
 
-		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, embedded = false, switchError = null }) {
+		function cacheTime(at) {
+			if (!Number.isFinite(at) || at <= 0) return "时间未知";
+			const text = formatLocalDateTime(at);
+			if (!text) return "时间未知";
+			return dayKey(at) === dayKey(Date.now()) ? text.slice(11) : text;
+		}
+
+		function QuotaProviderCard({ p, onSwitch, switching = null, disabled = false, canSwitch = true, embedded = false,
+			switchError = null, onQuery, querying, queryDisabled, onRenew }) {
 			const account = p.account;
 			const windows = p.windows ?? [];
 			const stale = p.status === "stale";
+			const codex = p.providerId === "openai-codex";
+			const name = codex ? accountName(account) : p.label ?? p.id;
+			const action = (label, handler, blocked, busy) => handler ? e("button", {
+				type: "button", disabled: blocked, onClick: handler, "aria-label": `${label} ${name}`,
+				style: { ...css.button, ...(blocked ? css.buttonDisabled : {}) },
+			}, busy ? "查询中…" : label) : null;
 			return e("div", embedded ? { className: "ur-detail" } : { style: css.providerCard },
 				e("div", { style: css.providerHead },
 					e("span", { style: css.providerName }, embedded ? accountName(account) : p.label ?? p.id),
 					p.plan ? e("span", { style: css.planChip }, p.plan) : null,
 					account?.active === true ? e("span", { style: css.planChip }, "DSH 当前使用") : null,
-					canSwitch !== false && p.providerId === "openai-codex" && account?.switchable === true && account.active !== true
+					onQuery ? e("span", { style: { marginLeft: "auto" } },
+						action("刷新额度", () => onQuery("quota"), queryDisabled, querying === "quota")) : null),
+				account && !embedded ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
+					accountName(account)) : null,
+				codex ? e("div", { style: { ...css.muted, ...css.providerHead, marginTop: 4 } },
+					e("span", { title: `权益缓存：${cacheTime(p.subscription?.lastSuccessAt)}` }, subscriptionText(p.subscription)),
+					action("查询权益", onQuery && (() => onQuery("subscription")), queryDisabled, querying === "subscription"),
+					e("span", { style: { flex: 1 } }),
+					action("续期当前账号", onRenew, disabled),
+					canSwitch !== false && account?.switchable === true && account.active !== true
 						? e("button", {
 							type: "button",
-							style: { ...css.button, marginLeft: "auto", ...(disabled ? css.buttonDisabled : {}) },
+							style: { ...css.button, ...(disabled ? css.buttonDisabled : {}) },
 							disabled,
 							"aria-label": `切换使用 ${accountName(account)}`,
 							onClick: () => { void onSwitch?.(p); },
-						}, switching === p.id ? "切换中…" : "切换使用") : null),
-				account && !embedded ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere" } },
-					accountName(account)) : null,
+						}, switching === p.id ? "切换中…" : "切换使用") : null) : null,
 				switchError ? e("div", { role: "alert", style: { ...css.error, marginTop: 6, overflowWrap: "anywhere" } },
 					`切换到 ${accountName(account)}：${switchError}`) : null,
-				p.providerId === "openai-codex" ? e("div", { style: { ...css.muted, marginTop: 3, overflowWrap: "anywhere", fontVariantNumeric: "tabular-nums" } },
-					subscriptionText(p.subscription)) : null,
+				p.status === "ok" ? e("div", { style: { ...css.muted, marginTop: 4 } }, `额度缓存 · ${cacheTime(p.lastSuccessAt)}`) : null,
 				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
 				stale && Number.isFinite(p.staleAt) ? e("div", { style: { ...css.muted, marginTop: 6 } },
 					`上次成功于 ${new Date(p.staleAt).toLocaleString("zh-CN", { hour12: false })}`) : null,
@@ -459,29 +471,26 @@ window.__ModuleLoader__.load({
 		}
 
 		const reserveLabels = {
-			current: "当前", ready: "可接班", cooling: "冷却中", weekly: "周 ≥95%",
+			current: "当前", standby: "热备", ready: "候选", cooling: "冷却中", weekly: "周耗尽",
 			unavailable: "待确认", outside: "未参与", "other-plan": "非 Plus", unknown: "—",
 		};
-		const reserveRule = "仅统计已参与且本周已用 <95% 的备用 Plus。5 小时已用 <80% 可接班，≥80% 冷却至重置。";
 
 		function reserveRows(cards, auto, now) {
 			const names = cards.map((p) => p.account?.displayName || p.account?.label);
+			const standby = auto?.standby;
+			const ready = auto?.supported && auto.mode === "on" && Number.isFinite(standby?.checkedAt)
+				&& standby.checkedAt > 0 && standby.checkedAt <= now && Number.isFinite(standby.validUntil) && standby.validUntil > now;
 			return cards.map((p, i) => {
 				const sample = auto?.reserve?.[p.id];
-				const status = p.account?.active ? "current" : !auto?.reserve ? "unknown"
+				const status = p.account?.active ? "current" : !auto ? "unknown"
 					: !auto.accountIds.includes(p.id) ? "outside"
-					: sample?.validUntil <= now ? "unavailable" : sample?.status ?? "unavailable";
+					: ready && standby.id === p.id ? "standby"
+					: !["cooling", "weekly", "ready", "other-plan"].includes(sample?.status) || sample.validUntil <= now ? "unavailable" : sample.status;
 				const name = names[i] && names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : accountName(p.account);
-				const rank = { current: 0, ready: 1, cooling: 2, outside: 4 }[status] ?? 3;
+				const rank = { current: 0, standby: 1, ready: 2, cooling: 3, outside: 5 }[status] ?? 4;
 				const resetAt = status === "cooling" && Number.isFinite(sample.resetAt) ? sample.resetAt : Infinity;
 				return { p, name, rank, status, resetAt };
 			}).sort((a, b) => a.rank - b.rank || a.resetAt - b.resetAt);
-		}
-
-		function recoveryTime(resetAt, now) {
-			const minutes = Math.ceil((resetAt - now) / 60_000);
-			if (minutes < 60) return `${minutes} 分钟`;
-			return `${Math.floor(minutes / 60)} 小时` + (minutes % 60 ? ` ${minutes % 60} 分钟` : "");
 		}
 
 		function reserveWindow(p, seconds) {
@@ -492,7 +501,8 @@ window.__ModuleLoader__.load({
 		}
 
 		// One comparison table replaces the active card. Only a selected row mounts its full details.
-		function CodexAccountGroup({ cards, switching = null, switchError = null, switchErrorTarget = null, disabled = false, canSwitch = true, auto, renderCard }) {
+		function CodexAccountGroup({ cards, rows, switching = null, switchError = null, switchErrorTarget = null,
+			disabled = false, canSwitch = true, auto, renderCard, queryAll, queryDisabled, queryingAll }) {
 			const [expanded, setExpanded] = React.useState(false);
 			const [detailId, setDetailId] = React.useState(null);
 			const wasSwitching = React.useRef(false);
@@ -505,31 +515,21 @@ window.__ModuleLoader__.load({
 			}, [switching, switchError]);
 			const manualHint = canSwitch && cards.some((p) => p.account?.switchable && !p.account.active)
 				? e("div", { style: css.muted }, "手动切换需确认，影响所有 GPT 会话的新请求。",
-					auto?.mode === "on" ? "仅限参与账号；Plus 目标须确认 5 小时已用 <80%、本周已用 <95%。" : null) : null;
-			if (cards.length <= 1) return manualHint
-				? e("div", { style: css.codexGroup }, manualHint, cards.map((p) => renderCard(p)))
-				: cards.map((p) => renderCard(p));
-			const now = Date.now();
-			const rows = reserveRows(cards, auto, now);
-			const ready = rows.filter((row) => row.status === "ready").length;
-			const cooling = rows.filter((row) => row.status === "cooling");
-			const firstReset = cooling[0]?.resetAt;
-			const pending = rows.some((row) => row.status === "unavailable");
-			const rule = reserveRule + (pending ? " 待确认账号不计入，点「查询额度与权益」可更新。" : "");
-			const stats = auto?.reserve && auto.accountIds.length > 0 && rows[0].status === "current" && canSwitch;
+					auto?.mode === "on" ? "仅限已参与且额度可用的账号。" : null) : null;
+			if (cards.length <= 1) return e("div", null, manualHint, cards.map((p) => renderCard(p, !!auto)));
 			const shownId = expanded ? detailId : rows[0].p.id;
 			const hiddenErrorTarget = switchError && shownId !== switchErrorTarget ? cards.find((p) => p.id === switchErrorTarget) : null;
-			return e("div", { className: "ul-reserve", style: quotaSurface, "data-codex-group": expanded ? "expanded" : "collapsed" },
+			return e("div", { className: "ul-reserve", "data-codex-group": expanded ? "expanded" : "collapsed" },
 				e("style", null, reserveStyles),
 				e("div", { className: "ur-head" },
-					e("span", { style: css.providerName }, "Codex"),
-					stats ? e("div", { className: "ur-metrics", title: `${rule} 恢复时间按 5 小时窗口重置估算。`, role: "status" },
-						e("b", { className: "ur-count" }, !ready && pending ? "可接班数待确认" : `${ready} 个可接班`),
-						cooling.length ? e("span", null, `${cooling.length} 个冷却中`) : null,
-						Number.isFinite(firstReset) ? e("span", null, `最快 ${recoveryTime(firstReset, now)}后恢复`) : null) : null,
+					!auto ? e("span", { style: css.providerName }, "Codex") : null,
+					expanded ? e("span", { style: css.muted }, "额度缓存") : null,
+					expanded ? e("button", { type: "button", disabled: queryDisabled, onClick: queryAll,
+						style: { ...css.button, ...(queryDisabled ? css.buttonDisabled : {}) },
+					}, queryingAll ? "查询中…" : "刷新全部 Codex 额度") : null,
 					e("button", { type: "button", className: "ur-toggle", disabled, "aria-expanded": expanded,
 						onClick: () => { setExpanded((prev) => !prev); setDetailId(null); },
-					}, expanded ? "收起明细" : `全部 ${rows.length} 个账号`)),
+					}, expanded ? "收起明细" : `管理账号 · ${rows.length}`)),
 				hiddenErrorTarget ? e("div", { role: "alert", style: css.error },
 					`切换到 ${accountName(hiddenErrorTarget.account)}：${switchError}`) : null,
 				expanded ? e("table", { "aria-label": "Codex 全部账号额度" },
@@ -541,7 +541,7 @@ window.__ModuleLoader__.load({
 						return [
 							e("tr", { key: p.id, className: open ? "ur-row ur-open" : "ur-row", "data-status": status },
 								e("td", null, e("button", {
-									type: "button", className: "ur-name", disabled, title: accountName(p.account),
+									type: "button", className: "ur-name", disabled, title: `${accountName(p.account)} · 额度缓存：${cacheTime(p.lastSuccessAt ?? p.staleAt)}`,
 									"aria-expanded": open, "aria-label": `${accountName(p.account)} 额度详情`,
 									onClick: () => setDetailId(open ? null : p.id),
 								}, e("span", null, name))),
@@ -551,7 +551,6 @@ window.__ModuleLoader__.load({
 								p.account?.switchable && !p.account.active ? manualHint : null)) : null,
 						];
 					}))) : renderCard(rows[0].p, true),
-				expanded && stats ? e("div", { className: "ur-note" }, rule) : null,
 				!expanded && !rows[0].p.account?.active ? manualHint : null);
 		}
 
@@ -571,7 +570,9 @@ window.__ModuleLoader__.load({
 		const autoRosterKey = (ids) => JSON.stringify([...ids].sort());
 		const autoSwitchModes = { off: "未开启", on: "已开启", paused: "已暂停" };
 
-		function AutoSwitchControls({ auto, cards, activeId, disabled, operation, onChange }) {
+		function AutoSwitchControls({ auto, cards, rows, activeId, disabled, operation, onChange }) {
+			const standby = rows.find((row) => row.status === "standby");
+			const cooling = rows.filter((row) => row.status === "cooling" || row.status === "weekly").length;
 			const [draft, setDraft] = React.useState(null);
 			const rosterKey = autoRosterKey(auto.accountIds);
 			const from = `${auto.rosterTag}:${rosterKey}`;
@@ -586,7 +587,7 @@ window.__ModuleLoader__.load({
 			const status = typeof auto.status === "string" ? auto.status.trim() : "";
 			// Only known routine messages can be tucked away. New host warnings stay visible by default.
 			const routine = auto.supported && (status === modeLabel || (auto.mode === "off" && status === "自动换号未开启")
-				|| (auto.mode === "on" && ["等待后台检查", "仍在使用当前 Plus，无需换号"].includes(status))
+				|| (auto.mode === "on" && ["等待后台检查", "热备就绪", "仍在使用当前 Plus，无需换号"].includes(status))
 				|| (auto.mode === "paused" && status === "已暂停 · 手动恢复后继续"));
 			const notice = routine ? "" : status || (auto.supported ? "" : "当前环境不支持自动换号。");
 			const last = auto.lastSwitch;
@@ -599,7 +600,7 @@ window.__ModuleLoader__.load({
 			const validSelected = chosen.every((id) => eligibleAutoPlan(cardsById.get(id)));
 			const selectionHint = !validSelected ? "部分已选账号的套餐无法确认或不符合条件。请先查询额度，或取消勾选。"
 				: eligible.length < 2 || !eligible.some((p) => eligibleAutoPlan(p) === "Plus")
-					? "可参与的账号不足。请先点「查询额度与权益」；至少需要两个 Plus / Pro Lite 账号，其中至少一个是 Plus。"
+					? "可参与的账号不足。请先刷新账号额度；至少需要两个 Plus / Pro Lite 账号，其中至少一个是 Plus。"
 					: chosen.length < 2 || !chosen.some((id) => eligibleAutoPlan(cardsById.get(id)) === "Plus")
 						? "请至少选择两个账号，其中至少一个是 Plus。" : null;
 			const needsActive = !chosen.includes(activeId);
@@ -610,20 +611,24 @@ window.__ModuleLoader__.load({
 			async function applyChange(next, ids) {
 				if (await onChange(next, ids)) setDraft(null);
 			}
-			return e("div", { className: "ul-auto", style: quotaSurface, role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
+			return e("div", { className: "ul-auto", role: "group", "aria-label": "Codex 自动换号", "aria-busy": operation != null },
 				e("style", null, autoStyles),
 				e("div", { className: "ua-head" },
 					e("div", { className: "ua-summary" },
 						e("div", { className: "ua-title" },
-							e("span", { style: css.providerName }, "Codex 自动换号"),
-							e("span", { className: "ua-state", role: "status", "data-mode": auto.supported ? auto.mode : "unavailable", title: status || undefined }, modeLabel),
+							e("span", { style: css.providerName }, "Codex"),
+							e("span", { className: "ua-state", role: "status", "data-mode": auto.supported ? auto.mode : "unavailable", title: routine ? undefined : status || undefined }, `自动换号${modeLabel}`),
 							auto.accountIds.length ? e("span", { style: css.muted }, engaged
-								? `${auto.accountIds.length} 个账号参与` : `已保存 ${auto.accountIds.length} 个账号`) : null),
+								? `${auto.accountIds.length} 个账号参与` : `已保存 ${auto.accountIds.length} 个账号`) : null,
+							engaged && cooling ? e("span", { style: css.muted }, `${cooling} 个冷却中`) : null),
+						auto.supported && auto.mode === "on" ? e("div", { className: "ua-meta" },
+							standby ? e("span", { title: accountName(standby.p.account) }, `热备 ${standby.name} · 已就绪 · ${cacheTime(auto.standby.checkedAt)} 校验`)
+								: "热备未就绪") : null,
 						notice ? e("div", { role: "status", className: "ua-notice" }, notice) : null,
 						!editing && auto.supported && auto.mode === "paused" && needsActive ? e("div", { style: css.muted }, activeHint) : null,
-						lastSwitch),
+						editing ? lastSwitch : null),
 					auto.supported ? e("div", { className: "ua-actions" },
-						button(editing ? changed ? "取消编辑" : "收起" : engaged ? "管理账号" : "设置参与账号",
+						button(editing ? changed ? "取消编辑" : "收起" : engaged ? "参与名单" : "设置参与账号",
 							() => setDraft(editing ? null : { from, accountIds: [...auto.accountIds] }), { "aria-expanded": editing }),
 						auto.mode === "paused" && !changed ? button(operation === "resume" ? "恢复中…" : "恢复自动换号",
 							() => applyChange("resume")) : null) : null),
@@ -651,10 +656,9 @@ window.__ModuleLoader__.load({
 						e("summary", null, "换号规则"),
 						e("ul", null,
 							e("li", null, "只在已选账号间切换，影响所有 GPT 会话的新请求。不更改模型，不因网络错误换号。"),
-							e("li", null, "Plus 的 5 小时额度已用 ≥80% 或周额度耗尽时，优先换到可用的 Plus，必要时用 Pro Lite 兜底。Plus 恢复可用后切回。"),
-							e("li", null, "否则，本周已用 ≥95% 时，只尝试换到本周已用 <95% 且额度、模型均可用的 Plus。目标 Plus 的 5 小时额度须已用 <80%。"),
+							e("li", null, "仅在明确额度耗尽后自动切换。每 5 分钟评估热备，优先选择周剩余额度多、重置时间近的账号。"),
 							e("li", null, "手动切换不会暂停自动换号。切到名单外的账号前，请先加入参与名单或关闭自动换号。关闭后，手动切换不会开启它。"),
-							e("li", null, "开启期间手动切到 Plus，需确认 5 小时已用 <80%、本周已用 <95%；额度无法确认时不能切换。Pro Lite 仍需校验额度。套餐无法确认或已变化时不能切换。"))),
+							e("li", null, "开启期间，目标账号套餐或额度无法确认时不能切换。"))),
 					e("div", { className: "ua-foot" },
 						engaged ? button(operation === "disable" ? "关闭中…" : "关闭自动换号",
 							() => applyChange("disable"), { className: "ua-quiet" }) : null,
@@ -700,14 +704,64 @@ window.__ModuleLoader__.load({
 			};
 		}
 
+		// A refresh returns a complete snapshot, but other providers may already have a newer result.
+		// Keep concurrent GLM / MiniMax reads independent of the Codex lane and its roster state.
+		function mergeQuery(data, fresh, lane) {
+			if (lane === "openai-codex") {
+				return { ...fresh, providers: fresh.providers.map((card) => card.providerId === lane ? card
+					: data.providers.find((p) => p.id === card.id) ?? card) };
+			}
+			const card = fresh.providers.find((p) => p.id === lane);
+			return { ...data, providers: data.providers.flatMap((p) => p.id === lane ? card ?? [] : p) };
+		}
+
 		function QuotaSection() {
 			const [state, setState] = React.useState({ data: null, busy: false, renewing: false, error: null, switching: null, notice: null });
 			const operationLock = React.useRef(false);
+			const queries = React.useRef(new Map());
 			const requestVersion = React.useRef(0);
 			const mounted = React.useRef(true);
 			const renewalPoll = React.useRef(null);
-			const refresh = React.useCallback(async (renew = null) => {
-				if (!mounted.current || operationLock.current) return;
+			const query = async (lane, payload) => {
+				if (!mounted.current || operationLock.current || queries.current.has(lane)) return;
+				const controller = new AbortController();
+				queries.current.set(lane, controller);
+				++requestVersion.current;
+				const current = () => queries.current.get(lane) === controller;
+				setState((prev) => ({ ...prev, querying: { ...prev.querying, [lane]: payload },
+					error: null, notice: null, switchErrorTarget: null }));
+				try {
+					const response = await fetch("/usage-lite/quotas/refresh", {
+						method: "POST", mode: "same-origin", redirect: "error", signal: controller.signal,
+						headers: { accept: "application/json", "content-type": "application/json", "x-usage-lite-action": "refresh-quota" },
+						body: JSON.stringify(payload),
+					});
+					if (!current()) return;
+					if (response.status === 401 || response.status === 403) {
+						setState((prev) => ({ ...prev, error: "未获授权，请重新登录或刷新当前 DSH 页面后再查询。" }));
+						return;
+					}
+					const conflict = response.status === 409;
+					if (!response.ok && !conflict) throw new Error("quota query failed");
+					const data = conflict ? await readQuotaSnapshot(controller.signal) : await response.json();
+					if (data?.ok !== true || !Array.isArray(data.providers)) throw new Error("invalid quota snapshot");
+					if (current()) setState((prev) => ({ ...prev, data: mergeQuery(prev.data, data, lane),
+						error: conflict ? "账号状态已变化，请确认后重新查询。" : prev.error }));
+				} catch {
+					if (current()) setState((prev) => ({ ...prev, error: "查询失败，请稍后重试。" }));
+				} finally {
+					if (current()) {
+						queries.current.delete(lane);
+						setState((prev) => {
+							const querying = { ...prev.querying };
+							delete querying[lane];
+							return { ...prev, querying };
+						});
+					}
+				}
+			};
+			const renewCurrent = async (renew) => {
+				if (!mounted.current || operationLock.current || queries.current.size) return;
 				operationLock.current = true;
 				const version = ++requestVersion.current;
 				const isCurrent = () => version === requestVersion.current;
@@ -720,25 +774,21 @@ window.__ModuleLoader__.load({
 					stopPolling = null;
 				};
 				try {
-					if (renew) {
-						stopPolling = renewalPoll.current = watchQuotaRenewal((renewing) => {
-							if (isCurrent()) setState((prev) => prev.renewing === renewing ? prev : { ...prev, renewing });
-						});
-					}
-					const response = renew
-						? await fetch("/usage-lite/quotas/renew", {
-							method: "POST", mode: "same-origin", redirect: "error",
-							headers: { accept: "application/json", "content-type": "application/json", "x-usage-lite-action": "renew-codex" },
-							body: JSON.stringify(renew),
-						})
-						: await fetch("/usage-lite/quotas/refresh", { method: "POST", headers: { accept: "application/json" } });
+					stopPolling = renewalPoll.current = watchQuotaRenewal((renewing) => {
+						if (isCurrent()) setState((prev) => prev.renewing === renewing ? prev : { ...prev, renewing });
+					});
+					const response = await fetch("/usage-lite/quotas/renew", {
+						method: "POST", mode: "same-origin", redirect: "error",
+						headers: { accept: "application/json", "content-type": "application/json", "x-usage-lite-action": "renew-codex" },
+						body: JSON.stringify(renew),
+					});
 					stopProgress();
 					if (!isCurrent()) return;
 					if (response.status === 401 || response.status === 403) {
 						setState((prev) => ({ ...prev, error: "未获授权，请重新登录或刷新当前 DSH 页面后再查询。" }));
 						return;
 					}
-					if (renew && response.status === 409) {
+					if (response.status === 409) {
 						// The authorized conflict may include a fresh snapshot. If not, only reconcile by GET.
 						const conflict = await response.json().catch(() => null);
 						if (!isCurrent()) return;
@@ -752,22 +802,22 @@ window.__ModuleLoader__.load({
 					if (!response.ok) throw new Error("quota query failed");
 					const data = await response.json();
 					if (data?.ok !== true || !Array.isArray(data.providers)) throw new Error("invalid quota snapshot");
-					if (renew && (activeCodex(data)?.id !== renew.expectedActiveId
-						|| data.activeAccountTag !== renew.expectedActiveAccountTag)) {
+					if (activeCodex(data)?.id !== renew.expectedActiveId
+						|| data.activeAccountTag !== renew.expectedActiveAccountTag) {
 						throw new Error("active account changed");
 					}
 					if (isCurrent()) setState((prev) => ({
-						...prev, data, notice: renew && typeof data.message === "string" && data.message ? data.message : null,
+						...prev, data, notice: typeof data.message === "string" && data.message ? data.message : null,
 					}));
 				} catch {
 					stopProgress();
 					if (!isCurrent()) return;
 					// A failed manual request may already have written credentials. Never repeat it or POST a fallback.
-					if (renew) setState((prev) => ({ ...prev, renewing: false }));
-					const data = renew ? await readQuotaSnapshot().catch(() => null) : null;
+					setState((prev) => ({ ...prev, renewing: false }));
+					const data = await readQuotaSnapshot().catch(() => null);
 					if (isCurrent()) setState((prev) => ({
 						...prev, data: data ?? prev.data,
-						error: renew ? "无法确认本次查询结果。请核对当前账号和额度；未自动重试续期。" : "查询失败，请稍后重试。",
+						error: "无法确认本次续期结果。请核对当前账号和额度；未自动重试续期。",
 					}));
 				} finally {
 					stopProgress();
@@ -776,9 +826,9 @@ window.__ModuleLoader__.load({
 						setState((prev) => ({ ...prev, busy: false, renewing: false }));
 					}
 				}
-			}, []);
+			};
 			const switchAccount = async (target) => {
-				if (!mounted.current || operationLock.current || state.data?.canSwitch === false
+				if (!mounted.current || operationLock.current || queries.current.size || state.data?.canSwitch === false
 					|| target.providerId !== "openai-codex" || target.account?.switchable !== true || target.account.active === true) return;
 				const active = activeCodex(state.data);
 				const activeTag = active ? state.data.activeAccountTag : null;
@@ -788,7 +838,7 @@ window.__ModuleLoader__.load({
 				}
 				// Only this explicit confirmation can dispatch the write request.
 				const manualPolicy = state.data?.autoSwitch?.mode === "on"
-					? "自动换号将继续运行。目标须在参与名单中，套餐须确认且未变化。Plus 目标的 5 小时额度须已用 <80%、本周已用 <95%；额度无法确认时不能切换。Pro Lite 按原有额度校验。目标不在名单中时，请先加入参与名单或关闭自动换号。"
+					? "自动换号将继续运行。目标须在参与名单中，套餐须确认且未变化。额度耗尽或额度无法确认时不能切换。目标不在名单中时，请先加入参与名单或关闭自动换号。"
 					: state.data?.autoSwitch?.mode === "off" ? "自动换号当前关闭，手动切换不会开启它。" : "";
 				if (!window.confirm(`确认全局切换 GPT 订阅？\n\n从：${active ? accountName(active.account) : "未连接"}\n切换到：${accountName(target.account)}\n\n此后所有 GPT 会话的新模型请求（含后续自动执行）都会使用这个账号，不只是当前对话。不会清空对话或重启 DSH；已发出的请求不主动中断。${manualPolicy ? `\n\n${manualPolicy}` : ""}`)) return;
 				operationLock.current = true;
@@ -837,7 +887,7 @@ window.__ModuleLoader__.load({
 			};
 			const auto = autoSwitchState(state.data);
 			const configureAutoSwitch = async (operation, accountIds) => {
-				if (!mounted.current || operationLock.current || auto?.supported !== true) return false;
+				if (!mounted.current || operationLock.current || queries.current.size || auto?.supported !== true) return false;
 				if (operation === "enable") {
 					if (!/^[a-f0-9]{64}$/.test(auto.rosterTag ?? "") || !Array.isArray(accountIds) || accountIds.length < 2 || new Set(accountIds).size !== accountIds.length) return false;
 					const selected = accountIds.map((id) => state.data.providers.find((p) => p.id === id));
@@ -898,21 +948,20 @@ window.__ModuleLoader__.load({
 						const data = await readQuotaSnapshot();
 						if (version !== requestVersion.current) return;
 						setState((prev) => ({ ...prev, data, error: null }));
-						const queriedAt = data.queriedAt;
-						// Page opens may refresh a stale snapshot, but cannot renew credentials.
-						if (typeof queriedAt !== "number" || Date.now() - queriedAt >= QUOTA_AUTO_REFRESH_MS) await refresh();
 					} catch {
-						if (version === requestVersion.current) setState((prev) => ({ ...prev, error: "读取额度失败，可尝试手动查询。" }));
+						if (version === requestVersion.current) setState((prev) => ({ ...prev, error: "读取额度缓存失败，请刷新页面后重试。" }));
 					}
 				})();
 				return () => {
 					mounted.current = false;
 					++requestVersion.current;
 					operationLock.current = false;
+					for (const controller of queries.current.values()) controller.abort();
+					queries.current.clear();
 					renewalPoll.current?.();
 					renewalPoll.current = null;
 				};
-			}, [refresh]);
+			}, []);
 			const pollAutoSwitch = auto?.supported === true && auto.mode !== "off";
 			React.useEffect(() => {
 				if (!pollAutoSwitch || typeof document === "undefined") return;
@@ -926,7 +975,7 @@ window.__ModuleLoader__.load({
 				async function poll() {
 					timer = null;
 					if (disposed || !visible()) return;
-					if (operationLock.current) { schedule(); return; }
+					if (operationLock.current || queries.current.size) { schedule(); return; }
 					const version = requestVersion.current;
 					const controller = inFlight = new AbortController();
 					try {
@@ -957,44 +1006,50 @@ window.__ModuleLoader__.load({
 					clear();
 				};
 			}, [pollAutoSwitch]);
-			const queriedAt = state.data?.queriedAt;
-			const disabled = state.busy || state.switching !== null || state.autoOperation != null;
+			// Expire the badge locally even if a slow refresh or a failed snapshot GET blocks status updates.
+			const now = Date.now();
+			const standbyUntil = auto?.mode === "on" && auto.standby?.validUntil > now ? auto.standby.validUntil : null;
+			React.useEffect(() => {
+				if (!Number.isFinite(standbyUntil)) return;
+				const timer = setTimeout(() => setState((prev) => ({ ...prev })), Math.max(0, standbyUntil - Date.now()));
+				return () => clearTimeout(timer);
+			}, [standbyUntil]);
+			const writing = state.busy || state.switching !== null || state.autoOperation != null;
+			const disabled = writing || Object.keys(state.querying ?? {}).length > 0;
 			const canSwitch = state.data?.canSwitch !== false;
-			const queryOnClick = () => {
-				const active = activeCodex(state.data);
-				const tag = state.data?.activeAccountTag;
-				const renew = state.data?.canRenew === true && typeof active?.id === "string" && active.id
-					&& typeof tag === "string" && tag
-					? { expectedActiveId: active.id, expectedActiveAccountTag: tag } : null;
-				return refresh(renew);
+			const active = activeCodex(state.data);
+			const tag = state.data?.activeAccountTag;
+			const renderCard = (p, embedded = false) => {
+				const codex = p.providerId === "openai-codex";
+				const lane = codex ? p.providerId : p.id;
+				const pending = state.querying?.[lane];
+				const hasTag = typeof p.accountTag === "string" && p.accountTag;
+				return e(QuotaProviderCard, {
+					key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, embedded,
+					switchError: p.id === state.switchErrorTarget ? state.error : null,
+					queryDisabled: writing || !!pending, querying: pending?.id === p.id ? pending.scope : null,
+					onQuery: codex && !hasTag ? null : (scope) => query(lane, { id: p.id, scope, ...(codex ? { accountTag: p.accountTag } : {}) }),
+					onRenew: p === active && state.data.canRenew === true && typeof p.id === "string" && p.id && typeof tag === "string" && tag
+						? () => renewCurrent({ expectedActiveId: p.id, expectedActiveAccountTag: tag }) : null,
+				});
 			};
-			const renderCard = (p, embedded = false) => e(QuotaProviderCard, {
-				key: p.id, p, onSwitch: switchAccount, switching: state.switching, disabled, canSwitch, embedded,
-				switchError: p.id === state.switchErrorTarget ? state.error : null,
-			});
 			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
+			const rows = reserveRows(codexCards, auto, now);
+			const pending = state.querying?.["openai-codex"];
 			return e("div", null,
-				e("div", { style: css.headRow },
-					e("div", { style: { ...css.sectionTitle, margin: 0 } }, "订阅额度"),
-					e("span", { style: css.muted },
-						queriedAt == null
-							? "尚未查询 · 点右侧按钮手动查询"
-							: `查询于 ${new Date(queriedAt).toLocaleTimeString("zh-CN", { hour12: false })}`),
-					e("div", { style: { flex: 1 } }),
-					e("button", {
-						type: "button",
-						style: disabled ? { ...css.button, ...css.buttonDisabled } : css.button,
-						disabled,
-						onClick: queryOnClick,
-					}, state.busy ? "查询中…（几秒）" : "查询额度与权益")),
+				e("div", { style: css.sectionTitle }, "订阅额度"),
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
-				auto ? e(AutoSwitchControls, { auto, cards: codexCards, activeId: activeCodex(state.data)?.id, disabled,
-					operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
 				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
 					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
-					e(CodexAccountGroup, { key: "codex-group", cards: codexCards, switching: state.switching, switchError: state.error, switchErrorTarget: state.switchErrorTarget, disabled, canSwitch, auto, renderCard }),
+					auto || codexCards.length ? e("div", { style: css.codexGroup },
+						auto ? e(AutoSwitchControls, { auto, cards: codexCards, rows, activeId: active?.id, disabled,
+							operation: state.autoOperation, onChange: configureAutoSwitch }) : null,
+						e(CodexAccountGroup, { cards: codexCards, rows, switching: state.switching, switchError: state.error,
+							switchErrorTarget: state.switchErrorTarget, disabled: writing, canSwitch, auto, renderCard,
+							queryAll: () => query("openai-codex", { id: "codex-all", scope: "quota" }),
+							queryDisabled: writing || !!pending, queryingAll: pending?.id === "codex-all" })) : null,
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 

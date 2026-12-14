@@ -114,8 +114,7 @@ test('manual switch confirmation explains the on and off policies without enabli
     if (mode === 'on') {
       assert.match(prompts[0], /自动换号将继续运行/);
       assert.match(prompts[0], /参与名单/);
-      assert.match(prompts[0], /Plus 目标的 5 小时额度须已用 <80%/);
-      assert.match(prompts[0], /本周已用 <95%/);
+      assert.doesNotMatch(prompts[0], /80%|95%/);
       assert.match(prompts[0], /额度无法确认时不能切换/);
       assert.match(prompts[0], /先加入参与名单或关闭自动换号/);
     } else assert.match(prompts[0], /当前关闭，手动切换不会开启/);
@@ -190,8 +189,8 @@ test('structured auto-policy rejections show host reason and keep the target exp
   for (const [status, code, error] of [
     [422, 'AUTO_TARGET_NOT_ENROLLED', '目标未加入参与名单，请先加入参与名单或关闭自动换号'],
     [422, 'AUTO_TARGET_QUOTA_UNAVAILABLE', '目标额度无法确认，未切换'],
-    [422, 'AUTO_TARGET_FIVE_HOUR_LIMIT', '目标 5 小时额度已用 ≥80%，未切换'],
-    [422, 'AUTO_TARGET_WEEKLY_RESERVE', '目标周额度剩余 ≤5%，未切换'],
+    [422, 'AUTO_TARGET_FIVE_HOUR_LIMIT', '目标 5 小时额度耗尽，未切换'],
+    [422, 'AUTO_TARGET_WEEKLY_RESERVE', '目标周额度耗尽，未切换'],
     [409, 'AUTO_STATE_CHANGED', '自动换号状态或名单已变化，请重新确认'],
     [503, 'AUTO_STATE_UNAVAILABLE', '自动换号状态不可读取，未切换'],
   ]) {
@@ -263,7 +262,7 @@ test('multiple Codex accounts collapse to the active card with an expand toggle;
   assert.deepEqual(codexIds(tree), [current.id]);
   const t = toggle(tree);
   assert.equal(t.props['aria-expanded'], false);
-  assert.match(t.children.join(''), /全部 3 个账号/);
+  assert.match(t.children.join(''), /管理账号 · 3/);
   assert.ok(nodes(tree, (n) => n.props?.p?.id === glm.id).length === 1);
   assert.equal(nodes(tree, (n) => n.props?.p?.id === glm.id)[0].props.embedded, false);
 });
@@ -302,73 +301,76 @@ test('manual switch guidance appears alongside switch targets, not the collapsed
     rowButtons(app.render())[1].props.onClick();
     const copy = hints()[0].children.join('');
     assert.match(copy, /影响所有 GPT 会话的新请求/);
-    assert.equal(copy.includes('仅限参与账号；Plus 目标须确认 5 小时已用 <80%、本周已用 <95%'), mode === 'on');
+    assert.equal(copy.includes('仅限已参与且额度可用的账号'), mode === 'on');
     toggle(app.render()).props.onClick();
     assert.equal(hints().length, 0);
   }
 });
 
-test('reserve preview shows near-term availability and the table still shows all accounts', () => {
+test('only a validated standby is ready, while the expanded cache still shows every account', () => {
   const extra = (label) => ({ ...third, id: `openai-codex:${label}`, account: { ...third.account, label } });
   const outside = extra('outside'), pending = extra('old'), high = extra('high');
   const providers = [outside, high, third, pending, current, target].map((p) => ({ ...p,
     status: p === pending ? 'stale' : 'ok', windows: [
-      { windowSeconds: 604800, usedPercent: 14 }, { windowSeconds: 18000, usedPercent: p === high ? 80 : 7 },
+      { windowSeconds: 604800, usedPercent: 14 }, { windowSeconds: 18000, usedPercent: p === high ? 100 : 7 },
     ],
   }));
-  const autoSwitch = { supported: true, mode: 'on', accountIds: providers.slice(1).map((p) => p.id), reserve: {
+  const autoSwitch = { supported: true, mode: 'on', accountIds: providers.slice(1).map((p) => p.id),
+    standby: { id: target.id, checkedAt: Date.now(), validUntil: Date.now() + 300_000 }, reserve: {
     [current.id]: { status: 'current' }, [target.id]: { status: 'ready' },
     [third.id]: { status: 'ready' }, [high.id]: { status: 'cooling', resetAt: Date.now() + 38 * 60000 },
     [pending.id]: { status: 'unavailable' },
   } };
   const app = setup({ data: { ...snapshot, providers, autoSwitch } });
-  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ur-metrics'));
-  assert.equal(metrics(), '2 个可接班1 个冷却中最快 38 分钟后恢复');
+  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ua-summary'));
+  assert.match(metrics(), /5 个账号参与1 个冷却中热备 beta · 已就绪/);
   assert.deepEqual(codexIds(app.render()), [current.id]);
   app.expand();
   const tree = app.render();
-  assert.deepEqual(rowButtons(tree).map(text), ['alpha', 'gamma', 'beta', 'high', 'old', 'outside']);
+  assert.deepEqual(rowButtons(tree).map(text), ['alpha', 'beta', 'gamma', 'high', 'old', 'outside']);
   assert.deepEqual(nodes(tree, (n) => n.type === 'th').map(text), ['账号', '5 小时已用', '本周已用', '状态']);
   const rows = nodes(tree, (n) => n.props?.['data-status']);
   assert.deepEqual(nodes(rows[1], (n) => n.type === 'i').map((n) => n.props.style['--pct']), ['7%', '14%']);
-  assert.equal(text(rows[1]), 'gamma7%14%可接班');
-  assert.equal(text(rows[3]), 'high80%14%冷却中');
+  assert.equal(text(rows[1]), 'beta7%14%热备');
+  assert.equal(text(rows[2]), 'gamma7%14%候选');
+  assert.equal(text(rows[3]), 'high100%14%冷却中');
   assert.equal(text(rows[4]), 'old——待确认');
   assert.equal(text(rows[5]), 'outside7%14%未参与');
-  assert.match(text(tree), /待确认账号不计入/);
-  assert.doesNotMatch(text(tree), /周储备|待更新/);
-  autoSwitch.reserve[third.id] = autoSwitch.reserve[target.id] = { status: 'unavailable' };
-  assert.equal(metrics(), '可接班数待确认1 个冷却中最快 38 分钟后恢复');
+  assert.match(text(tree), /额度缓存/);
+  assert.doesNotMatch(text(tree), /可接班|<95%|<80%/);
+  autoSwitch.standby = null;
+  assert.match(metrics(), /热备未就绪/);
   assert.equal(app.calls.length, 0);
 });
 
-test('countdown follows the first known reset, never promoting a stale sample', (t) => {
-  const base = Date.now();
-  let now = base;
+test('expired, malformed, missing or ineligible standby never becomes ready from cache alone', (t) => {
+  const now = Date.now();
   t.mock.method(Date, 'now', () => now);
-  const minute = 60000;
-  const later = { status: 'cooling', resetAt: base + 65 * minute, validUntil: base + 10 * minute };
-  const first = { status: 'cooling', resetAt: base + 5 * minute, validUntil: base + 5 * minute };
-  const autoSwitch = { supported: true, mode: 'on', accountIds: [current.id, target.id, third.id],
-    reserve: { [target.id]: later, [third.id]: first } };
+  const standby = { id: target.id, checkedAt: now - 100, validUntil: now + 60_000 };
+  const autoSwitch = { supported: true, mode: 'on', status: '热备就绪', accountIds: [current.id, target.id],
+    reserve: { [target.id]: { status: 'ready', validUntil: now + 60_000 } } };
   const app = setup({ data: { ...snapshot, providers: [current, target, third], autoSwitch } });
-  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ur-metrics'));
-  assert.equal(metrics(), '0 个可接班2 个冷却中最快 5 分钟后恢复');
+  const metrics = () => text(nodes(app.render(), (n) => n.props?.className === 'ua-summary'));
+  for (const change of [{ checkedAt: null }, { checkedAt: now + 1 }, { validUntil: now }, { id: current.id },
+    { validUntil: null }, { id: third.id }, { id: 'absent' }]) {
+    autoSwitch.standby = { ...standby, ...change };
+    assert.match(metrics(), /热备未就绪/);
+    assert.doesNotMatch(metrics(), /已就绪|热备就绪/);
+  }
+  autoSwitch.standby = standby;
+  assert.match(metrics(), /热备 beta · 已就绪/);
+  autoSwitch.mode = 'paused';
+  assert.doesNotMatch(metrics(), /已就绪/);
+  autoSwitch.mode = 'on';
+  autoSwitch.standby = null;
+  autoSwitch.reserve[target.id] = { status: 'standby', validUntil: now + 1 };
+  assert.match(metrics(), /热备未就绪/);
+  autoSwitch.reserve[target.id] = { status: 'weekly', validUntil: now + 1 };
+  assert.match(metrics(), /1 个冷却中/);
   app.expand();
-  assert.deepEqual(rowButtons(app.render()).map(text), ['alpha', 'gamma', 'beta']);
-  first.resetAt = null;
-  assert.equal(metrics(), '0 个可接班2 个冷却中最快 1 小时 5 分钟后恢复');
-  first.resetAt = first.validUntil;
-  now = first.resetAt - 1;
-  assert.match(metrics(), /最快 1 分钟后恢复/);
-  now = first.resetAt;
-  assert.equal(metrics(), '可接班数待确认1 个冷却中最快 1 小时后恢复');
-  later.resetAt = null;
-  assert.equal(metrics(), '可接班数待确认1 个冷却中');
-  now = later.validUntil;
-  assert.equal(metrics(), '可接班数待确认');
-  autoSwitch.reserve[third.id] = { status: 'ready', validUntil: now + minute };
-  assert.equal(metrics(), '1 个可接班');
+  assert.match(text(app.render()), /周耗尽/);
+  autoSwitch.reserve[target.id].validUntil = now;
+  assert.doesNotMatch(metrics(), /冷却中/);
   assert.equal(app.calls.length, 0);
 });
 

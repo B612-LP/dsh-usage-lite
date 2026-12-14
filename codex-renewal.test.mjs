@@ -55,9 +55,13 @@ test("manual local expiry rotates only the active grant before quota; inactive e
   assert.equal(result.activeAccountTag, expected.expectedActiveAccountTag);
   assert.equal(active(result).status, "ok");
   assert.equal(active(result).windows[0].usedPercent, 10);
-  assert.ok(result.providers.filter((p) => ["openai-codex:beta", "openai-codex:gamma"].includes(p.id)).every((p) => p.status === "error"));
-  const accessed = accessHeaders(h);
-  assert.deepEqual(accessed.sort(), [`Authorization: Bearer ${archived.access}`, `Authorization: Bearer ${rotated.access}`].sort());
+  assert.deepEqual(accessHeaders(h), [`Authorization: Bearer ${rotated.access}`], "renewal never probes inactive accounts");
+  assert.deepEqual(h.subscriptionRequests, []);
+  const queried = await h.get(true);
+  const inactive = queried.providers.filter((p) => ["openai-codex:beta", "openai-codex:gamma"].includes(p.id));
+  assert.equal(inactive.length, 2);
+  assert.ok(inactive.every((p) => p.status === "error"));
+  assert.ok(accessHeaders(h).includes(`Authorization: Bearer ${archived.access}`));
   assert.deepEqual(h.refreshes, [[expired.refresh]]);
   assert.deepEqual(f.store.notices, ["commit"]);
   assert.deepEqual((await f.store.read()).payload, { ...rotated, extra: expired.extra });

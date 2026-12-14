@@ -5,8 +5,8 @@ import { readFile } from 'node:fs/promises';
 
 const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8'))
   .replace('exports.apply = apply;', 'exports.QuotaSection = QuotaSection; exports.apply = apply;');
-const current = { id: 'openai-codex:alpha', providerId: 'openai-codex', status: 'ok', account: { label: 'alpha', active: true } };
-const target = { id: 'openai-codex:beta', providerId: 'openai-codex', status: 'ok', account: { label: 'beta', active: false, switchable: true } };
+const current = { id: 'openai-codex:alpha', accountTag: 'opaque-alpha-tag', providerId: 'openai-codex', status: 'ok', account: { label: 'alpha', active: true } };
+const target = { id: 'openai-codex:beta', accountTag: 'opaque-beta-tag', providerId: 'openai-codex', status: 'ok', account: { label: 'beta', active: false, switchable: true } };
 const snapshot = { ok: true, queriedAt: Date.now(), canRenew: true, activeAccountTag: 'opaque-alpha-tag', providers: [current, target] };
 const quotas = '/usage-lite/quotas';
 const refresh = `${quotas}/refresh`;
@@ -92,30 +92,30 @@ function text(tree) {
   if (typeof tree !== 'object') return String(tree);
   return typeof tree.type === 'function' ? text(invoke(tree)) : text(tree.children);
 }
-const query = (app) => nodes(app.render(), (n) => n.type === 'button')[0];
+const button = (app, label) => nodes(app.render(), (n) => n.type === 'button' && (n.props?.['aria-label'] === label || text(n) === label))[0];
+const renewButton = (app) => button(app, '续期当前账号');
 const paths = ({ calls }) => calls.map(({ url }) => url.split('?')[0]);
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
-test('mount never renews; only an old snapshot triggers the read-only refresh', async () => {
+test('mount only reads cache, even with an old snapshot', async () => {
   for (const old of [false, true]) {
     const data = { ...snapshot, queriedAt: Date.now() - (old ? 11 * 60_000 : 0) };
     const app = setup({ data: null, fetch: async () => response(data) });
     app.mount();
     await flush();
-    assert.deepEqual(paths(app), old ? [quotas, refresh] : [quotas]);
-    if (old) {
-      assert.equal(app.calls[1].options.method, 'POST');
-      assert.equal(app.calls[1].options.headers['x-usage-lite-action'], undefined);
-    }
+    app.expand();
+    app.render();
+    assert.deepEqual(paths(app), [quotas]);
+    assert.equal(app.calls[0].options.method ?? 'GET', 'GET');
     assert.equal(app.timers.size, 0);
     app.unmount();
   }
 });
 
-test('manual query sends exactly one guarded write only for an allowed and identified active Codex account', async () => {
+test('explicit renewal sends exactly one guarded write only for an allowed and identified active Codex account', async () => {
   const app = setup({ fetch: async () => response({ ...snapshot, message: '当前账号续期成功。' }) });
-  assert.equal(text(query(app)), '查询额度与权益');
-  await query(app).props.onClick();
+  assert.equal(text(renewButton(app)), '续期当前账号');
+  await renewButton(app).props.onClick();
   assert.deepEqual(paths(app), [renew]);
   const { options } = app.calls[0];
   assert.equal(options.method, 'POST');
@@ -136,9 +136,8 @@ test('manual query sends exactly one guarded write only for an allowed and ident
     { ...snapshot, providers: [{ ...current, providerId: 'glm' }] },
   ]) {
     const other = setup({ data });
-    await query(other).props.onClick();
-    assert.deepEqual(paths(other), [refresh]);
-    assert.equal(other.calls[0].options.headers['x-usage-lite-action'], undefined);
+    assert.equal(renewButton(other), undefined);
+    assert.deepEqual(paths(other), []);
     assert.equal(other.state.notice, null);
     assert.equal(other.timers.size, 0);
   }
@@ -153,13 +152,14 @@ test('server-driven progress is read-only, never overlaps polls, and stops on co
     if (url === status) return ++statusCount === 1 ? pendingStatus.promise : response({ renewing: false });
     throw new Error('unexpected dispatch');
   } });
-  app.expand(); // 备胎卡默认折叠，展开后才能断言它的切换按钮状态
-  const click = query(app).props.onClick;
+  const click = renewButton(app).props.onClick;
   const operation = click();
   await click();
   assert.deepEqual(paths(app), [renew]);
-  assert.equal(query(app).props.disabled, true);
+  assert.equal(renewButton(app).props.disabled, true);
+  app.expand();
   assert.equal(nodes(app.render(), (n) => n.props?.['aria-label'] === '切换使用 beta')[0].props.disabled, true);
+  app.reset();
   assert.doesNotMatch(text(app.render()), /正在续期当前账号/);
 
   const poll = app.tick();
@@ -179,13 +179,13 @@ test('server-driven progress is read-only, never overlaps polls, and stops on co
   assert.equal(options.signal.aborted, true);
   assert.equal(app.timers.size, 0);
   assert.equal(app.state.notice, null);
-  assert.equal(query(app).props.disabled, false);
+  assert.equal(renewButton(app).props.disabled, false);
 });
 
 test('progress polling has a finite request cap even if the manual request never settles', async () => {
   const pending = deferred();
   const app = setup({ fetch: async (url) => url === renew ? pending.promise : response({ renewing: true }) });
-  const operation = query(app).props.onClick();
+  const operation = renewButton(app).props.onClick();
   for (let i = 0; i < 75; i++) await app.tick();
   assert.equal(app.timers.size, 0);
   assert.equal(app.calls.filter(({ url }) => url === status).length, 75);
@@ -204,7 +204,7 @@ test('unmount cancels a scheduled poll, aborts an in-flight one, fences old resu
     } });
     app.mount();
     await flush();
-    const operation = query(app).props.onClick();
+    const operation = renewButton(app).props.onClick();
     const poll = inFlight ? app.tick() : null;
     const updates = app.updates;
     app.unmount();
@@ -224,7 +224,7 @@ test('a late mount GET cannot replace manual data or trigger its automatic refre
   const newer = { ...snapshot, queriedAt: Date.now() + 1 };
   const app = setup({ fetch: async (url) => url === renew ? response(newer) : first.promise });
   app.mount();
-  await query(app).props.onClick();
+  await renewButton(app).props.onClick();
   first.resolve(response({ ...snapshot, queriedAt: 0, canRenew: false }));
   await flush();
   assert.deepEqual(paths(app), [quotas, renew]);
@@ -236,7 +236,7 @@ test('authorization failures ignore the body, and authorized 409 reconciles with
   for (const code of [401, 403]) {
     let reads = 0;
     const app = setup({ fetch: async () => ({ ...response(null, code), json: async () => { reads++; return { error: 'SECRET' }; } }) });
-    await query(app).props.onClick();
+    await renewButton(app).props.onClick();
     assert.deepEqual(paths(app), [renew]);
     assert.equal(reads, 0);
     assert.match(text(app.render()), /未获授权/);
@@ -248,7 +248,7 @@ test('authorization failures ignore the body, and authorized 409 reconciles with
     const app = setup({ fetch: async (url) => url === renew
       ? response({ ...(included ? changed : {}), ok: false, error: 'SECRET' }, 409)
       : response(changed) });
-    await query(app).props.onClick();
+    await renewButton(app).props.onClick();
     assert.deepEqual(paths(app), included ? [renew] : [renew, quotas]);
     assert.equal(app.state.data.providers[0].id, target.id);
     assert.match(text(app.render()), /未自动重试续期/);
@@ -272,7 +272,7 @@ test('unknown or mismatched renewal outcome reconciles by GET only, with safe co
       if (error instanceof Error) throw error;
       return error;
     } });
-    await query(app).props.onClick();
+    await renewButton(app).props.onClick();
     assert.deepEqual(paths(app), [renew, quotas]);
     assert.equal(app.state.data, updated);
     assert.equal(app.state.notice, null);
@@ -300,4 +300,93 @@ test('the stale card preserves windows and last success time; canSwitch false hi
   await card.props.onSwitch(target);
   assert.equal(prompts, 0);
   assert.deepEqual(paths(app), []);
+});
+
+const glm = { id: 'zai-coding-cn', label: 'GLM', status: 'pending' };
+const mini = { id: 'minimax', label: 'MiniMax', status: 'pending' };
+const all = { ...snapshot, providers: [current, target, glm, mini] };
+
+test('read-only refresh binds one scope to one account or provider, never renewing', async () => {
+  const app = setup({ data: all, fetch: async () => response(all) });
+  assert.equal(button(app, '刷新全部 Codex 额度'), undefined);
+  for (const [label, payload] of [
+    ['刷新额度 GLM', { id: glm.id, scope: 'quota' }],
+    ['刷新额度 MiniMax', { id: mini.id, scope: 'quota' }],
+    ['刷新额度 alpha', { id: current.id, scope: 'quota', accountTag: current.accountTag }],
+    ['查询权益 alpha', { id: current.id, scope: 'subscription', accountTag: current.accountTag }],
+    ['刷新额度 beta', { id: target.id, scope: 'quota', accountTag: target.accountTag }],
+    ['查询权益 beta', { id: target.id, scope: 'subscription', accountTag: target.accountTag }],
+    ['刷新全部 Codex 额度', { id: 'codex-all', scope: 'quota' }],
+  ]) {
+    const before = app.calls.length;
+    if (payload.id === target.id) app.expand();
+    await button(app, label).props.onClick();
+    assert.equal(app.calls.length, before + 1);
+    const { url, options } = app.calls.at(-1);
+    assert.equal(url, refresh);
+    assert.equal(options.method, 'POST');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.headers['x-usage-lite-action'], 'refresh-quota');
+    assert.equal(options.headers['content-type'], 'application/json');
+    assert.deepEqual(JSON.parse(options.body), payload);
+    assert.equal(app.timers.size, 0);
+  }
+  const missing = setup({ data: { ...snapshot, providers: [{ ...current, accountTag: null }] } });
+  assert.equal(button(missing, '刷新额度 alpha'), undefined);
+  assert.equal(button(missing, '查询权益 alpha'), undefined);
+});
+
+test('GLM can finish during a Codex batch; late snapshots do not reverse either update', async () => {
+  for (const glmFirst of [true, false]) {
+    const batch = deferred(), single = deferred();
+    const app = setup({ data: all, fetch: (_, opts) => JSON.parse(opts.body).id === glm.id ? single.promise : batch.promise });
+    app.expand();
+    const start = button(app, '刷新全部 Codex 额度').props.onClick;
+    const batchOp = start();
+    await start();
+    assert.equal(button(app, '刷新额度 GLM').props.disabled, false);
+    assert.equal(button(app, '刷新额度 beta').props.disabled, true);
+    assert.equal(button(app, '切换使用 beta').props.disabled, true);
+    const singleOp = button(app, '刷新额度 GLM').props.onClick();
+    assert.deepEqual(paths(app), [refresh, refresh]);
+    const finishBatch = async () => {
+      batch.resolve(response({ ...all, providers: [{ ...current, lastSuccessAt: 12 }, target, glm, mini] }));
+      await batchOp;
+      assert.equal(app.state.data.providers[0].lastSuccessAt, 12);
+    };
+    const finishSingle = async () => {
+      single.resolve(response({ ...all, providers: [current, target, { ...glm, lastSuccessAt: 21 }, mini] }));
+      await singleOp;
+      assert.equal(app.state.data.providers[2].lastSuccessAt, 21);
+    };
+    if (glmFirst) { await finishSingle(); await finishBatch(); } else { await finishBatch(); await finishSingle(); }
+    assert.equal(app.state.data.providers[0].lastSuccessAt, 12);
+    assert.equal(app.state.data.providers[2].lastSuccessAt, 21);
+    assert.equal(button(app, '切换使用 beta').props.disabled, false);
+  }
+});
+
+test('conflicted account queries reconcile by cache GET only; auth failures never display raw text', async () => {
+  for (const code of [409, 403, 401]) {
+    const app = setup({ fetch: async (url) => url === refresh ? response({ error: 'SECRET' }, code) : response() });
+    await button(app, '刷新额度 alpha').props.onClick();
+    assert.deepEqual(paths(app), code === 409 ? [refresh, quotas] : [refresh]);
+    assert.match(text(app.render()), code === 409 ? /账号状态已变化/ : /未获授权/);
+    assert.doesNotMatch(text(app.render()), /SECRET/);
+  }
+});
+
+test('unmount aborts provider reads, ignoring late results', async () => {
+  const pending = deferred();
+  const app = setup({ fetch: async (url) => url === refresh ? pending.promise : response() });
+  app.mount();
+  await flush();
+  const op = button(app, '刷新额度 alpha').props.onClick();
+  app.unmount();
+  const updates = app.updates;
+  assert.equal(app.calls.at(-1).options.signal.aborted, true);
+  pending.resolve(response());
+  await op;
+  assert.equal(app.updates, updates);
 });

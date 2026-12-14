@@ -18,7 +18,6 @@ async function setup(t, tools, beforeQuota = async () => {}, beforeCatalog = asy
   for (const x of Object.keys(grants)) await f.snapshot(x, grants[x]);
   let plan = 'plus';
   const plans = new Map();
-  let used = 10;
   let tick;
   const h = host(t, f, { tools, agentDefaultModel: { currentSelection: () => ({ provider: 'openai-codex', model: 'test' }) },
     agents: { list: () => [] }, scheduleCodexAutoTick: (fn) => { tick = fn; return () => {}; },
@@ -29,7 +28,7 @@ async function setup(t, tools, beforeQuota = async () => {}, beforeCatalog = asy
       }
       await beforeQuota(headers);
       const label = ['a', 'b', 'c', 'd'].find((name) => headers.includes(`chatgpt-account-id: ${name}`));
-      return response(plans.get(label) ?? plan, label === 'a' ? used : 10);
+      return response(plans.get(label) ?? plan);
     },
   });
   const post = (body) => h.request('/usage-lite/accounts/auto-switch', { method: 'POST', headers: { 'x-usage-lite-action': 'auto-switch' }, body });
@@ -37,7 +36,7 @@ async function setup(t, tools, beforeQuota = async () => {}, beforeCatalog = asy
   const enroll = async (label) => { const v = await view(); return post({ operation: 'enroll', accountId: id(label), rosterTag: v.rosterTag, expectedRevision: v.revision }); };
   const remove = async (label) => { const v = await view(); return post({ operation: 'remove', accountId: id(label), expectedRevision: v.revision }); };
   const enable = async (labels) => { const v = await view(); return post({ operation: 'enable', accountIds: labels.map(id), rosterTag: v.rosterTag }); };
-  return { f, h, grants, post, view, enroll, remove, enable, setPlan: (value, label) => { if (label) plans.set(label, value); else plan = value; }, setUsed: (value) => { used = value; }, tick: () => tick() };
+  return { f, h, grants, post, view, enroll, remove, enable, setPlan: (value, label) => { if (label) plans.set(label, value); else plan = value; }, exhaust: () => h.exhaust('a', { model: 'test' }), tick: () => tick() };
 }
 
 test('agent tool uses host membership operations and unregisters on disposal', async (t) => {
@@ -187,16 +186,23 @@ for (const phase of ['quota', 'catalog']) {
     };
     const x = await setup(t, undefined, phase === 'quota' ? gate : undefined, phase === 'catalog' ? gate : undefined);
     assert.equal((await x.enable(['a', 'b', 'c'])).status, 200);
-    x.setUsed(95);
+    await x.tick();
+    assert.equal((await x.view()).standby.id, id('b'));
+    // Expire the warm result without running the periodic check. Recovery now
+    // qualifies b live, and its old roster revision must not survive removal.
+    const realNow = Date.now;
+    Date.now = () => realNow() + 7 * 60_000;
+    t.after(() => { Date.now = realNow; });
     blocked = true;
-    const switching = x.tick();
-    await entered.promise;
-    const result = await x.remove('b');
-    assert.equal(result.status, 200);
-    assert.equal(result.autoSwitch.mode, 'on');
-    assert.deepEqual(result.autoSwitch.accountIds, [id('a'), id('c')]);
-    release.resolve();
-    await switching;
+    const switching = x.exhaust();
+    try {
+      assert.equal(await Promise.race([entered.promise.then(() => true), switching.then(() => false)]), true);
+      const result = await x.remove('b');
+      assert.equal(result.status, 200);
+      assert.equal(result.autoSwitch.mode, 'on');
+      assert.deepEqual(result.autoSwitch.accountIds, [id('a'), id('c')]);
+    } finally { release.resolve(); }
+    assert.equal(await switching, false);
     assert.equal((await x.f.store.read()).payload.accountId, 'a');
     assert.equal(x.f.store.writes, 0);
     assert.deepEqual((await x.view()).accountIds, [id('a'), id('c')]);
@@ -206,18 +212,19 @@ for (const phase of ['quota', 'catalog']) {
 test('removal waits for already-committing automatic switch and pauses when target becomes current', async (t) => {
   const x = await setup(t);
   assert.equal((await x.enable(['a','b','c'])).status, 200);
-  x.setUsed(95);
+  await x.tick();
+  assert.equal((await x.view()).standby.id, id('b'));
   const entered = deferred(), release = deferred();
   x.f.store.beforeSave = async () => { entered.resolve(); await release.promise; };
-  const switching = x.tick();
-  await entered.promise;
+  const switching = x.exhaust();
+  assert.equal(await Promise.race([entered.promise.then(() => true), switching.then(() => false)]), true);
   const queued = deferred();
   const modify = x.f.store.modifyRecord;
   x.f.store.modifyRecord = (...args) => { queued.resolve(); return modify(...args); };
   const removing = x.remove('b');
   await queued.promise;
   release.resolve();
-  await switching;
+  assert.equal(await switching, true);
   let result = await removing;
   // The switch receipt may update the revision before removal acquires the lock.
   // A conflict must retain the member; a fresh, explicit retry can then remove it.

@@ -69,6 +69,30 @@ test("validated switch writes only through the credential service; copies the li
   assert.deepEqual((await readdir(f.home)).sort(), [".credentials.yaml", "accounts"]);
 });
 
+test("a prepared standby is local-only, with a guarded transaction and no token rotation", async (t) => {
+  const f = await fixture(t);
+  let reads = 0, commits = 0;
+  const warm = switchOptions(f, {
+    allowRefresh: false, expectedTargetAccountTag: accountTag("b"),
+    queryQuota: () => assert.fail("prepared path went online"),
+    preparedQuota(fields) { reads++; assert.equal(fields.accountId, "b"); return okQuota; },
+    beforeCommit(current) { commits++; assert.equal(f.store.locked, true); assert.equal(current.accountId, "a"); },
+  });
+  for (const change of [{ allowRefresh: true }, { expectedTargetAccountTag: null }, { beforeCommit: undefined }, { preparedQuota: okQuota }]) {
+    await assert.rejects(switchCodexAccount({ ...warm, ...change }), AccountSwitchError);
+  }
+  assert.equal(reads, 0);
+  f.store.beforeModify = () => f.snapshot("beta", grant("b", { refresh: "changed" }));
+  await assert.rejects(switchCodexAccount(warm), /凭据已变化/);
+  assert.equal(commits, 0);
+  assert.equal(f.store.writes, 0);
+  await switchCodexAccount(warm);
+  assert.equal(reads, 2);
+  assert.equal(commits, 1);
+  assert.deepEqual(f.store.notices, ["commit"]);
+  assert.equal((await f.store.read()).payload.accountId, "b");
+});
+
 test("expired switch target is verified and saved before validation, even if quota verification fails", async (t) => {
   const f = await fixture(t);
   await f.snapshot("beta", grant("b", { expires: 1, access: jwt("b", 1) }));

@@ -23,8 +23,9 @@ export function deferred() {
 
 export async function fixture(t) {
   const home = await mkdtemp(join(tmpdir(), "usage-lite-host-"));
-  const diagnosticLoggers = [];
+  const diagnosticLoggers = [], disposers = [];
   t.after(async () => {
+    await Promise.all(disposers.map((dispose) => dispose()));
     await Promise.all(diagnosticLoggers.map((logger) => logger.flush()));
     await rm(home, { recursive: true, force: true });
   });
@@ -99,7 +100,7 @@ export async function fixture(t) {
       return run;
     },
   };
-  return { home, live, livePath, current, snapshot, saved, store, diagnosticLoggers };
+  return { home, live, livePath, current, snapshot, saved, store, diagnosticLoggers, disposers };
 }
 
 const owner = { principal: { kind: "owner" } };
@@ -129,7 +130,9 @@ export function host(t, f, {
   const refreshes = [];
   const diagnosticLogger = createCodexAutoLogger({ path: join(f.home, "usage-lite", "diagnostics", "codex-auto.log.jsonl") });
   f.diagnosticLoggers.push(diagnosticLogger);
+  const hooks = new Map();
   apply({
+    on(name, fn) { hooks.set(name, fn); return () => hooks.delete(name); },
     get: (name) => ({
       dshHomePath: (...parts) => join(f.home, ...parts),
       credentials,
@@ -154,10 +157,25 @@ export function host(t, f, {
     diagnosticLogger,
     scheduleCodexAutoTick,
   });
-  const dispose = () => cleanups.splice(0).forEach((fn) => fn());
-  t.after(dispose);
+  let cleanup;
+  const dispose = () => cleanup ??= Promise.all(cleanups.splice(0).map((fn) => fn()));
+  f.disposers.push(dispose);
   return {
     logs, requests, subscriptionRequests, refreshes, dispose,
+    async exhaust(id, {
+      failure = { code: "QUOTA", message: "Codex error: usage_limit_reached" },
+      agent = { session: { id: "fixture" } }, signal = new AbortController().signal,
+      model = "gpt-test", turn = 1, step = 1, provider = "openai-codex",
+    } = {}) {
+      const stream = hooks.get("llm/stream"), error = hooks.get("agent/request-error");
+      if (!stream || !error) return false;
+      assert.equal((await f.store.read())?.payload.accountId, id);
+      const options = { sessionId: agent.session.id, provider, model, signal };
+      const finish = { type: "finish", reason: { kind: "error", failure } };
+      for await (const chunk of stream(options, () => [finish])) assert.equal(chunk, finish);
+      const result = await error({ agent, signal, provider, turn, step, failure: structuredClone(failure) }, async () => undefined);
+      return result?.kind === "retry";
+    },
     get auth() { return route.auth; },
     async request(path, { method = "GET", body, headers = {}, socket = {} } = {}) {
       const req = Readable.from(body === undefined ? [] : [typeof body === "string" ? body : JSON.stringify(body)]);
@@ -170,6 +188,10 @@ export function host(t, f, {
       await route.handler(req, { writeHead(code) { status = code; }, end(text) { result = JSON.parse(text); } }, peer ?? undefined);
       return { ...result, status };
     },
-    get(refresh = false) { return this.request(`/usage-lite/quotas${refresh ? "?refresh=1" : ""}`); },
+    get(refresh = false) {
+      return refresh ? this.request("/usage-lite/quotas/refresh", {
+        method: "POST", headers: { "x-usage-lite-action": "refresh-quota" }, body: { id: "codex-all", scope: "quota" },
+      }) : this.request("/usage-lite/quotas");
+    },
   };
 }

@@ -6,350 +6,211 @@ import test from 'node:test';
 import { createCodexAuto } from './codex-auto.mjs';
 import { createCodexAutoStore } from './codex-auto-state.mjs';
 import { accountTag } from './codex-renewal.mjs';
-import { AccountSwitchError } from './account-switch.mjs';
 
-const minute = 60000;
-const quota = (plan, five, resetAt) => ({ status: 'ok', plan, complete: true, allowed: true, limitReached: false,
-  windows: [...(plan === 'plus' ? [{ windowSeconds: 18000, usedPercent: five, resetAt }] : []),
-    { windowSeconds: 604800, usedPercent: 1, resetAt: resetAt + 86400000 }] });
-async function setup(t, { active = 'a', plans = ['plus', 'plus', 'plus'] } = {}) {
+const minute = 60_000, day = 86_400_000;
+const quota = (five = 10, week = 20, plan = 'plus') => ({ status: 'ok', plan, complete: true, allowed: true, limitReached: false,
+  windows: [...(plan === 'plus' ? [{ windowSeconds: 18000, usedPercent: five, resetAt: Date.now() + 3 * 60 * minute }] : []),
+    { windowSeconds: 604800, usedPercent: week, resetAt: Date.now() + 2 * day }] });
+const blocked = () => ({ ...quota(100), allowed: false, limitReached: true });
+const deferred = () => { let resolve; const promise = new Promise((r) => { resolve = r; }); return { resolve, promise }; };
+
+async function setup(t, plans = ['plus', 'plus', 'plus']) {
   const realNow = Date.now;
   let now = realNow();
   Date.now = () => now;
   t.after(() => { Date.now = realNow; });
-  const dir = await mkdtemp(join(tmpdir(), 'auto-schedule-host-'));
+  const dir = await mkdtemp(join(tmpdir(), 'auto-standby-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const statePath = join(dir, 'state');
   const ids = plans.map((_, i) => String.fromCharCode(97 + i));
   const entries = ids.map((id) => ({ id: `openai-codex:${id}`,
-    account: { label: id, active: id === active, switchable: true },
-    payload: { type: 'oauth', accountId: id, access: 'fixture', expires: now + 86400000 } }));
+    account: { label: id, active: id === 'a', switchable: true },
+    payload: { type: 'oauth', accountId: id, access: 'fixture', refresh: 'fixture', expires: now + day } }));
   const store = createCodexAutoStore(statePath);
   store.write(store.read(), { mode: 'on', roster: entries.map((e, i) => ({ id: e.id, tag: accountTag(e.payload.accountId), plan: plans[i] })), lastSwitch: null });
-  const replies = Object.fromEntries(entries.map((e, i) => [e.payload.accountId, quota(plans[i], 10, now + 3 * 3600000)]));
-  const calls = [], events = [];
-  let switcher = async () => null;
-  let query = async (payload) => replies[payload.accountId];
-  const auto = createCodexAuto({ statePath, accounts: async () => entries, supported: () => true,
-    credentials: () => ({ readRecord: async () => ({ kind: 'grant', payload: entries.find((e) => e.account.active).payload }) }),
-    models: () => ['model'], queryCatalog: async () => ['model'], observeQuota: () => {},
-    queryQuota: async (payload) => { calls.push(payload.accountId); return query(payload); },
-    trySwitch: (body) => switcher(body), onDiagnostic: (event) => events.push(event) });
-  return { auto, entries, replies, calls, events, advance: (ms) => { now += ms; }, now: () => now,
-    switcher: (fn) => { switcher = fn; }, query: (fn) => { query = fn; } };
+  const replies = Object.fromEntries(ids.map((id, i) => [id, quota(10, 20, plans[i])]));
+  const calls = [], cards = new Map();
+  const cache = (id, value) => cards.set(id, { ...value, id: `openai-codex:${id}`, accountTag: accountTag(id), lastSuccessAt: now });
+  const hooks = { catalog: async () => ['model'], models: ['model'], query: async (id) => replies[id] };
+  const auto = createCodexAuto({ statePath, accounts: async () => structuredClone(entries), supported: () => true,
+    credentials: () => ({ modifyRecord: async (_, cb) => cb() }),
+    models: () => hooks.models, cachedProviders: () => [...cards.values()],
+    queryCatalog: async ({ accountId }) => { calls.push(`models:${accountId}`); return hooks.catalog(accountId); },
+    observeQuota: (entry, value) => cache(entry.payload.accountId, value),
+    queryQuota: async ({ accountId }) => { calls.push(`quota:${accountId}`); return hooks.query(accountId); },
+    trySwitch: async (opts) => {
+      const source = entries.find((e) => e.account.active), target = entries.find((e) => e.id === opts.id);
+      assert.equal(opts.allowRefresh, false);
+      const prepared = opts.preparedQuota(target.payload, target.account);
+      opts.validateTarget(target.payload, prepared);
+      await hooks.beforeCommit?.();
+      opts.beforeCommit(source.payload);
+      source.account.active = false;
+      target.account.active = true;
+      calls.push(`commit:${target.payload.accountId}`);
+      return { id: target.id };
+    } });
+  t.after(() => auto.stop());
+  return { auto, entries, replies, calls, hooks, cache, cards, store, advance: (ms) => { now += ms; },
+    hot: () => auto.view(entries, [...cards.values()]).standby?.id,
+    recover: (options = {}) => auto.recover({ sourceTag: accountTag('a'), confirmed: true, model: 'model', ...options }) };
 }
 
-test('active Plus waits for its schedule and refresh invalidation rechecks without skip-log spam', async (t) => {
-  const h = await setup(t);
+test('fixed five-minute checks only verify one standby; no active or whole-pool polling', async (t) => {
+  const h = await setup(t, Array(20).fill('plus'));
+  h.replies.b = quota(99, 99);
   await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-  // Cold start probes again after 2m, then steady low usage waits 5m.
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a']);
-  for (let i = 0; i < 4; i++) { h.advance(minute); await h.auto.tick(); }
-  assert.deepEqual(h.calls, ['a', 'a']);
-  assert.equal(h.events.filter((event) => event.type === 'check-skipped').length, 0);
-  assert.ok(h.events.some((event) => event.type === 'schedule' && event.reason === 'usage'));
-  h.auto.invalidateSchedule();
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a', 'a']);
+  for (let i = 0; i < 9; i++) { h.advance(30_000); await h.auto.tick(); }
+  assert.deepEqual(h.calls, ['quota:b', 'models:b']);
+  h.advance(30_000);
+  await Promise.all([h.auto.tick(), h.auto.tick()]);
+  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'models:b']);
+  assert.equal(h.hot(), 'openai-codex:b');
+  assert.equal(h.store.read().lastSwitch, null);
 });
 
-test('Pro Lite wakes only due Plus candidates independently, and active 429 blocks rechecks until Retry-After', async (t) => {
-  const h = await setup(t, { plans: ['prolite', 'plus', 'plus'] });
-  h.replies.b = quota('plus', 95, h.now() + 4 * minute);
-  h.replies.c = quota('plus', 95, h.now() + 9 * minute);
+test('confirmed exhaustion commits before any remote read, coalesces requests and recognizes a late peer', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick(); h.calls.length = 0;
+  const results = await Promise.all([h.recover(), h.recover(), h.recover()]);
+  assert.deepEqual(results, [true, true, true]);
+  assert.equal(h.calls[0], 'commit:b');
+  assert.ok(await h.recover());
+  assert.equal(await h.recover({ model: 'different' }), false);
+  assert.equal(await h.recover({ sourceTag: accountTag('unrelated') }), false);
   await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b', 'c']);
-  h.calls.length = 0; h.advance(3 * minute); await h.auto.tick();
+  assert.equal(h.hot(), 'openai-codex:c');
+  assert.equal(h.calls.filter((c) => c.startsWith('commit:')).length, 1);
+  assert.deepEqual(h.store.read().lastSwitch, { from: 'a', to: 'b', at: Date.now() });
+});
+
+test('ordinary limits need a fresh blocked window, and Retry-After survives invalidation', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  for (const result of [quota(100), quota(99, 99), { status: 'error', errorKind: 'rate_limit', retryAfterMs: 10 * minute }]) {
+    h.replies.a = result;
+    assert.equal(await h.recover({ confirmed: false }), false);
+    assert.equal(h.calls.at(-1), 'quota:a');
+  }
+  h.auto.invalidateSchedule(); h.calls.length = 0;
+  h.replies.a = blocked();
+  assert.equal(await h.recover({ confirmed: false }), false);
   assert.deepEqual(h.calls, []);
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b']);
-  h.calls.length = 0;
-  h.replies.a = { status: 'error', errorKind: 'rate_limit', retryAfterMs: 10 * minute };
-  h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-  h.calls.length = 0; h.auto.invalidateSchedule(); h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, []);
-  h.advance(9 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-});
-
-test('incomplete Pro Lite result backs off even while a Plus candidate is due', async (t) => {
-  const h = await setup(t, { plans: ['prolite', 'plus', 'plus'] });
-  h.replies.a = { status: 'ok', plan: 'prolite', complete: false, windows: [] };
-  await h.auto.tick();
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-  h.advance(29 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a']);
-});
-
-test('invalidating during a quota request prevents stale work from hiding the next check', async (t) => {
-  const h = await setup(t);
-  let release, started;
-  const pending = new Promise((resolve) => { release = resolve; });
-  const entered = new Promise((resolve) => { started = resolve; });
-  h.query(async () => { started(); await pending; return h.replies.a; });
-  const flight = h.auto.tick(); await entered;
-  h.auto.invalidateSchedule(); release(); await flight;
-  h.query(async (payload) => h.replies[payload.accountId]);
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a']);
-});
-
-test('429 in target fresh preflight is retained and other candidate can still be selected', async (t) => {
-  const h = await setup(t);
-  h.replies.a = quota('plus', 95, h.now() + 3 * 3600000);
-  const attempted = [];
-  h.switcher(async (body) => {
-    attempted.push(body.id);
-    if (body.id.endsWith(':b')) {
-      h.auto.recordSwitchQuota(h.entries[1].payload, { status: 'error', errorKind: 'rate_limit', retryAfterMs: 20 * minute });
-      throw new AccountSwitchError('preflight failed');
-    }
-    return null;
-  });
-  await h.auto.tick();
-  assert.deepEqual(attempted, ['openai-codex:b', 'openai-codex:c']);
-  attempted.length = 0; h.calls.length = 0;
-  h.auto.invalidateSchedule(); h.advance(minute); await h.auto.tick();
-  assert.deepEqual(attempted, ['openai-codex:c']);
-  assert.ok(!h.calls.includes('b'));
-});
-
-test('external active change invalidates schedules and preserves preflight Retry-After', async (t) => {
-  const h = await setup(t);
-  await h.auto.tick();
-  h.entries[0].account.active = false;
-  h.entries[1].account.active = true;
-  h.replies.b = quota('plus', 95, h.now() + 3 * 3600000);
-  const attempted = [];
-  h.switcher(async (body) => {
-    attempted.push(body.id);
-    if (body.id.endsWith(':a')) {
-      h.auto.recordSwitchQuota(h.entries[0].payload, { status: 'error', errorKind: 'rate_limit', retryAfterMs: 20 * minute });
-      throw new AccountSwitchError('preflight failed');
-    }
-    return null;
-  });
-  await h.auto.tick();
-  assert.deepEqual(attempted, ['openai-codex:a', 'openai-codex:c']);
-  attempted.length = 0; h.calls.length = 0;
-  h.auto.invalidateSchedule(); h.advance(minute); await h.auto.tick();
-  assert.deepEqual(attempted, ['openai-codex:c']);
-  assert.ok(!h.calls.includes('a'));
-});
-
-test('weekly scan rejects low weekly Plus and Pro Lite and backs off without missing reset', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[0].usedPercent = 79;
-  h.replies.a.windows[1].usedPercent = 95;
-  h.replies.b.windows[1].usedPercent = 95;
-  let attempts = 0;
-  h.switcher(async () => { attempts++; return null; });
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b']);
-  assert.equal(attempts, 0);
-  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold'));
-  assert.ok(h.events.some((e) => e.reason === 'weekly-requires-plus'));
-  h.calls.length = 0;
-  for (let i = 0; i < 4; i++) { h.advance(minute); await h.auto.tick(); }
-  assert.deepEqual(h.calls, []);
-  h.replies.b.windows[1].usedPercent = 0;
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b']);
-  assert.equal(attempts, 1);
-  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'weekly'));
-});
-
-test('open weekly 100 percent is weekly, not exhausted or Pro Lite fallback', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[1].usedPercent = 100;
-  h.replies.b.windows[1].usedPercent = 95;
-  let attempts = 0;
-  h.switcher(async () => { attempts++; return null; });
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b']);
-  assert.equal(attempts, 0);
-  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold'));
-  assert.ok(h.events.some((e) => e.reason === 'weekly-requires-plus'));
-  assert.equal(h.events.at(-1).outcome, 'no-target');
-  h.auto.invalidateSchedule();
-  h.replies.b.windows[1].usedPercent = 94;
-  h.switcher(async (body) => {
-    attempts++;
-    await body.validateTarget(h.entries[1].payload, h.replies.b);
-    body.beforeCommit(h.entries[0].payload);
-    return {};
-  });
-  await h.auto.tick();
-  assert.equal(attempts, 1);
-  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'weekly'));
-  assert.equal(h.events.at(-1).outcome, 'switched');
-});
-
-test('weekly target over 5% passes fresh source, target and commit checks', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[1].usedPercent = 95;
-  h.replies.b.windows[1].usedPercent = 94.99;
-  let committed = false;
-  h.switcher(async (body) => {
-    await body.validateTarget(h.entries[1].payload, h.replies.b);
-    body.beforeCommit(h.entries[0].payload);
-    committed = true;
-    return {};
-  });
-  await h.auto.tick();
-  assert.equal(committed, true);
-  assert.deepEqual(h.calls, ['a', 'b', 'a']);
-  assert.equal(h.events.at(-1).outcome, 'switched');
-});
-
-test('weekly target crossing 5% during final quota check never commits', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[1].usedPercent = 95;
-  let committed = false;
-  h.switcher(async (body) => {
-    const fresh = structuredClone(h.replies.b);
-    fresh.windows[1].usedPercent = 95;
-    await body.validateTarget(h.entries[1].payload, fresh);
-    body.beforeCommit(h.entries[0].payload);
-    committed = true;
-    return {};
-  });
-  await h.auto.tick();
-  assert.equal(committed, false);
-  assert.ok(h.events.some((e) => e.reason === 'weekly-threshold' && e.phase === 'validate-target'));
-});
-
-test('weekly source changing intent before commit aborts and next scan re-evaluates', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[1].usedPercent = 95;
-  let committed = false, attempts = 0;
-  h.switcher(async (body) => {
-    attempts++;
-    h.replies.a.windows[0].usedPercent = 100;
-    await body.validateTarget(h.entries[1].payload, h.replies.b);
-    body.beforeCommit(h.entries[0].payload);
-    committed = true;
-    return {};
-  });
-  await h.auto.tick();
-  assert.equal(committed, false);
-  assert.ok(h.events.some((e) => e.reason === 'source-changed'));
   h.advance(10 * minute);
-  h.switcher(async () => { attempts++; return null; });
-  await h.auto.tick();
-  assert.equal(attempts, 2);
-  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'threshold'));
+  assert.ok(await h.recover({ confirmed: false }));
+  assert.deepEqual(h.calls.slice(0, 4), ['quota:a', 'quota:b', 'models:b', 'commit:b']);
+  assert.equal(h.calls.filter((c) => c === 'quota:a').length, 1);
 });
 
-test('exhausted weekly source may use existing Pro Lite fallback', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'prolite'] });
-  h.replies.a.windows[1].usedPercent = 100;
-  h.replies.a.allowed = false; h.replies.a.limitReached = true;
-  h.replies.b.windows[0].usedPercent = 95;
-  const attempted = [];
-  h.switcher(async (body) => { attempted.push(body.id); return null; });
+test('fallback Pro Lite stays active until exhaustion; no forced return on a Plus reset', async (t) => {
+  const h = await setup(t, ['prolite', 'prolite', 'plus']);
   await h.auto.tick();
-  assert.deepEqual(attempted, ['openai-codex:c']);
-  assert.ok(h.events.some((e) => e.type === 'switch-attempt' && e.intent === 'exhausted'));
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  assert.ok(await h.recover());
+  assert.equal(h.calls[4], 'commit:c');
 });
 
-test('in-flight 429 survives refresh invalidation without installing stale quota', async (t) => {
+test('local score ties never preempt; a failed challenger revalidates the incumbent', async (t) => {
   const h = await setup(t);
-  let release, started;
-  const pending = new Promise((resolve) => { release = resolve; });
-  const entered = new Promise((resolve) => { started = resolve; });
-  h.query(async () => { started(); await pending; return { status: 'error', errorKind: 'rate_limit', retryAfterMs: 2 * minute }; });
-  const flight = h.auto.tick(); await entered;
-  h.auto.invalidateSchedule(); release(); await flight;
-  h.query(async (payload) => h.replies[payload.accountId]);
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
-  h.advance(minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a']);
+  h.cache('b', quota(10, 80)); h.cache('c', quota(10, 20));
+  await h.auto.tick();
+  assert.equal(h.hot(), 'openai-codex:c');
+  h.cache('b', h.replies.c);
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  h.cache('b', quota(10, 0)); h.replies.b = quota(10, 90);
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls.slice(-3), ['quota:b', 'quota:c', 'models:c']);
+  assert.equal(h.hot(), 'openai-codex:c');
 });
 
-test('threshold and exhausted scans skip cooling Plus candidates until reset and recheck after reset or refresh', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus', 'plus', 'plus'] });
-  const resetB = h.now() + 30 * minute;
-  h.replies.a = quota('plus', 90, h.now() + 3 * 3600000);
-  h.replies.b = quota('plus', 95, resetB);
-  h.replies.c = quota('plus', 90, h.now() + 3 * 3600000);
-  h.replies.c.windows[0].resetAt = null; // unknown reset must NOT be skipped as definite cooling
-  h.replies.d = quota('plus', 10, h.now() + 4 * 3600000);
-
-  // First switch: a -> d. b is recorded as definite candidate-wait until resetB; c has unknown reset.
-  h.switcher(async (body) => {
-    const target = h.entries.find((e) => e.id === body.id);
-    await body.validateTarget(target.payload, h.replies[target.payload.accountId]);
-    body.beforeCommit(h.entries[0].payload);
-    h.entries[0].account.active = false;
-    target.account.active = true;
-    return {};
-  });
+test('a reset is only a chance to verify; a failed catalog cannot displace the incumbent', async (t) => {
+  const h = await setup(t);
+  const cold = blocked(); cold.windows[0].resetAt = Date.now() + 5 * minute; cold.windows[1].usedPercent = 1;
+  h.cache('c', cold); h.replies.c = quota(10, 1);
+  h.hooks.catalog = async (id) => id === 'c' ? [] : ['model'];
   await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'b', 'c', 'd', 'a']);
-
-  // Advance 5m: d hits 100% exhausted; a (just switched off at 90%) and b (95% until +30m) are both cooling.
-  // Neither a nor b should be queried; c (unknown reset) is still queried.
-  h.calls.length = 0;
-  h.events.length = 0;
-  h.advance(5 * minute);
-  h.replies.d = quota('plus', 100, h.now() + 3 * 3600000);
-  h.replies.d.allowed = false; h.replies.d.limitReached = true;
-  h.switcher(async () => null);
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['d', 'c']);
-  assert.equal(h.events.filter((e) => e.type === 'candidate-excluded' && e.reason === 'candidate-wait').length, 2);
-
-  // Advance past resetB: b is no longer cooling and gets queried again; a is still cooling.
-  h.calls.length = 0;
-  h.advance(25 * minute);
-  h.replies.b = quota('plus', 0, h.now() + 5 * 3600000);
-  const attempted = [];
-  h.switcher(async (body) => { attempted.push(body.id); return null; });
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['d', 'b', 'c']);
-  assert.deepEqual(attempted, ['openai-codex:b']);
-
-  // Manual refresh invalidation clears cooling so even a is queried again.
-  h.calls.length = 0;
-  h.auto.invalidateSchedule();
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['d', 'a', 'b', 'c']);
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:c', 'models:c', 'quota:b', 'models:b']);
+  assert.equal(h.hot(), 'openai-codex:b');
 });
 
-test('high burn rate on switched-out Plus carries into new active Plus cold-start probe', async (t) => {
-  const h = await setup(t, { plans: ['plus', 'plus'] });
-  const resetA = h.now() + 4 * 3600000;
-  h.replies.a = quota('plus', 20, resetA);
-  h.replies.b = quota('plus', 10, h.now() + 4 * 3600000);
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['a']);
+test('manual failure revokes an in-flight check, including a stale catalog response', async (t) => {
+  const h = await setup(t);
+  const started = deferred(), pending = deferred();
+  h.hooks.catalog = async (id) => { if (id === 'b') { started.resolve(); await pending.promise; } return ['model']; };
+  const flight = h.auto.tick(); await started.promise;
+  h.auto.observeManualQuota(accountTag('b'), { status: 'error', unauthorized: true });
+  pending.resolve(); await flight;
+  assert.equal(h.hot(), 'openai-codex:c');
+  h.auto.observeManualQuota(accountTag('c'), blocked());
+  assert.equal(h.hot(), undefined);
+  assert.equal(await h.recover(), false);
+});
 
-  // 2 minutes later a surges from 20% to 85% (32.5%/min) and switches to b.
-  h.advance(2 * minute);
-  h.replies.a = quota('plus', 85, resetA);
-  h.switcher(async (body) => {
-    await body.validateTarget(h.entries[1].payload, h.replies.b);
-    body.beforeCommit(h.entries[0].payload);
-    h.entries[0].account.active = false;
-    h.entries[1].account.active = true;
-    return {};
-  });
+test('invalidated quota work cannot publish stale data, but keeps server Retry-After', async (t) => {
+  const h = await setup(t);
+  const started = deferred(), pending = deferred();
+  h.hooks.query = async (id) => { if (id === 'b') { started.resolve(); return pending.promise; } return h.replies[id]; };
+  const flight = h.auto.tick(); await started.promise;
+  h.auto.invalidateSchedule(); pending.resolve({ status: 'error', errorKind: 'rate_limit', retryAfterMs: 15 * minute }); await flight;
+  assert.equal(h.cards.has('b'), false);
   await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:b', 'quota:c', 'models:c']);
+});
 
-  // First active check on b at 10% carries a's 32.5%/min rate: (75-10)/32.5/2 = 1m (instead of 2m/5m).
+test('a changed target credential, unsupported model or expired standby cannot authorize a local switch', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  assert.equal(await h.recover({ model: 'unknown' }), false);
+  h.entries[1].payload.refresh = 'rotated';
+  assert.equal(h.hot(), undefined);
+  h.entries[1].payload.refresh = 'fixture';
+  h.advance(6 * minute);
+  assert.equal(h.hot(), undefined);
   h.calls.length = 0;
-  h.events.length = 0;
+  assert.ok(await h.recover());
+  assert.deepEqual(h.calls.slice(0, 3), ['quota:b', 'models:b', 'commit:b']);
+});
+
+for (const reason of ['source', 'model', 'signal', 'stop', 'quota', 'roster', 'age']) {
+  test(`commit checks ${reason} even after a successful preflight`, async (t) => {
+    const h = await setup(t);
+    const controller = new AbortController();
+    await h.auto.tick();
+    h.hooks.beforeCommit = () => {
+      if (reason === 'source') h.entries[0].payload.access = 'rotated';
+      if (reason === 'model') h.hooks.models = ['other-model'];
+      if (reason === 'signal') controller.abort();
+      if (reason === 'stop') h.auto.stop();
+      if (reason === 'quota') h.auto.observeManualQuota(accountTag('b'), blocked());
+      if (reason === 'age') h.advance(6 * minute);
+      if (reason === 'roster') { const state = h.store.read(); h.store.write(state, { ...state, mode: 'off' }); }
+    };
+    assert.equal(await h.recover({ signal: controller.signal }), false);
+    assert.ok(!h.calls.some((call) => call.startsWith('commit:')));
+  });
+}
+
+test('cold-start failure checks at most three candidates, then permits one emergency batch per minute', async (t) => {
+  const h = await setup(t, Array(20).fill('plus'));
+  h.hooks.query = async () => ({ status: 'error', errorKind: 'timeout' });
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:b', 'quota:c', 'quota:d']);
+  assert.equal(await h.recover(), false);
+  assert.equal(await h.recover(), false);
+  assert.deepEqual(h.calls.slice(3), ['quota:e', 'quota:f', 'quota:g']);
   h.advance(minute);
-  await h.auto.tick();
-  assert.deepEqual(h.calls, ['b']);
-  const sched = h.events.find((e) => e.type === 'schedule' && e.reason === 'usage');
-  assert.equal(sched.nextAt, h.now() + minute);
+  h.hooks.query = async (id) => h.replies[id];
+  assert.ok(await h.recover());
+  assert.deepEqual(h.calls.slice(6, 9), ['quota:h', 'models:h', 'commit:h']);
+});
+
+test('repeated failures at the top of the ranking do not starve later accounts', async (t) => {
+  const h = await setup(t, Array(7).fill('plus'));
+  h.hooks.catalog = async (id) => id === 'e' ? ['model'] : [];
+  await h.auto.tick(); assert.equal(h.hot(), undefined);
+  h.advance(5 * minute); await h.auto.tick();
+  assert.equal(h.hot(), 'openai-codex:e');
 });

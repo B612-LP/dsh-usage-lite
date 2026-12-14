@@ -33,6 +33,7 @@ const enable = async (h, labels) => {
   assert.equal(response.status, 200, JSON.stringify(response));
   assert.equal(response.autoSwitch.mode, "on");
   assert.deepEqual([...response.autoSwitch.accountIds].sort(), labels.map((label) => ids[label]).sort());
+  await h.tick({ advance: 0 }); // Join asynchronous preparation before changing the fixture.
   return response;
 };
 const manual = (h, id) => h.request("/usage-lite/accounts/switch", {
@@ -45,7 +46,7 @@ const quotaAccounts = (h) => h.requests.filter(({ url }) => url === quotaUrl).ma
 const catalogAccounts = (h) => h.requests.filter(({ url }) => url.startsWith(modelsUrl)).map(accountOf);
 
 async function accounts(t) {
-  // Legacy decision tests advance past the scheduler; cadence has dedicated tests.
+  // Control the standby clock without advancing unrelated timers or doing real I/O.
   const realNow = Date.now;
   let now = realNow();
   Date.now = () => now;
@@ -87,9 +88,10 @@ async function accounts(t) {
       ...overrides,
     });
     return Object.assign(h, {
-      tick({ required = true } = {}) {
-        if (required) assert.equal(typeof tick, "function", "Host did not register the controllable poll");
-        now += 31 * 60000;
+      advance(ms) { now += ms; },
+      tick({ required = true, advance = 5 * 60_000 } = {}) {
+        if (required) assert.equal(typeof tick, "function", "Host did not register standby maintenance");
+        now += advance;
         return tick?.();
       },
       timerCounts: () => ({ schedules, disposals }),
@@ -121,7 +123,7 @@ test("reserve is a read-only, identity-bound view of enrolled non-current Plus q
   assert.equal((await h.get(true)).autoSwitch.reserve[ids.beta].status, "unavailable");
 });
 
-test("reserve applies both strict Plus thresholds and rejects stale or reset samples", async (t) => {
+test("reserve allows partial Plus windows up to exhaustion and rejects stale or reset samples", async (t) => {
   const { open, quota } = await accounts(t);
   const h = open();
   await enable(h, ["alpha", "beta"]);
@@ -131,16 +133,16 @@ test("reserve applies both strict Plus thresholds and rejects stale or reset sam
   const cooling = { status: "cooling", validUntil, resetAt: null };
   const resetAt = Math.floor(Date.now() / 1000) * 1000 + 90_000;
   for (const [input, expected] of [
-    [plus(79, 94), ready], [plus(0, 0), ready], [plus(80, 94), cooling],
-    [plus(0, 95), weekly], [plus(80, 95), weekly], [plus(100, 100), weekly],
+    [plus(79, 94), ready], [plus(0, 0), ready], [plus(80, 94), ready],
+    [plus(0, 95), ready], [plus(99.99, 99.99), ready], [plus(80, 100), weekly], [plus(100, 100), weekly],
     [plus(100, 20, { allowed: false, limit_reached: true }), cooling],
-    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_at: resetAt / 1000, reset_after_seconds: 200 } }),
+    [plus(100, 0, { primary_window: { ...window(100, 18000), reset_at: resetAt / 1000, reset_after_seconds: 200 } }),
       { ...cooling, resetAt, validUntil: resetAt }],
-    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_after_seconds: 3600 } }),
-      { ...cooling, resetAt: Date.now() + 3600000 }],
-    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_after_seconds: 86400 } }), cooling],
+    [plus(100, 0, { primary_window: { ...window(100, 18000), reset_after_seconds: 3600 } }),
+      { ...cooling, resetAt: Date.now() + 3600000, validUntil: Date.now() + 3600000 }],
+    [plus(100, 0, { primary_window: { ...window(100, 18000), reset_after_seconds: 86400 } }), unavailable],
     [plus(0, 0, { allowed: false }), unavailable], [other("plus"), unavailable],
-    [plus(80, 0, { primary_window: { ...window(80, 18000), reset_at: Math.floor(Date.now() / 1000) } }), unavailable],
+    [plus(100, 0, { primary_window: { ...window(100, 18000), reset_at: Math.floor(Date.now() / 1000) } }), unavailable],
     [plus(0, 0, { secondary_window: { ...window(0, 604800), reset_after_seconds: 0 } }), unavailable],
     [plus(5), ready], [json({}, 503), unavailable],
   ]) {
@@ -211,210 +213,237 @@ test("enabling a roster uses fresh paid plans, and requires at least one Plus", 
   assert.equal(f.store.calls, 0);
 });
 
-test("fresh 5-hour threshold is inclusive at 80; a Plus target wins over an earlier Pro Lite", async (t) => {
+test("five-minute maintenance validates one standby, never the active or sleeping accounts", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
-  const initial = await h.get(true);
-  assert.equal(initial.status, 200);
+  const initial = await h.get();
   await enable(h, ["alpha", "backup", "beta"]);
+  const first = (await h.get()).autoSwitch.standby;
+  assert.equal(first.id, ids.beta, "a Plus target wins over an earlier Pro Lite");
+  assert.equal(first.checkedAt, Date.now());
+  assert.equal(first.validUntil, Date.now() + 6 * 60_000);
   h.requests.length = 0;
-  quota.a = plus(79.99);
-  await h.tick();
-  assert.ok(quotaAccounts(h).includes("a"), "use a fresh active result, not the quota card");
-  assert.equal(f.store.writes, 0);
-  assert.equal(activeId(await h.get()), ids.alpha);
-
-  h.requests.length = 0;
-  quota.a = plus(80);
-  await h.tick();
-  const switched = await h.get();
-  assert.equal(activeId(switched), ids.beta);
-  assert.equal(switched.autoSwitch.rosterTag, initial.autoSwitch.rosterTag, "changes to quota and active status do not revoke otherwise valid owner reviews");
-  assert.equal(f.store.writes, 1);
-  assert.equal((await f.store.read()).payload.accountId, "b");
-  assert.ok(quotaAccounts(h).includes("a") && quotaAccounts(h).includes("b"));
-  assert.ok(catalogAccounts(h).includes("b"));
+  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
+  quota.b = plus(99.99, 99.99);
+  await h.tick({ advance: 299_999 });
+  assert.deepEqual(h.requests, []);
+  await h.tick({ advance: 1 });
+  assert.deepEqual(quotaAccounts(h), ["b"]);
+  assert.deepEqual(catalogAccounts(h), ["b"]);
   const catalogRequest = h.requests.find(({ url }) => url.startsWith(modelsUrl));
   assert.equal(catalogRequest.url, `${modelsUrl}0.210.0`);
   assert.ok(catalogRequest.headers.includes("User-Agent: codex_cli_rs/0.210.0"));
-  assert.ok(!h.requests.some((request) => accountOf(request) === "omitted"), "never query accounts outside the roster");
-  assert.equal(h.refreshes.length, 0);
-});
-
-test("fresh 79 to exhausted 100 switches only after source and target are each revalidated", async (t) => {
-  const { f, quota, open } = await accounts(t);
-  const h = open();
-  await h.get(true);
-  await enable(h, ["alpha", "beta"]);
-  quota.a = plus(79);
-  h.requests.length = 0;
-  await h.tick();
-  assert.deepEqual(quotaAccounts(h), ["a"]);
+  const maintained = await h.get();
+  assert.equal(maintained.autoSwitch.standby.checkedAt, Date.now());
+  assert.equal(activeId(maintained), ids.alpha);
   assert.equal(f.store.writes, 0);
-  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
+  assert.deepEqual(h.subscriptionRequests, []);
+  assert.deepEqual(h.refreshes, []);
+
+  // A voluntary panel refresh can see 100%, but only a real request error triggers recovery.
+  assert.equal(activeId(await h.get(true)), ids.alpha);
+  assert.equal(f.store.writes, 0);
   h.requests.length = 0;
-  await h.tick();
-  assert.equal(quotaAccounts(h).filter((account) => account === "a").length, 2);
-  assert.equal(quotaAccounts(h).filter((account) => account === "b").length, 2);
-  assert.deepEqual(catalogAccounts(h), ["b"]);
-  assert.equal(activeId(await h.get()), ids.beta);
+  h.advance(4 * 60_000); // well past the old 45-second preflight boundary
+  f.store.beforeSave = () => assert.deepEqual(h.requests, [], "no network call before the warm commit");
+  assert.equal(await h.exhaust("a"), true);
+  const switched = await h.get();
+  assert.equal(activeId(switched), ids.beta);
+  assert.equal(switched.autoSwitch.rosterTag, initial.autoSwitch.rosterTag);
   assert.equal(f.store.writes, 1);
   assert.equal((await f.store.read()).payload.accountId, "b");
+  await h.tick({ advance: 0 });
+  assert.deepEqual(catalogAccounts(h), ["z"]);
+  assert.ok(h.requests.every((request) => accountOf(request) === "z" || (accountOf(request) === "a" && request.url === quotaUrl)),
+    "only backfill and learning the old account's cooldown may query after the commit");
 });
 
-test("exhausted source must still be valid on the second fresh check before commit", async (t) => {
-  for (const [name, secondReply] of [
-    ["recovered just below threshold", plus(79.999)],
-    ["contradictory flags", plus(100, 14, { allowed: false, limit_reached: false })],
-    ["missing weekly window", plus(100, 14, { allowed: false, limit_reached: true, secondary_window: null })],
-    ["429", { ...plus(100), status: 429 }],
-  ]) await t.test(name, async (t) => {
+for (const scenario of ["promotion", "recovery", "tie"]) {
+  const title = {
+    promotion: "a higher scoring account returning from cooldown replaces only the standby",
+    recovery: "a pending challenger never blocks the current standby's handoff",
+    tie: "a challenger's fresh score tying the standby leaves the incumbent on duty",
+  }[scenario];
+  test(title, { timeout: 5_000 }, async (t) => {
     const { f, quota, open, intercept } = await accounts(t);
     const h = open();
-    await h.get(true);
-    await enable(h, ["alpha", "beta"]);
-    quota.a = plus(100, 14, { allowed: false, limit_reached: true });
-    let sourceChecks = 0;
-    intercept((url, account) => {
-      if (url === quotaUrl && account === "a" && ++sourceChecks === 2) quota.a = secondReply;
+    const week = (used) => ({ ...window(used, 604800), reset_after_seconds: 86400 });
+    quota.b = plus(25, 70, { secondary_window: week(70) });
+    quota.z = plus(100, 10, { allowed: false, limit_reached: true,
+      primary_window: { ...window(100, 18000), reset_after_seconds: 240 }, secondary_window: week(10) });
+    await enable(h, ["alpha", "backup", "beta"]);
+    assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
+    if (scenario === "tie") {
+      quota.z = plus(0, 70, { secondary_window: week(70) });
+      h.requests.length = 0;
+      await h.tick();
+      assert.deepEqual(quotaAccounts(h), ["z", "b"]);
+      assert.deepEqual(catalogAccounts(h), ["b"]);
+      const standby = (await h.get()).autoSwitch.standby;
+      assert.equal(standby.id, ids.beta);
+      assert.equal(standby.checkedAt, Date.now());
+      assert.equal(f.store.writes, 0);
+      return;
+    }
+    const duringRecovery = scenario === "recovery";
+    quota.z = plus(0, 10, { secondary_window: week(10) });
+    const checking = deferred(), release = deferred();
+    intercept(async (url, account) => {
+      if (url.startsWith(modelsUrl) && account === "z") { checking.resolve(); await release.promise; }
     });
     h.requests.length = 0;
-    await h.tick();
-    assert.equal(sourceChecks, 2);
-    assert.equal(quotaAccounts(h).filter((account) => account === "b").length, 2);
-    assert.equal(f.store.writes, 0);
-    assert.equal(activeId(await h.get()), ids.alpha);
+    const tick = h.tick();
+    try {
+      assert.equal(await Promise.race([checking.promise.then(() => true), tick.then(() => false)]), true);
+      assert.deepEqual(quotaAccounts(h), ["z"]);
+      assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
+      if (duringRecovery) assert.equal(await h.exhaust("a"), true);
+    } finally { release.resolve(); await tick; }
+    if (duringRecovery) {
+      assert.equal(activeId(await h.get()), ids.beta);
+      assert.equal(f.store.writes, 1);
+    } else {
+      const view = await h.get();
+      assert.equal(activeId(view), ids.alpha);
+      assert.equal(view.autoSwitch.standby.id, ids.backup);
+      assert.equal(f.store.writes, 0);
+      assert.deepEqual(quotaAccounts(h), ["z"]);
+      assert.deepEqual(catalogAccounts(h), ["z"]);
+    }
   });
+}
+
+test("a standby older than six minutes must be requalified before recovery", async (t) => {
+  const { f, open } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  h.advance(6 * 60_000 + 1);
+  h.requests.length = 0;
+  f.store.beforeSave = () => {
+    assert.deepEqual(quotaAccounts(h), ["b"]);
+    assert.deepEqual(catalogAccounts(h), ["b"]);
+  };
+  assert.equal(await h.exhaust("a"), true);
+  assert.equal(f.store.writes, 1);
+  assert.equal(activeId(await h.get()), ids.beta);
 });
 
-test("failed fresh Plus eligibility falls back to Pro Lite, which returns only when Plus recovers", async (t) => {
+test("a failed Plus check falls back to Pro Lite, which stays active until a new exhaustion", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
-  await h.get(true); // The cached target is still below 80 here.
   await enable(h, ["alpha", "beta", "backup"]);
+  quota.b = plus(100, 14, { allowed: false, limit_reached: true,
+    primary_window: { ...window(100, 18000), reset_after_seconds: 120 } });
   h.requests.length = 0;
-  quota.a = plus(99.9);
-  quota.b = plus(80);
   await h.tick();
-  assert.ok(quotaAccounts(h).includes("b"), "fresh candidate quota must override a previously eligible card");
+  assert.ok(quotaAccounts(h).includes("b"));
   assert.ok(catalogAccounts(h).includes("z"));
+  assert.equal((await h.get()).autoSwitch.standby.id, ids.backup);
+  assert.equal(f.store.writes, 0);
+  quota.a = plus(100, 14, { allowed: false, limit_reached: true,
+    primary_window: { ...window(100, 18000), reset_after_seconds: 3600 } });
+  const failure = { code: "QUOTA", message: "Codex error: You have reached your usage limit." };
+  assert.equal(await h.exhaust("a", { failure }), true);
+  assert.equal(activeId(await h.get()), ids.backup);
+  await h.tick({ advance: 0 });
+  quota.b = plus(12);
+  h.requests.length = 0;
+  await h.tick();
+  assert.ok(!quotaAccounts(h).includes("z"));
+  assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
   assert.equal(activeId(await h.get()), ids.backup);
   assert.equal(f.store.writes, 1);
-
-  await h.tick();
-  assert.equal(f.store.writes, 1, "Pro Lite must stay in use while both Plus accounts remain at threshold");
-  quota.b = plus(79.999);
-  h.requests.length = 0;
-  await h.tick();
-  assert.ok(quotaAccounts(h).includes("z") && quotaAccounts(h).includes("b"));
-  assert.ok(catalogAccounts(h).includes("b"));
+  assert.equal(await h.exhaust("z"), true);
   assert.equal(activeId(await h.get()), ids.beta);
   assert.equal(f.store.writes, 2);
 });
 
-test("a Plus target crossing 80 on revalidation cannot be committed", async (t) => {
-  const { f, quota, open, intercept } = await accounts(t);
-  const h = open();
-  await h.get(true);
-  await enable(h, ["alpha", "beta"]);
-  quota.a = plus(80);
-  quota.b = plus(79.999);
-  let targetChecks = 0;
-  intercept((url, account) => {
-    if (url === quotaUrl && account === "b" && ++targetChecks === 2) quota.b = plus(80);
-  });
-  h.requests.length = 0;
-  await h.tick();
-  assert.equal(targetChecks, 2);
-  assert.equal(f.store.writes, 0);
-  assert.equal(activeId(await h.get()), ids.alpha);
-});
-
-test("fresh free, unknown, incomplete, and blocked target quotas cannot use a cached Plus plan", async (t) => {
+test("a generic limit message needs an unambiguous fresh source quota, not the cached card", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
-  await h.get(true);
+  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
-  const before = await f.live();
+  for (const reply of [
+    plus(99.99), plus(100), // rounded display while the provider still allows requests
+    plus(100, 14, { allowed: false, limit_reached: false }),
+    plus(100, 14, { allowed: false, limit_reached: true, secondary_window: null }),
+    { ...plus(100, 14, { allowed: false, limit_reached: true }), status: 429 },
+  ]) {
+    quota.a = reply;
+    h.requests.length = 0;
+    const failure = { code: "QUOTA", message: "Codex error: You have reached your usage limit." };
+    assert.equal(await h.exhaust("a", { failure }), false);
+    assert.deepEqual(quotaAccounts(h), ["a"]);
+    assert.deepEqual(catalogAccounts(h), []);
+    assert.equal(f.store.writes, 0);
+    assert.equal(activeId(await h.get()), ids.alpha);
+  }
+});
+
+test("invalid or exhausted fresh quotas cannot qualify a previously ready target", async (t) => {
   for (const [name, reply] of [
     ["free", other("free")], ["unknown", other("mystery")],
     ["missing weekly window", plus(4, 0, { secondary_window: null })],
     ["not allowed", plus(4, 14, { allowed: false })],
     ["weekly exhausted", plus(4, 100)],
+    ["five-hour exhausted", plus(100, 14, { allowed: false, limit_reached: true })],
+    ["contradictory flags", plus(100, 14, { allowed: false, limit_reached: false })],
+    ["rate limited", { ...plus(10), status: 429 }],
     ["failed query", json({}, 503)],
-  ]) {
-    await t.test(name, async () => {
-      quota.b = reply;
-      h.requests.length = 0;
-      await h.tick();
-      assert.ok(quotaAccounts(h).includes("b"));
-      assert.equal(await f.live(), before);
-      assert.equal(f.store.writes, 0);
-    });
-  }
-  quota.a = plus(100, 14, { allowed: false, limit_reached: true });
-  quota.b = plus(100, 14, { allowed: false, limit_reached: true });
-  await h.tick();
-  assert.equal(await f.live(), before, "an exhausted Plus is never an eligible destination");
-  assert.equal(f.store.writes, 0);
-});
-
-test("active Plus at 80 cannot trigger if the provider disallows it or returns 429", async (t) => {
-  const { f, quota, open } = await accounts(t);
-  const h = open();
-  quota.a = plus(80);
-  await h.get(true);
-  await enable(h, ["alpha", "beta"]);
-  for (const denied of [plus(80, 14, { allowed: false }), { ...plus(80), status: 429 }]) {
-    quota.a = denied;
+  ]) await t.test(name, async (t) => {
+    const { f, quota, open } = await accounts(t);
+    const h = open();
+    await enable(h, ["alpha", "beta"]);
+    const before = await f.live();
+    quota.b = reply;
     h.requests.length = 0;
-    await h.tick();
-    assert.deepEqual(quotaAccounts(h), ["a"]);
-    assert.deepEqual(catalogAccounts(h), []);
-    assert.equal(activeId(await h.get()), ids.alpha);
-  }
-  assert.equal(f.store.calls, 1); // enabling now serializes state with credential commits
-  assert.deepEqual(h.refreshes, []);
+    await h.tick({ advance: 7 * 60_000 });
+    assert.deepEqual(quotaAccounts(h), ["b"]);
+    assert.equal((await h.get()).autoSwitch.standby, null);
+    assert.equal(await h.exhaust("a"), false);
+    assert.equal(await f.live(), before);
+    assert.equal(f.store.writes, 0);
+  });
 });
 
 test("an enrolled inactive grant that expires is neither queried nor renewed automatically", async (t) => {
-  const { f, grants, quota, open } = await accounts(t);
+  const { f, grants, open } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
   await f.snapshot("beta", { ...grants.b, expires: 1 });
-  quota.a = plus(90);
   h.requests.length = 0;
   await h.tick();
-  assert.deepEqual(quotaAccounts(h), ["a"]);
+  assert.equal(await h.exhaust("a"), false);
+  assert.deepEqual(quotaAccounts(h), []);
   assert.deepEqual(catalogAccounts(h), []);
   assert.deepEqual(h.refreshes, []);
-  assert.equal(f.store.calls, 1); // enable lock only
+  assert.equal(f.store.writes, 0);
   assert.equal(activeId(await h.get()), ids.alpha);
 });
 
 test("a target must list the selected Codex model in its fresh, account-scoped catalog", async (t) => {
-  const { f, quota, models, open } = await accounts(t);
+  const { f, models, open } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   models.b = catalog("different-model");
   h.requests.length = 0;
   await h.tick();
   assert.ok(catalogAccounts(h).includes("b"));
+  assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.writes, 0);
   models.b = catalog(model);
   h.requests.length = 0;
   await h.tick();
   assert.ok(catalogAccounts(h).includes("b"));
+  assert.equal(await h.exhaust("a"), true);
   assert.equal(activeId(await h.get()), ids.beta);
   assert.equal(f.store.writes, 1);
 });
 
 test("candidate compatibility covers attached Codex model selections, not only the default", async (t) => {
-  const { f, quota, models, open } = await accounts(t);
+  const { f, models, open } = await accounts(t);
   const attachedModel = "gpt-test-attached";
   const h = open({ agents: { list: () => [
     { status: "running", model: { current: () => ({ provider: "openai-codex", model: attachedModel }) } },
@@ -423,14 +452,15 @@ test("candidate compatibility covers attached Codex model selections, not only t
   models.b = catalog(model, attachedModel);
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   models.b = catalog(model);
   h.requests.length = 0;
   await h.tick();
   assert.ok(catalogAccounts(h).includes("b"));
+  assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.writes, 0);
   models.b = catalog(model, attachedModel);
   await h.tick();
+  assert.equal(await h.exhaust("a"), true);
   assert.equal(activeId(await h.get()), ids.beta);
   assert.equal(f.store.writes, 1);
 });
@@ -454,20 +484,20 @@ test("an enrollment cannot approve a replacement account behind a label from an 
 });
 
 test("an enrolled label reused for a different account does not enroll that identity", async (t) => {
-  const { f, grants, quota, open } = await accounts(t);
+  const { f, grants, open } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
   await f.snapshot("beta", grants.replacement);
-  quota.a = plus(90);
   h.requests.length = 0;
   await h.tick();
+  assert.equal(await h.exhaust("a"), false);
   assert.ok(!h.requests.some((request) => accountOf(request) === "replacement"));
   assert.equal(activeId(await h.get()), ids.alpha);
   assert.equal(f.store.writes, 0);
 });
 
-test("failed and successful manual switches preserve on across reload; disabled hosts stop polling", async (t) => {
+test("failed and successful manual switches preserve on across reload; disabled hosts stop standby maintenance", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
   await h.get(true);
@@ -490,6 +520,8 @@ test("failed and successful manual switches preserve on across reload; disabled 
   assert.deepEqual([...restored.autoSwitch.accountIds].sort(), [ids.alpha, ids.backup, ids.beta].sort());
   assert.equal(f.store.writes, 1);
   await reopened.tick();
+  assert.equal(activeId(await reopened.get()), ids.backup);
+  assert.equal(await reopened.exhaust("z"), true);
   const recovered = activeId(await reopened.get());
   assert.ok([ids.alpha, ids.beta].includes(recovered));
   assert.equal(f.store.writes, 2);
@@ -501,6 +533,7 @@ test("failed and successful manual switches preserve on across reload; disabled 
   reopened.subscriptionRequests.length = 0;
   quota[recovered === ids.alpha ? "a" : "b"] = plus(90);
   await reopened.tick({ required: false });
+  assert.equal(await reopened.exhaust(recovered === ids.alpha ? "a" : "b"), false);
   assert.deepEqual(reopened.requests, []);
   assert.deepEqual(reopened.subscriptionRequests, []);
   assert.equal(f.store.writes, 2);
@@ -508,14 +541,14 @@ test("failed and successful manual switches preserve on across reload; disabled 
   assert.equal((await open().get()).autoSwitch.mode, "off");
 });
 
-test("manual Plus switching uses inclusive reserves and fails closed on incomplete data", async (t) => {
+test("manual Plus switching blocks exhausted windows and fails closed on incomplete data", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
   await enable(h, ["alpha", "beta"]);
   const invalid = [
-    [plus(80, 20), "AUTO_TARGET_FIVE_HOUR_LIMIT"],
+    [plus(100, 20), "AUTO_TARGET_FIVE_HOUR_LIMIT"],
     [plus(100, 20, { allowed: false, limit_reached: true }), "AUTO_TARGET_FIVE_HOUR_LIMIT"],
-    [plus(79, 95), "AUTO_TARGET_WEEKLY_RESERVE"],
+    [plus(79, 100), "AUTO_TARGET_WEEKLY_RESERVE"],
     [plus(79, 100, { allowed: false, limit_reached: true }), "AUTO_TARGET_WEEKLY_RESERVE"],
     [other("plus"), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
     [plus(5, 10, { allowed: null }), "AUTO_TARGET_QUOTA_UNAVAILABLE"],
@@ -533,7 +566,7 @@ test("manual Plus switching uses inclusive reserves and fails closed on incomple
     assert.equal((await h.get()).autoSwitch.mode, "on");
     assert.equal((await f.store.read()).payload.accountId, "a");
   }
-  quota.b = plus(79.99, 94.99);
+  quota.b = plus(99.99, 99.99);
   const response = await manual(h, ids.beta);
   assert.equal(response.status, 200);
   assert.equal(response.autoSwitch.mode, "on");
@@ -604,7 +637,7 @@ test("a verified target refresh can persist even if Plus quota later rejects", a
   const h = open({ refreshTokens: async () => { assert.equal(f.store.locked, true); grants.b = rotated; return rotated; } });
   await enable(h, ["alpha", "beta"]);
   await f.snapshot("beta", { ...grants.b, expires: 1, access: jwt("b", 1) });
-  quota.b = plus(80);
+  quota.b = plus(100);
   const response = await manual(h, ids.beta);
   assert.equal(response.status, 422);
   assert.equal(response.code, "AUTO_TARGET_FIVE_HOUR_LIMIT");
@@ -692,13 +725,12 @@ test("turning automation off while manual quota is in flight aborts the old manu
 });
 
 test("manual switch cannot race an in-flight automatic decision or overwrite its result", { timeout: 5_000 }, async (t) => {
-  const { f, quota, open, intercept } = await accounts(t);
+  const { f, open } = await accounts(t);
   const h = open();
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   const ready = deferred(), release = deferred();
-  intercept(async (url, account) => { if (url.startsWith(modelsUrl) && account === "b") { ready.resolve(); await release.promise; } });
-  const automatic = Promise.resolve(h.tick());
+  f.store.beforeSave = async () => { ready.resolve(); await release.promise; };
+  const automatic = h.exhaust("a");
   try {
     await ready.promise;
     const response = await manual(h, ids.beta);
@@ -715,73 +747,76 @@ test("manual switch cannot race an in-flight automatic decision or overwrite its
 });
 
 test("a Codex model selected during the catalog check blocks committing the older decision", { timeout: 5_000 }, async (t) => {
-  const { f, quota, models, open, intercept } = await accounts(t);
+  const { f, models, open, intercept } = await accounts(t);
   let selected = model;
   const h = open({ agentDefaultModel: { currentSelection: () => ({ provider: "openai-codex", model: selected }) } });
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   const checking = deferred();
   const release = deferred();
   intercept(async (url, account) => {
     if (url.startsWith(modelsUrl) && account === "b") { checking.resolve(); await release.promise; }
   });
-  const tick = Promise.resolve(h.tick());
+  h.advance(7 * 60_000); // recovery must preflight the stale target
+  const recovery = h.exhaust("a");
   try {
-    assert.equal(await Promise.race([checking.promise.then(() => true), tick.then(() => false)]), true);
+    assert.equal(await Promise.race([checking.promise.then(() => true), recovery.then(() => false)]), true);
     selected = "gpt-test-new";
-  } finally { release.resolve(); await tick; }
+  } finally { release.resolve(); }
+  assert.equal(await recovery, false);
   assert.equal(f.store.writes, 0);
   assert.equal(activeId(await h.get()), ids.alpha);
   models.b = catalog(selected);
   await h.tick();
+  assert.equal(await h.exhaust("a", { model: selected }), true);
   assert.equal(f.store.writes, 1);
   assert.equal(activeId(await h.get()), ids.beta);
 });
 
 test("disabling while a target is being checked prevents a late automatic commit", { timeout: 5_000 }, async (t) => {
-  const { f, quota, open, intercept } = await accounts(t);
+  const { f, open, intercept } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   const checking = deferred();
   const release = deferred();
   intercept(async (url, account) => {
     if (url.startsWith(modelsUrl) && account === "b") { checking.resolve(); await release.promise; }
   });
-  const tick = Promise.resolve(h.tick());
+  h.advance(7 * 60_000); // recovery must preflight the stale target
+  const recovery = h.exhaust("a");
   try {
-    assert.equal(await Promise.race([checking.promise.then(() => true), tick.then(() => false)]), true);
+    assert.equal(await Promise.race([checking.promise.then(() => true), recovery.then(() => false)]), true);
     const disabled = await post(h, { operation: "disable" });
     assert.equal(disabled.status, 200);
     assert.equal(disabled.autoSwitch.mode, "off");
-  } finally { release.resolve(); await tick; }
+  } finally { release.resolve(); }
+  assert.equal(await recovery, false);
   assert.equal(f.store.writes, 0);
   assert.equal(activeId(await h.get()), ids.alpha);
 });
 
 test("overlapping timer ticks do not start a second check or overwrite an external active change", { timeout: 5_000 }, async (t) => {
-  const { f, grants, quota, open, intercept } = await accounts(t);
+  const { f, grants, open, intercept } = await accounts(t);
   const h = open();
   await h.get(true);
   await enable(h, ["alpha", "beta"]);
-  quota.a = plus(90);
   const checking = deferred();
   const release = deferred();
   intercept(async (url, account) => {
-    if (url === quotaUrl && account === "a") { checking.resolve(); await release.promise; }
+    if (url === quotaUrl && account === "b") { checking.resolve(); await release.promise; }
   });
-  f.store.beforeModify = () => f.current(grants.omitted);
   h.requests.length = 0;
   const first = Promise.resolve(h.tick());
   let second;
   try {
     assert.equal(await Promise.race([checking.promise.then(() => true), first.then(() => false)]), true);
-    second = Promise.resolve(h.tick());
+    second = Promise.resolve(h.tick({ advance: 0 }));
   } finally { release.resolve(); await Promise.all([first, second]); }
-  assert.equal(quotaAccounts(h).filter((account) => account === "a").length, 2, "one poll checks the active account once up front and once again before committing");
+  assert.deepEqual(quotaAccounts(h), ["b"]);
   assert.deepEqual(catalogAccounts(h), ["b"]);
+  f.store.beforeModify = () => f.current(grants.omitted);
+  assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.calls, 2, "enable plus one live-identity check inside the credential lock");
   assert.equal(f.store.writes, 0);
   assert.equal((await f.store.read()).payload.accountId, "omitted");

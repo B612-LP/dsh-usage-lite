@@ -31,10 +31,10 @@ const deferred = () => {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // Test request/handler behavior and effect lifetimes using the same module-table stubs as the other client tests.
-function setup({ data = snapshot('off'), allow = () => true, fetch = async () => response(data), visibility = 'visible' } = {}) {
+function setup({ data = snapshot('off'), allow = () => true, fetch = async () => response(data), visibility = 'visible', clock = Date } = {}) {
   let client, hooks, cursor, phase, timerId = 0, mounted = false;
   const sectionHooks = [{ value: { data, busy: false, renewing: false, error: null, switching: null, notice: null } }];
-  const controlHooks = [];
+  const controlHooks = [], groupHooks = [];
   const timers = new Map();
   const listeners = new Set();
   const calls = [];
@@ -73,7 +73,7 @@ function setup({ data = snapshot('off'), allow = () => true, fetch = async () =>
       confirm: (message) => { prompts.push(message); return allow(); },
       __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } },
     },
-    document, Date, AbortController,
+    document, Date: clock, AbortController,
     fetch: async (url, opts) => { calls.push({ url, opts }); return fetch(url, opts); },
     setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
     clearTimeout: (id) => timers.delete(id),
@@ -82,6 +82,8 @@ function setup({ data = snapshot('off'), allow = () => true, fetch = async () =>
     phase = [];
     const tree = invoke(client.QuotaSection, null, sectionHooks);
     for (const node of nodes(tree, (n) => n.type?.name === 'AutoSwitchControls')) node.children = [invoke(node.type, node.props, controlHooks)];
+    for (const node of nodes(tree, (n) => n.type?.name === 'CodexAccountGroup')) node.children = [invoke(node.type, node.props, groupHooks)];
+    for (const node of nodes(tree, (n) => n.type?.name === 'QuotaProviderCard')) node.children = [invoke(node.type, node.props, [])];
     phase.forEach((effect) => effect());
     return tree;
   }
@@ -183,8 +185,8 @@ test('enabling sends exact selection, retains roster, and newcomers stay out unt
   assert.equal(opts.headers['x-usage-lite-action'], 'auto-switch');
   assert.deepEqual(JSON.parse(opts.body), { operation: 'enable', accountIds: roster, rosterTag: 'a'.repeat(64) });
   assert.match(text(app.render()), /2 个账号参与/);
-  assert.doesNotMatch(text(app.render()), /alpha|beta|spare/);
-  button(app, '管理账号').props.onClick();
+  assert.doesNotMatch(text(app.render()), /beta|spare/);
+  button(app, '参与名单').props.onClick();
   assert.equal(checkbox(app, 'alpha').props.checked, true);
   assert.equal(checkbox(app, 'beta').props.checked, true);
   assert.equal(checkbox(app, 'spare').props.checked, false);
@@ -195,6 +197,26 @@ test('enabling sends exact selection, retains roster, and newcomers stay out unt
   assert.deepEqual(JSON.parse(app.calls[1].opts.body), { operation: 'enable', accountIds: [...roster, spare.id], rosterTag: 'a'.repeat(64) });
 });
 
+test('the standby badge expires locally without waiting for another request or leaking timers', async () => {
+  let time = now;
+  const clock = class extends Date { static now() { return time; } };
+  const data = snapshot('on', roster);
+  data.autoSwitch.standby = { id: lite.id, checkedAt: time - 1000, validUntil: time + 5000 };
+  data.autoSwitch.status = '热备就绪';
+  const app = setup({ data, clock });
+  app.mount();
+  await settle();
+  assert.match(text(app.render()), /热备 beta · 已就绪/);
+  const state = app.state;
+  time += 5000;
+  await app.tick(5000);
+  assert.notEqual(app.state, state);
+  assert.match(text(app.render()), /热备未就绪/);
+  assert.equal(app.calls.length, 1);
+  app.unmount();
+  assert.equal(app.timers.size, 0);
+});
+
 test('summary hides routine messages but surfaces unfamiliar status and keeps full switch time', () => {
   const data = snapshot('on', roster);
   data.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now };
@@ -203,9 +225,13 @@ test('summary hides routine messages but surfaces unfamiliar status and keeps fu
     data.autoSwitch.status = status;
     const tree = app.render();
     assert.ok(!text(tree).includes(status));
-    assert.match(text(tree), /已开启.*2 个账号参与.*上次切换\s+beta → alpha/);
-    assert.equal(nodes(tree, (n) => n.type === 'time')[0].props.dateTime, new Date(now).toISOString());
-    assert.ok(nodes(tree, (n) => n.props?.title === status).length);
+    assert.match(text(tree), /已开启.*2 个账号参与/);
+    assert.doesNotMatch(text(tree), /上次切换/);
+    button(app, '参与名单').props.onClick();
+    const details = app.render();
+    assert.match(text(details), /上次切换\s+beta → alpha/);
+    assert.equal(nodes(details, (n) => n.type === 'time')[0].props.dateTime, new Date(now).toISOString());
+    button(app, '收起').props.onClick();
   }
   data.autoSwitch.status = '无法确认当前套餐';
   assert.match(text(app.render()), /无法确认当前套餐/);
@@ -213,15 +239,15 @@ test('summary hides routine messages but surfaces unfamiliar status and keeps fu
 
 test('managing a draft and cancelling never writes or changes the committed count', () => {
   const app = setup({ data: snapshot('on', roster, { providers: [plus, lite, spare] }) });
-  assert.equal(button(app, '管理账号').props['aria-expanded'], false);
+  assert.equal(button(app, '参与名单').props['aria-expanded'], false);
   assert.equal(button(app, '关闭自动换号'), undefined);
-  button(app, '管理账号').props.onClick();
+  button(app, '参与名单').props.onClick();
   assert.equal(button(app, '收起').props['aria-expanded'], true);
   choose(app, 'spare');
   assert.match(text(app.render()), /2 个账号参与.*已选 3 个账号/);
   button(app, '取消编辑').props.onClick();
   assert.equal(options(app).length, 0);
-  button(app, '管理账号').props.onClick();
+  button(app, '参与名单').props.onClick();
   assert.equal(checkbox(app, 'spare').props.checked, false);
   assert.equal(app.calls.length, 0);
 });
@@ -229,7 +255,7 @@ test('managing a draft and cancelling never writes or changes the committed coun
 test('rules are tucked into the editor and do not promise an automatic pause', () => {
   const app = setup({ data: snapshot('on', roster) });
   assert.doesNotMatch(text(app.render()), /手动切换|换号规则/);
-  button(app, '管理账号').props.onClick();
+  button(app, '参与名单').props.onClick();
   const rules = nodes(app.render(), (n) => n.type === 'details')[0];
   assert.ok(!rules.props?.open);
   const copy = text(rules);
@@ -238,12 +264,13 @@ test('rules are tucked into the editor and do not promise an automatic pause', (
   assert.match(copy, /额度无法确认时不能切换/);
   assert.match(copy, /先加入参与名单或关闭自动换号/);
   assert.match(copy, /手动切换不会开启/);
-  assert.doesNotMatch(copy, /手动换号会暂停自动换号/);
+  assert.match(copy, /明确额度耗尽.*每 5 分钟评估热备/);
+  assert.doesNotMatch(copy, /手动换号会暂停自动换号|80%|95%/);
 });
 
 test('pending plans direct to the quota query; saved but ineligible accounts can be removed', () => {
   const app = setup({ data: snapshot('on', [...roster, ineligible[3].id]) });
-  button(app, '管理账号').props.onClick();
+  button(app, '参与名单').props.onClick();
   assert.equal(checkbox(app, 'stale').props.checked, true);
   assert.match(text(app.render()), /套餐无法确认或不符合条件/);
   assert.equal(button(app, '保存参与账号').props.disabled, true);
@@ -253,7 +280,7 @@ test('pending plans direct to the quota query; saved but ineligible accounts can
 
   const unknown = setup({ data: snapshot('off', [], { providers: ineligible }) });
   button(unknown, '设置参与账号').props.onClick();
-  assert.match(text(unknown.render()), /请先点「查询额度与权益」/);
+  assert.match(text(unknown.render()), /请先刷新账号额度/);
   assert.equal(button(unknown, '开启自动换号').props.disabled, true);
 });
 
@@ -262,9 +289,12 @@ test('paused reason and switch history are visible; resume and close send no con
   paused.autoSwitch.status = '手动切换后已暂停';
   paused.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now };
   const app = setup({ data: paused, fetch: async (_url, opts) => response(snapshot(JSON.parse(opts.body).operation === 'resume' ? 'on' : 'off', roster)) });
-  assert.match(text(app.render()), /已暂停.*手动切换后已暂停.*上次切换\s+beta → alpha/);
+  assert.match(text(app.render()), /已暂停.*手动切换后已暂停/);
+  button(app, '参与名单').props.onClick();
+  assert.match(text(app.render()), /上次切换\s+beta → alpha/);
+  button(app, '收起').props.onClick();
   await button(app, '恢复自动换号').props.onClick();
-  button(app, '管理账号').props.onClick();
+  button(app, '参与名单').props.onClick();
   await button(app, '关闭自动换号').props.onClick();
   assert.deepEqual(app.calls.map(({ opts }) => JSON.parse(opts.body)), [{ operation: 'resume' }, { operation: 'disable' }]);
   assert.equal(app.prompts.length, 0);
@@ -348,7 +378,7 @@ test('visible engaged polling uses cached GET, aborts on hide, and cleans up on 
 });
 
 test('late status never overrides a foreground renewal or disable; polling skips a locked operation', async () => {
-  for (const action of ['查询额度与权益', '关闭自动换号']) {
+  for (const action of ['续期当前账号', '关闭自动换号']) {
     const on = snapshot('on', roster);
     const newer = snapshot(action === '关闭自动换号' ? 'off' : 'on', roster, { queriedAt: now + 1, message: '当前账号续期成功。' });
     const oldStatus = deferred();
@@ -359,9 +389,9 @@ test('late status never overrides a foreground renewal or disable; polling skips
     app.mount();
     await settle();
     const late = app.tick(30_000);
-    if (action === '关闭自动换号') button(app, '管理账号').props.onClick();
+    if (action === '关闭自动换号') button(app, '参与名单').props.onClick();
     const operation = button(app, action).props.onClick();
-    assert.equal(button(app, action === '关闭自动换号' ? '收起' : '管理账号').props.disabled, true);
+    assert.equal(button(app, action === '关闭自动换号' ? '收起' : '参与名单').props.disabled, true);
     oldStatus.resolve(response(snapshot('paused', roster)));
     await late;
     await app.tick(30_000); // still locked by the foreground operation: no overlapping status GET
@@ -371,7 +401,7 @@ test('late status never overrides a foreground renewal or disable; polling skips
     await operation;
     app.render();
     assert.equal(app.state.data, newer);
-    if (action === '查询额度与权益') assert.match(app.state.notice, /续期成功/);
+    if (action === '续期当前账号') assert.match(app.state.notice, /续期成功/);
     else assert.equal(app.timers.size, 0);
     app.unmount();
   }

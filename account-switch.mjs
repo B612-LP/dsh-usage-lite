@@ -145,7 +145,7 @@ function snapshotBlock(payload) {
 
 /** Preflight never installs a target until its authenticated quota request succeeds. */
 export async function switchCodexAccount({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
-  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit }) {
+  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit, preparedQuota }) {
   if (!canModifyCodex(credentials)) fail("当前环境不支持安全切换 Codex 账号", 503);
   if (flights.has(dshHome)) fail("已有账号切换正在进行，请稍候", 409);
   flights.add(dshHome);
@@ -189,12 +189,16 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
         return undefined;
       });
     };
+    // Only the controller supplies this in-process capability. Never pair a
+    // prepared result with a refresh, or allow it to bypass commit-time checks.
+    if (preparedQuota !== undefined && (typeof preparedQuota !== "function" || allowRefresh !== false
+        || !expectedTargetAccountTag || typeof beforeCommit !== "function")) fail("热备校验条件不完整", 409);
     const refreshed = !fields.access || accessExpired(fields, Date.now() + 10 * 60 * 1000);
     if (refreshed) {
       if (!allowRefresh) fail("目标账号需要续期，未自动切换", 409);
       await refresh();
     }
-    let quota = await queryQuota(fields, target.account);
+    let quota = preparedQuota ? preparedQuota(fields, target.account) : await queryQuota(fields, target.account);
     // Unexpired but revoked access can still be recovered, once, on the manual path only.
     if (allowRefresh && quota?.unauthorized === true && !refreshed && fields.refresh) { await refresh(); quota = await queryQuota(fields, target.account); }
     if (quota?.status !== "ok") {
