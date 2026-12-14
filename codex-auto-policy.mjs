@@ -19,6 +19,10 @@ function windowsOf(quota, plan) {
   return windows;
 }
 
+// The background refresh must not discard a known cooling observation when
+// the upstream reply is syntactically successful but semantically incomplete.
+export function codexAutoQuotaValid(quota, plan) { return !!windowsOf(quota, plan); }
+
 // An open 100% may be a rounded display value: never use that alone as evidence
 // for switching away from an active credential after an ambiguous error.
 export function codexAutoExhausted(quota, plan) {

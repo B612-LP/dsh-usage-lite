@@ -83,8 +83,82 @@ test('a high-scoring standby cools on observation and must requalify after reset
   h.advance(5 * minute); await h.auto.tick();
   assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
   h.advance(5 * minute); h.replies.b = quota(79, 0); await h.auto.tick();
+  assert.ok(!h.calls.includes('quota:b'));
+  h.advance(3 * minute); await h.auto.tick();
+  h.advance(2 * minute); await h.auto.tick();
   assert.deepEqual(h.calls.slice(-2), ['quota:b', 'models:b']);
   assert.equal(h.hot(), 'openai-codex:b');
+});
+
+test('cooldown refresh is targeted, delayed, coalesced and never switches', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  const high = quota(80, 5);
+  high.windows[0].resetAt = Date.now() + minute;
+  h.cache('a', high); h.cache('c', high);
+  h.replies.a = quota(10); h.replies.c = quota(10);
+  h.calls.length = 0;
+  h.advance(4 * minute - 1); await h.auto.tick();
+  assert.ok(!h.calls.includes('quota:a') && !h.calls.includes('quota:c'));
+  h.advance(1); h.calls.length = 0;
+  await Promise.all([h.auto.tick(), h.auto.tick()]);
+  assert.equal(h.calls.filter((call) => call === 'quota:a').length, 1);
+  assert.equal(h.calls.filter((call) => call === 'quota:c').length, 1);
+  assert.ok(!h.calls.some((call) => call.startsWith('commit:')));
+  assert.equal(h.cards.get('c').windows[0].usedPercent, 10);
+  h.calls.length = 0; await h.auto.tick();
+  assert.ok(!h.calls.includes('quota:a') && !h.calls.includes('quota:c'));
+});
+
+for (const cancel of ['disable', 'manual']) test(`cooldown result is discarded after ${cancel}`, async (t) => {
+    const h = await setup(t);
+    await h.auto.tick();
+    const high = quota(90); high.windows[0].resetAt = Date.now() + minute;
+    h.cache('c', high);
+    const started = deferred(), pending = deferred();
+    h.hooks.query = async (id) => {
+      if (id === 'c') { started.resolve(); return pending.promise; }
+      return h.replies[id];
+    };
+    h.advance(4 * minute);
+    const tick = h.auto.tick(); await started.promise;
+    if (cancel === 'disable') await h.auto.configure({ operation: 'disable' });
+    else h.auto.observeManualQuota(accountTag('c'), quota(50));
+    pending.resolve(quota(10)); await tick;
+    assert.equal(h.cards.get('c').windows[0].usedPercent, 90);
+    assert.ok(!h.calls.some((call) => call.startsWith('commit:')));
+});
+
+test('a successful still-cooling result with a past reset does not poll every tick', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  const high = quota(90); high.windows[0].resetAt = Date.now() + minute;
+  h.cache('c', high); h.replies.c = high;
+  h.advance(4 * minute); h.calls.length = 0;
+  await h.auto.tick();
+  assert.equal(h.calls.filter((call) => call === 'quota:c').length, 1);
+  h.calls.length = 0;
+  for (let i = 0; i < 9; i++) { h.advance(30_000); await h.auto.tick(); }
+  assert.ok(!h.calls.includes('quota:c'));
+  h.advance(30_000); await h.auto.tick();
+  assert.equal(h.calls.filter((call) => call === 'quota:c').length, 1);
+});
+
+for (const operation of ['pause', 'remove']) test(`cooldown refresh excludes ${operation}d membership`, async (t) => {
+  const h = await setup(t);
+  await h.auto.tick();
+  const high = quota(90); high.windows[0].resetAt = Date.now() + minute;
+  h.cache('c', high);
+  if (operation === 'pause') {
+    const state = h.store.read();
+    h.store.write(state, { ...state, mode: 'paused' });
+  } else {
+    await h.auto.configure({ operation: 'remove', accountId: 'openai-codex:c', expectedRevision: h.store.read().revision });
+  }
+  h.calls.length = 0;
+  h.advance(4 * minute); await h.auto.tick();
+  assert.ok(!h.calls.includes('quota:c'));
+  assert.ok(!h.calls.some((call) => call.startsWith('commit:')));
 });
 
 test('cold recovery rejects a fresh 80% target even with all its weekly quota left', async (t) => {
@@ -157,7 +231,9 @@ test('a reset is only a chance to verify; a failed catalog cannot displace the i
   h.hooks.catalog = async (id) => id === 'c' ? [] : ['model'];
   await h.auto.tick();
   h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:c', 'models:c', 'quota:b', 'models:b']);
+  h.advance(3 * minute); await h.auto.tick();
+  h.advance(2 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'models:b', 'quota:c', 'quota:c', 'models:c', 'quota:b', 'models:b']);
   assert.equal(h.hot(), 'openai-codex:b');
 });
 

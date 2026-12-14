@@ -928,7 +928,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       card = { ...identity, ...safe };
       if (safe.status === "ok") card.lastSuccessAt = now;
       else if (cached?.lastSuccessAt) Object.assign(card, { status: "stale", plan: cached.plan,
-        windows: cached.windows, note: cached.note, lastSuccessAt: cached.lastSuccessAt, staleAt: cached.lastSuccessAt });
+        windows: cached.windows, note: cached.note, lastSuccessAt: cached.lastSuccessAt, staleAt: cached.lastSuccessAt,
+        ...(cached.autoCooldownRetryAt != null ? { autoCooldownRetryAt: cached.autoCooldownRetryAt } : {}) });
       if (id.startsWith("openai-codex:")) card.subscription = cached?.subscription ?? subscriptionBase();
     }
     const times = previous?.tag === tag ? previous : { tag };

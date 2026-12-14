@@ -273,11 +273,14 @@ for (const scenario of ["promotion", "recovery", "tie"]) {
       primary_window: { ...window(100, 18000), reset_after_seconds: 240 }, secondary_window: week(10) });
     await enable(h, ["alpha", "backup", "beta"]);
     assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
+    quota.z = plus(0, scenario === "tie" ? 70 : 10, { secondary_window: week(scenario === "tie" ? 70 : 10) });
+    // The dedicated quota refresh is due three minutes after the reset;
+    // standby competition remains on its independent five-minute cadence.
+    await h.tick({ advance: 7 * 60_000 });
     if (scenario === "tie") {
-      quota.z = plus(0, 70, { secondary_window: week(70) });
       h.requests.length = 0;
       await h.tick();
-      assert.deepEqual(quotaAccounts(h), ["z", "b"]);
+      assert.deepEqual(quotaAccounts(h), ["b"]);
       assert.deepEqual(catalogAccounts(h), ["b"]);
       const standby = (await h.get()).autoSwitch.standby;
       assert.equal(standby.id, ids.beta);
@@ -348,7 +351,8 @@ test("a failed Plus check falls back to Pro Lite, which stays active until a new
   await h.tick({ advance: 0 });
   quota.b = plus(12);
   h.requests.length = 0;
-  await h.tick();
+  await h.tick(); // targeted post-cooldown quota refresh
+  await h.tick(); // ordinary standby requalification
   assert.ok(!quotaAccounts(h).includes("z"));
   assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
   assert.equal(activeId(await h.get()), ids.backup);
@@ -539,6 +543,102 @@ test("failed and successful manual switches preserve on across reload; disabled 
   assert.equal(f.store.writes, 2);
   reopened.dispose();
   assert.equal((await open().get()).autoSwitch.mode, "off");
+});
+
+test("cooldown refresh survives restart and retries stale failures without switching", async (t) => {
+  const { f, quota, open } = await accounts(t);
+  quota.b = plus(90, 14, { primary_window: { ...window(90, 18000), reset_after_seconds: 60 } });
+  const first = open();
+  await enable(first, ["alpha", "beta"]);
+  await first.dispose();
+  const h = open();
+  await h.get();
+  h.requests.length = 0;
+  quota.b = json({}, 503);
+  await h.tick({ advance: 4 * 60_000 - 1 });
+  assert.ok(!quotaAccounts(h).includes("b"));
+  await h.tick({ advance: 1 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  assert.equal((await h.get()).providers.find((p) => p.id === ids.beta).status, "stale");
+  h.requests.length = 0;
+  quota.b = plus(12);
+  await h.tick({ advance: 5 * 60_000 - 1 });
+  assert.ok(!quotaAccounts(h).includes("b"));
+  await h.tick({ advance: 1 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  assert.equal((await h.get()).providers.find((p) => p.id === ids.beta).status, "ok");
+  assert.equal(f.store.writes, 0);
+  assert.equal(activeId(await h.get()), ids.alpha);
+});
+
+for (const reset of [0, null, undefined]) test(`still-cooling relative reset ${reset} survives restart and retries slowly`, async (t) => {
+  const { f, quota, open } = await accounts(t);
+  quota.b = plus(90, 14, { primary_window: { ...window(90, 18000), reset_after_seconds: 60 } });
+  const first = open();
+  await enable(first, ["alpha", "beta"]);
+  quota.b = plus(90, 14, { primary_window: { ...window(90, 18000), ...(reset === undefined ? {} : { reset_after_seconds: reset }) } });
+  first.requests.length = 0;
+  await first.tick({ advance: 4 * 60_000 });
+  assert.equal(quotaAccounts(first).filter((id) => id === "b").length, 1);
+  await first.dispose();
+  const h = open();
+  await h.get();
+  h.requests.length = 0;
+  await h.tick({ advance: 5 * 60_000 - 1 });
+  assert.ok(!quotaAccounts(h).includes("b"));
+  await h.tick({ advance: 1 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  assert.equal(f.store.writes, 0);
+});
+
+for (const [name, reply] of [
+  ["missing window", json({ plan_type: "plus", rate_limit: { allowed: true, limit_reached: false, secondary_window: window(10, 604800) } })],
+  ["contradictory flags", plus(10, 10, { allowed: true, limit_reached: true })],
+  ["invalid window", plus(10, 10, { primary_window: window(101, 18000) })],
+  ["unexpected plan", other("prolite")],
+]) test(`untrustworthy ${name} refresh preserves cooling and retries`, async (t) => {
+  const { f, quota, open } = await accounts(t);
+  quota.b = plus(90, 14, { primary_window: { ...window(90, 18000), reset_after_seconds: 60 } });
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  quota.b = reply;
+  h.requests.length = 0;
+  await h.tick({ advance: 4 * 60_000 });
+  const card = (await h.get()).providers.find((p) => p.id === ids.beta);
+  assert.equal(card.status, "stale");
+  assert.equal(card.windows.find((w) => w.windowSeconds === 18000).usedPercent, 90);
+  quota.b = plus(12);
+  h.requests.length = 0;
+  await h.tick({ advance: 5 * 60_000 - 1 });
+  assert.ok(!quotaAccounts(h).includes("b"));
+  await h.tick({ advance: 1 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  assert.equal((await h.get()).providers.find((p) => p.id === ids.beta).status, "ok");
+  assert.equal(f.store.writes, 0);
+});
+
+test("cooldown refresh honors Retry-After even after a schedule invalidation", async (t) => {
+  const { f, quota, open } = await accounts(t);
+  quota.b = plus(90, 14, { primary_window: { ...window(90, 18000), reset_after_seconds: 60 } });
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  quota.b = { ...json({}, 429), errorKind: "rate_limit", retryAfterMs: 10 * 60_000 };
+  h.requests.length = 0;
+  await h.tick({ advance: 4 * 60_000 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  await post(h, { operation: "disable" });
+  h.requests.length = 0;
+  // The limiter survives invalidation; restore on through the local fixture
+  // rather than triggering enable's intentional foreground quota checks.
+  const store = createCodexAutoStore(join(f.home, "usage-lite", "codex-auto-switch.json"));
+  const state = store.read();
+  store.write(state, { ...state, mode: "on" });
+  quota.b = plus(12);
+  await h.tick({ advance: 10 * 60_000 - 1 });
+  assert.ok(!quotaAccounts(h).includes("b"));
+  await h.tick({ advance: 1 });
+  assert.equal(quotaAccounts(h).filter((id) => id === "b").length, 1);
+  assert.equal(f.store.writes, 0);
 });
 
 test("manual Plus switching blocks exhausted windows and fails closed on incomplete data", async (t) => {

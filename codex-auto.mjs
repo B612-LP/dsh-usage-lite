@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
-import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking,
+import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking, codexAutoQuotaValid,
   coolingUntil, coolingWindow, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
@@ -25,6 +25,29 @@ const READY = "热备就绪";
 const CHECK_FAILED = "当前账号凭据已变化，未自动换号";
 const MAX_PROBES = 3;
 const SWITCH_MARGIN = 10 * 60_000;
+const COOLDOWN_GRACE = 3 * 60_000;
+
+// A persisted card can reconstruct the deadline after a host restart. Do not
+// turn an invalid or implausible reset into an immediate background request.
+function cooldownRefreshAt(card, member) {
+  if (!card || card.accountTag !== member.tag || card.plan !== member.plan
+      || !['ok', 'stale'].includes(card.status) || !Number.isSafeInteger(card.lastSuccessAt)
+      || !Array.isArray(card.windows)) return null;
+  const windows = card.windows.filter((w) => w?.windowSeconds === 18000
+    && Number.isFinite(w.usedPercent) && w.usedPercent >= 80 && w.usedPercent <= 100);
+  if (windows.length !== 1) return null;
+  const window = windows[0];
+  // An explicit retry deadline is written only after a successful cooling
+  // response without a usable future reset. It survives cache reloads.
+  if (Number.isSafeInteger(card.autoCooldownRetryAt) && card.autoCooldownRetryAt > card.lastSuccessAt
+      && card.autoCooldownRetryAt - card.lastSuccessAt <= KEEPALIVE + 1000) return card.autoCooldownRetryAt;
+  let reset = resetTime(window, card.lastSuccessAt);
+  // The provider may continue reporting a completed reset while still showing
+  // cooling. Retain that bounded deadline for a slow retry, including restart.
+  if (reset === null && Number.isSafeInteger(window.resetAt) && window.resetAt >= 0
+      && window.resetAt <= card.lastSuccessAt && card.lastSuccessAt - window.resetAt <= 18_300_000) reset = window.resetAt;
+  return reset === null ? null : reset + COOLDOWN_GRACE;
+}
 
 // Display only. The switch preflight still checks fresh quota and identity independently.
 const RESERVE_TTL_MS = 10 * 60_000;
@@ -130,6 +153,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   const failures = new Map();
   const manualVersions = new Map();
   const recoveries = new Map();
+  const cooldownRetries = new Map();
+  let cooldownFlight = null;
   const fingerprint = (grant) => createHmac("sha256", viewKey)
     .update(JSON.stringify([grant?.accountId, grant?.access, grant?.refresh, Number(grant?.expires || 0)])).digest("hex");
   function invalidateSchedule() {
@@ -411,9 +436,13 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const sample = samples.get(tag);
       const reused = sample && sample.fingerprint === fingerprint(entry.payload)
         && now >= sample.checkedAt && now - sample.checkedAt < KEEPALIVE ? sample : null;
-      const card = reused ? { ...reused.quota, lastSuccessAt: reused.checkedAt }
+      const card = reused ? { ...reused.quota, accountTag: tag, lastSuccessAt: reused.checkedAt }
         : cards.find((p) => p.id === id && p.accountTag === tag && p.plan === plan && p.lastSuccessAt <= now);
       if (card) {
+        const refreshAt = cooldownRefreshAt(card, member);
+        // This account is handled by the dedicated cooldown refresh, not by
+        // standby ranking (including while the refresh is in flight or retrying).
+        if (refreshAt) continue;
         const until = coolingUntil(card, card.lastSuccessAt);
         if (until > now || (!until && !codexAutoTargetEligible(card, plan) && now - card.lastSuccessAt < KEEPALIVE)) continue;
       }
@@ -494,7 +523,61 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     return "no-target";
   }
 
+  async function refreshCooldowns(state) {
+    const entries = await accounts();
+    assertOn(state);
+    const cards = cachedProviders();
+    const now = Date.now();
+    await Promise.allSettled(state.roster.map(async (member) => {
+      const card = cards.find((item) => item.id === member.id);
+      const at = cooldownRefreshAt(card, member);
+      const entry = entries.find((item) => matches(item, member));
+      if (!at || at > now || !entry || !entry.payload.access || accessExpired(entry.payload, now)
+          || schedule.throttled(member.tag, now)) return;
+      const key = `${at}`;
+      const retry = cooldownRetries.get(member.tag);
+      if (retry?.key === key && retry.next > now) return;
+      cooldownRetries.set(member.tag, { key, next: now + KEEPALIVE });
+      const version = manualVersions.get(member.tag);
+      const order = nextObservation();
+      let quota;
+      try { quota = await queryQuota(entry.payload, entry.account); }
+      catch { quota = { status: 'error' }; }
+      schedule.recordThrottle(member.tag, quota);
+      if (quota?.unauthorized || quota?.errorKind === 'auth') {
+        cooldownRetries.set(member.tag, { key, next: Date.now() + 30 * 60_000 });
+      }
+      assertOn(state);
+      if (version !== manualVersions.get(member.tag)) return;
+      const latest = await accounts();
+      assertOn(state);
+      const current = latest.find((item) => matches(item, member));
+      if (!current || !sameGrant(current.payload, entry.payload) || version !== manualVersions.get(member.tag)) return;
+      if (quota?.status === 'ok' && !codexAutoQuotaValid(quota, member.plan)) quota = { status: 'error' };
+      const short = coolingWindow(quota);
+      if (quota?.status === 'ok' && short && resetTime(short, Date.now()) === null) {
+        quota = { ...quota, autoCooldownRetryAt: Date.now() + KEEPALIVE };
+      }
+      observeQuota(entry, quota, order);
+      schedule.record(member.tag, quota);
+      if (quota?.status === 'ok' && cooldownRefreshAt({ ...quota, accountTag: member.tag, lastSuccessAt: Date.now() }, member) !== at) {
+        cooldownRetries.delete(member.tag);
+      }
+    }));
+  }
+
   function tick(samples = new Map()) {
+    let state;
+    try { state = snapshot(); } catch { state = null; }
+    if (state && !cooldownFlight) {
+      const task = refreshCooldowns(state).catch(() => {}).finally(() => { if (cooldownFlight === task) cooldownFlight = null; });
+      cooldownFlight = task;
+    }
+    const preparation = tickStandby(samples);
+    return Promise.all([cooldownFlight, preparation]);
+  }
+
+  function tickStandby(samples = new Map()) {
     if (flight?.generation === generation) return flight.promise;
     let state;
     try { state = snapshot(); } catch {
@@ -636,7 +719,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         emergencyAt = Date.now() + 60_000;
         nextCheck = 0;
       }
-      await tick();
+      await tickStandby();
       assertOn(state);
       if (!standby || !job.live()) return false;
       latest = await accounts();
