@@ -366,14 +366,24 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const wanted = models();
     if (!wanted?.length) { setNote(state, NO_MODELS); return "no-models"; }
     const permitsFallback = intent === "threshold" || intent === "exhausted";
-    for (const { id, plan, tag } of state.roster) {
+    const scanNow = Date.now();
+    const enrolled = [];
+    for (const candidate of state.roster) {
+      const { id, plan, tag } = candidate;
       if (id === active.id) continue;
       if (!permitsFallback && plan !== "plus") {
         emit({ type: "candidate-excluded", account: accountRef(tag), reason: intent === "weekly" ? "weekly-requires-plus" : "recovery-requires-plus" });
+        continue;
+      }
+      if (schedule.throttled(tag, scanNow)) continue;
+      if (plan === "plus" && schedule.cooling(tag, scanNow)) {
+        emit({ type: "candidate-excluded", account: accountRef(tag), reason: "candidate-wait" });
+        continue;
+      }
+      if (permitsFallback || (plan === "plus" && (intent === "weekly" || dueCandidates.has(tag)))) {
+        enrolled.push(candidate);
       }
     }
-    const enrolled = state.roster.filter(({ id, plan, tag }) => id !== active.id
-      && !schedule.throttled(tag) && (permitsFallback || (plan === "plus" && (intent === "weekly" || dueCandidates.has(tag)))));
     const results = await Promise.all(enrolled.map(async (authorized) => {
       const entry = entries.find((candidate) => matches(candidate, authorized));
       if (!entry) {

@@ -5,6 +5,8 @@ import { CODEX_AUTO_PLUS_SWITCH_AT } from './codex-auto-policy.mjs';
 const MINUTE = 60_000;
 const FIVE_HOURS = 18_000;
 const WEEK = 604_800;
+const COLD_START = 2 * MINUTE;
+const RATE_CARRYOVER_TTL = 15 * MINUTE;
 const FALLBACK = 30 * MINUTE;
 const MAX_BACKOFF = 6 * 60 * MINUTE;
 const MAX_TIME = 8_640_000_000_000_000;
@@ -16,6 +18,9 @@ export function createCodexAutoSchedule() {
   const states = new Map();
   // Server-directed 429 deadlines are distinct from resettable scheduling state.
   const rateLimits = new Map();
+  // Carry the latest active burn rate across an automatic switch so a newly
+  // activated Plus account does not wait blind under heavy concurrent load.
+  let recentRate = null;
   function rateLimitUntil(id, now) {
     const until = rateLimits.get(id);
     if (until !== undefined && now >= until) { rateLimits.delete(id); return null; }
@@ -37,9 +42,11 @@ export function createCodexAutoSchedule() {
   }
   const clock = (state, now) => {
     if (!validTime(now)) return false;
+    if (recentRate && now < recentRate.at) recentRate = null;
     if (state && now < state.clock) {
       // A clock rollback invalidates both the estimate and the old absolute deadline.
       state.sample = null;
+      state.cooling = false;
       state.at = add(now, MINUTE);
       state.reason = 'clock-rollback';
     }
@@ -58,15 +65,22 @@ export function createCodexAutoSchedule() {
     const scheduled = next(id, now);
     return scheduled === null || now >= scheduled.at;
   }
+  // True only when a Plus candidate was freshly confirmed ineligible with
+  // coherent provider flags and bounded future reset times for every blocker.
+  function cooling(id, now = Date.now()) {
+    const state = states.get(id);
+    if (!clock(state, now) || !state) return false;
+    return state.cooling === true && state.reason === 'candidate-wait' && now < state.at;
+  }
   function record(id, quota, now = Date.now(), { role = 'active' } = {}) {
     if (typeof id !== 'string' || !id || !validTime(now)) return { nextAt: null, reason: 'clock-invalid' };
     let state = states.get(id);
     const rolledBack = !!state && now < state.clock;
     if (!state) {
-      state = { clock: now, sample: null, failures: { auth: 0, rate_limit: 0, network: 0 } };
+      state = { clock: now, sample: null, cooling: false, failures: { auth: 0, rate_limit: 0, network: 0 } };
       states.set(id, state);
     } else clock(state, now);
-    let delay, reason;
+    let delay, reason, definiteCooling = false;
     if (!quota || quota.status !== 'ok') {
       const kind = quota?.unauthorized === true || quota?.errorKind === 'auth' ? 'auth'
         : quota?.errorKind === 'rate_limit' || /^HTTP 429\b/.test(quota?.error ?? '') ? 'rate_limit' : 'network';
@@ -110,18 +124,42 @@ export function createCodexAutoSchedule() {
             ? Math.max(MINUTE, w.resetAt - now) : null;
         });
         // An unknown blocker must be revisited, not hidden behind another far reset.
-        delay = coherent && remaining.length && remaining.every((value) => value !== null)
-          ? Math.max(...remaining) : FALLBACK;
+        definiteCooling = coherent && remaining.length > 0 && remaining.every((value) => value !== null);
+        delay = definiteCooling ? Math.max(...remaining) : FALLBACK;
         reason = 'candidate-wait'; state.sample = null;
       } else if (quota.plan === 'plus') {
         const used = five.usedPercent;
-        delay = used <= 30 ? 10 * MINUTE : used < 70 ? 5 * MINUTE : used < 75 ? 2 * MINUTE : MINUTE;
+        delay = used <= 30 ? 5 * MINUTE : used < 60 ? 3 * MINUTE : used < 75 ? 2 * MINUTE : MINUTE;
         const previous = state.sample;
-        if (previous && now > previous.at && now - previous.at <= FALLBACK && used > previous.used
-            && (!validTime(five.resetAt) || !validTime(previous.resetAt) || five.resetAt === previous.resetAt)) {
-          const rate = (used - previous.used) / (now - previous.at);
+        const freshPrevious = previous && now > previous.at && now - previous.at <= FALLBACK ? previous : null;
+        let measuredRate = null;
+        if (freshPrevious) {
+          // An unused 0% 5h window floats near now+5h until the first request locks
+          // resetAt, so a small forward shift bounded by the sample gap is the same window.
+          const sameWindow = !validTime(five.resetAt) || !validTime(freshPrevious.resetAt)
+            || five.resetAt === freshPrevious.resetAt
+            || (freshPrevious.used === 0 && five.resetAt >= freshPrevious.resetAt - 5_000
+                && five.resetAt - freshPrevious.resetAt <= (now - freshPrevious.at) + MINUTE);
+          if (sameWindow && used > freshPrevious.used) {
+            measuredRate = (used - freshPrevious.used) / (now - freshPrevious.at);
+          }
+        }
+        if (role === 'active') {
+          if (measuredRate !== null) {
+            recentRate = { account: id, rate: measuredRate, at: now };
+          } else if (freshPrevious) {
+            recentRate = null;
+          }
+          if (!freshPrevious) delay = Math.min(delay, COLD_START);
+        }
+        const carriedRate = role === 'active' && !freshPrevious && recentRate
+          && recentRate.account !== id
+          && now >= recentRate.at && now - recentRate.at <= RATE_CARRYOVER_TTL
+          ? recentRate.rate : null;
+        const effectiveRate = measuredRate ?? carriedRate;
+        if (effectiveRate !== null && effectiveRate > 0) {
           // Query halfway to 75% rather than extrapolating right up to the boundary.
-          const predicted = (75 - used) / rate / 2;
+          const predicted = (75 - used) / effectiveRate / 2;
           if (predicted > 0) delay = Math.min(delay, Math.max(MINUTE, predicted));
         }
         delay = Math.max(MINUTE, Math.floor(delay));
@@ -131,9 +169,12 @@ export function createCodexAutoSchedule() {
         delay = 5 * MINUTE; reason = 'prolite'; state.sample = null;
       }
     }
-    if (rolledBack && quota?.status === 'ok') { delay = MINUTE; reason = 'clock-rollback'; state.sample = null; }
+    if (rolledBack && quota?.status === 'ok') {
+      delay = MINUTE; reason = 'clock-rollback'; state.sample = null; definiteCooling = false; recentRate = null;
+    }
     state.at = add(now, delay);
     state.reason = reason;
+    state.cooling = definiteCooling;
     const scheduled = next(id, now);
     return { nextAt: scheduled.at, reason: scheduled.reason };
   }
@@ -144,12 +185,15 @@ export function createCodexAutoSchedule() {
     const state = states.get(id);
     if (!state || !clock(state, now)) return null;
     const at = add(now, delay);
-    if (state.at < at) { state.at = at; state.reason = 'no-target-wait'; }
+    if (state.at < at) { state.at = at; state.reason = 'no-target-wait'; state.cooling = false; }
     return next(id, now);
   }
   return {
-    record, recordThrottle, next, due, throttled, defer,
+    record, recordThrottle, next, due, cooling, throttled, defer,
     nextAt: (id, now = Date.now()) => next(id, now)?.at ?? null,
-    invalidate: (id) => { if (id === undefined) states.clear(); else states.delete(id); },
+    invalidate: (id) => {
+      if (id === undefined) { states.clear(); recentRate = null; }
+      else states.delete(id);
+    },
   };
 }

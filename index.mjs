@@ -288,7 +288,7 @@ function codexAuthHeaders({ access, accountId }, clientVersion = CODEX_CLIENT_VE
 }
 
 function scheduleCodexAuto(callback) {
-  const timer = setInterval(() => { void callback(); }, 60_000);
+  const timer = setInterval(() => { void callback(); }, 30_000);
   timer.unref?.();
   return () => clearInterval(timer);
 }

@@ -20,7 +20,8 @@ async function setup(t, { active = 'a', plans = ['plus', 'plus', 'plus'] } = {})
   const dir = await mkdtemp(join(tmpdir(), 'auto-schedule-host-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const statePath = join(dir, 'state');
-  const entries = ['a', 'b', 'c'].map((id) => ({ id: `openai-codex:${id}`,
+  const ids = plans.map((_, i) => String.fromCharCode(97 + i));
+  const entries = ids.map((id) => ({ id: `openai-codex:${id}`,
     account: { label: id, active: id === active, switchable: true },
     payload: { type: 'oauth', accountId: id, access: 'fixture', expires: now + 86400000 } }));
   const store = createCodexAutoStore(statePath);
@@ -42,13 +43,18 @@ test('active Plus waits for its schedule and refresh invalidation rechecks witho
   const h = await setup(t);
   await h.auto.tick();
   assert.deepEqual(h.calls, ['a']);
-  for (let i = 0; i < 9; i++) { h.advance(minute); await h.auto.tick(); }
+  // Cold start probes again after 2m, then steady low usage waits 5m.
+  h.advance(minute); await h.auto.tick();
   assert.deepEqual(h.calls, ['a']);
+  h.advance(minute); await h.auto.tick();
+  assert.deepEqual(h.calls, ['a', 'a']);
+  for (let i = 0; i < 4; i++) { h.advance(minute); await h.auto.tick(); }
+  assert.deepEqual(h.calls, ['a', 'a']);
   assert.equal(h.events.filter((event) => event.type === 'check-skipped').length, 0);
   assert.ok(h.events.some((event) => event.type === 'schedule' && event.reason === 'usage'));
   h.auto.invalidateSchedule();
   await h.auto.tick();
-  assert.deepEqual(h.calls, ['a', 'a']);
+  assert.deepEqual(h.calls, ['a', 'a', 'a']);
 });
 
 test('Pro Lite wakes only due Plus candidates independently, and active 429 blocks rechecks until Retry-After', async (t) => {
@@ -266,4 +272,84 @@ test('in-flight 429 survives refresh invalidation without installing stale quota
   assert.deepEqual(h.calls, ['a']);
   h.advance(minute); await h.auto.tick();
   assert.deepEqual(h.calls, ['a', 'a']);
+});
+
+test('threshold and exhausted scans skip cooling Plus candidates until reset and recheck after reset or refresh', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus', 'plus', 'plus'] });
+  const resetB = h.now() + 30 * minute;
+  h.replies.a = quota('plus', 90, h.now() + 3 * 3600000);
+  h.replies.b = quota('plus', 95, resetB);
+  h.replies.c = quota('plus', 90, h.now() + 3 * 3600000);
+  h.replies.c.windows[0].resetAt = null; // unknown reset must NOT be skipped as definite cooling
+  h.replies.d = quota('plus', 10, h.now() + 4 * 3600000);
+
+  // First switch: a -> d. b is recorded as definite candidate-wait until resetB; c has unknown reset.
+  h.switcher(async (body) => {
+    const target = h.entries.find((e) => e.id === body.id);
+    await body.validateTarget(target.payload, h.replies[target.payload.accountId]);
+    body.beforeCommit(h.entries[0].payload);
+    h.entries[0].account.active = false;
+    target.account.active = true;
+    return {};
+  });
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['a', 'b', 'c', 'd', 'a']);
+
+  // Advance 5m: d hits 100% exhausted; a (just switched off at 90%) and b (95% until +30m) are both cooling.
+  // Neither a nor b should be queried; c (unknown reset) is still queried.
+  h.calls.length = 0;
+  h.events.length = 0;
+  h.advance(5 * minute);
+  h.replies.d = quota('plus', 100, h.now() + 3 * 3600000);
+  h.replies.d.allowed = false; h.replies.d.limitReached = true;
+  h.switcher(async () => null);
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['d', 'c']);
+  assert.equal(h.events.filter((e) => e.type === 'candidate-excluded' && e.reason === 'candidate-wait').length, 2);
+
+  // Advance past resetB: b is no longer cooling and gets queried again; a is still cooling.
+  h.calls.length = 0;
+  h.advance(25 * minute);
+  h.replies.b = quota('plus', 0, h.now() + 5 * 3600000);
+  const attempted = [];
+  h.switcher(async (body) => { attempted.push(body.id); return null; });
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['d', 'b', 'c']);
+  assert.deepEqual(attempted, ['openai-codex:b']);
+
+  // Manual refresh invalidation clears cooling so even a is queried again.
+  h.calls.length = 0;
+  h.auto.invalidateSchedule();
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['d', 'a', 'b', 'c']);
+});
+
+test('high burn rate on switched-out Plus carries into new active Plus cold-start probe', async (t) => {
+  const h = await setup(t, { plans: ['plus', 'plus'] });
+  const resetA = h.now() + 4 * 3600000;
+  h.replies.a = quota('plus', 20, resetA);
+  h.replies.b = quota('plus', 10, h.now() + 4 * 3600000);
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['a']);
+
+  // 2 minutes later a surges from 20% to 85% (32.5%/min) and switches to b.
+  h.advance(2 * minute);
+  h.replies.a = quota('plus', 85, resetA);
+  h.switcher(async (body) => {
+    await body.validateTarget(h.entries[1].payload, h.replies.b);
+    body.beforeCommit(h.entries[0].payload);
+    h.entries[0].account.active = false;
+    h.entries[1].account.active = true;
+    return {};
+  });
+  await h.auto.tick();
+
+  // First active check on b at 10% carries a's 32.5%/min rate: (75-10)/32.5/2 = 1m (instead of 2m/5m).
+  h.calls.length = 0;
+  h.events.length = 0;
+  h.advance(minute);
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['b']);
+  const sched = h.events.find((e) => e.type === 'schedule' && e.reason === 'usage');
+  assert.equal(sched.nextAt, h.now() + minute);
 });
