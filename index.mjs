@@ -17,7 +17,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { join } from "node:path";
 import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { AccountSwitchError, codexRecord, switchCodexAccount } from "./account-switch.mjs";
+import { AccountSwitchError, codexRecord, renewBackup, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
 import { registerCodexRecovery } from "./codex-recovery.mjs";
 import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
@@ -841,8 +841,14 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         ...(dueOnOpen(source, cached) ? { refreshOnOpen: true } : {}),
         ...(identity.providerId === "openai-codex" ? { accountTag: tag, subscription: cached.subscription ?? subscriptionBase() } : {}) };
     });
+    const autoSwitch = auto.view(accounts, providers);
+    if (autoSwitch.mode === 'on') {
+      const warnings = accounts.filter(e => !e.account.active && autoSwitch.accountIds.includes(e.id)
+        && renewalFailures.get(e.id)?.key === grantKey(e)).map(e => e.account.displayName || e.account.label);
+      if (warnings.length) autoSwitch.status += ` · 备用账号续期未完成，请检查登录：${warnings.join('、')}`;
+    }
     return { version: QUOTA_VERSION, networkUnavailable: snapshot.networkUnavailable === true, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: renewable,
-      autoSwitch: auto.view(accounts, providers), activeAccountTag: activeTagOf(activeOf(accounts)), providers };
+      autoSwitch, activeAccountTag: activeTagOf(activeOf(accounts)), providers };
   }
 
   // Coalesce overlapping writes; a slow rename must never overwrite a newer snapshot.
@@ -1115,6 +1121,49 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     },
   });
 
+  // Keep maintenance out of the switch fast path. One backup per pass; the
+  // durable rotation journal also prevents replay after a crash or reload.
+  const renewalFailures = new Map();
+  const grantKey = ({ payload }) => createHash('sha256').update(JSON.stringify([
+    payload.accountId, payload.access, payload.refresh, payload.expires,
+  ])).digest('hex');
+  let nextRenewal = 0, maintaining = false;
+  async function maintainBackups() {
+    const now = Date.now();
+    if (maintaining || quotasClosed || switchingAccount || manualFlight || (nextRenewal > now && nextRenewal - now <= 300_000)) return;
+    maintaining = true;
+    nextRenewal = now + 300_000;
+    try {
+      if (!await canRenew()) return;
+      const entries = await discoverCodexAccounts(dshHome);
+      const guard = auto.renewalGuard(entries);
+      if (!guard || switchingAccount || manualFlight) return;
+      const target = guard.backups.filter(e => accessExpired(e.payload, now + 86_400_000)
+        && renewalFailures.get(e.id)?.key !== grantKey(e))
+        .sort((a, b) => Number(a.payload.expires) - Number(b.payload.expires))[0];
+      if (!target) return;
+      const active = activeOf(entries);
+      const tag = accountTag(target.payload.accountId);
+      try {
+        await renewBackup({ dshHome, id: target.id, expectedTargetAccountTag: tag,
+          expectedActiveId: active.id, expectedActiveAccountTag: activeTagOf(active),
+          discover: discoverCodexAccounts, credentials: credentials(), refreshTokens, journal,
+          beforeRefresh() {
+            guard.beforeRefresh();
+            if (switchingAccount || manualFlight) throw new AccountSwitchError('账号操作进行中', 409);
+          },
+        }, target.payload);
+        renewalFailures.delete(target.id);
+        log('info', `Codex backup renewed: ${tag.slice(0, 8)}`);
+      } catch (error) {
+        if (error?.status === 409) return;
+        renewalFailures.set(target.id, { key: grantKey(target) });
+        log('warn', `Codex backup renewal requires attention: ${tag.slice(0, 8)}`);
+      }
+    } catch { log('warn', 'Codex backup maintenance unavailable'); }
+    finally { maintaining = false; }
+  }
+
   ctx.effect(() => registerCodexRecovery(ctx, auto), "dsh-usage-lite: Codex recovery");
   ctx.effect(() => registerCodexAutoTool(ctx, {
     getView: async () => { await ensureQuotas(); return currentQuotaSnapshot(); },
@@ -1283,7 +1332,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   ctx.effect(() => {
     const tick = async () => {
       await ensureQuotas();
-      return auto.tick();
+      await auto.tick();
+      await maintainBackups();
     };
     const unschedule = scheduleCodexAutoTick(tick);
     void tick();

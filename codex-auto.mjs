@@ -24,6 +24,8 @@ const NO_TARGET = "暂时没有额度和模型均可用的已授权账号";
 const READY = "热备就绪";
 const CHECK_FAILED = "当前账号凭据已变化，未自动换号";
 const MAX_PROBES = 3;
+const CATALOG_TTL = 60 * 60_000;
+const modelKey = (selected) => JSON.stringify([...new Set(selected)].sort());
 const SWITCH_MARGIN = 10 * 60_000;
 const COOLDOWN_GRACE = 3 * 60_000;
 
@@ -151,6 +153,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   let previous = null;
   let emergencyAt = 0;
   const failures = new Map();
+  const catalogs = new Map();
   const manualVersions = new Map();
   const recoveries = new Map();
   const cooldownRetries = new Map();
@@ -163,6 +166,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     nextCheck = 0;
     emergencyAt = 0;
     failures.clear();
+    catalogs.clear();
     schedule.invalidate();
   }
   function observeManualQuota(tag, quota) {
@@ -170,6 +174,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     manualVersions.set(tag, (manualVersions.get(tag) ?? 0) + 1);
     schedule.record(tag, quota);
     if (codexAutoTargetEligible(quota, quota?.plan)) failures.delete(tag);
+    else catalogs.delete(tag);
     if (standby?.tag === tag && !codexAutoTargetEligible(quota, standby.plan)) {
       standby = null;
       nextCheck = 0;
@@ -405,7 +410,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const selected = models();
     return hot.checkedAt <= now && now < hot.validUntil && schedule.due(hot.tag, now)
       && fingerprint(fields) === hot.fingerprint && !accessExpired(fields, now + SWITCH_MARGIN)
-      && selected?.length && selected.every((model) => hot.catalog.includes(model))
+      && selected?.length && modelKey(selected) === hot.modelKey && selected.every((model) => hot.catalog.includes(model))
       && codexAutoTargetEligible(hot.quota, hot.plan);
   }
 
@@ -434,6 +439,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const reason = !entry ? "identity-mismatch" : !entry.payload.access ? "missing-access"
         : accessExpired(entry.payload, now + SWITCH_MARGIN) ? "access-expired" : null;
       if (reason) {
+        catalogs.delete(tag);
         emit({ type: "candidate-excluded", reason, account: accountRef(tag) });
         continue;
       }
@@ -498,6 +504,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       offlineTag = offline ? tag : null;
       schedule.record(tag, quota);
       if (!codexAutoTargetEligible(quota, plan)) {
+        catalogs.delete(tag);
         if (standby?.tag === tag) standby = null;
         if (!transientFailure(quota) && !coolingUntil(quota, checkedAt)) failures.set(tag, checkedAt);
         if (quota?.status === "ok" && quota.plan !== plan) schedule.defer(tag);
@@ -511,12 +518,25 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const observed = { ...quota, lastSuccessAt: checkedAt };
       // If a challenger's verified score no longer wins, recheck the incumbent.
       if (standby === old && incumbent && old.tag !== tag && standbyPriority(plan, observed, Date.now()) <= incumbent.priority) continue;
+      // Only catalog compatibility is reusable. Never extend its lifetime on quota probes.
+      const key = modelKey(models());
+      const identity = fingerprint(grant);
+      const now = Date.now();
+      const cached = catalogs.get(tag);
+      const hit = cached && cached.fingerprint === identity && cached.modelKey === key
+        && cached.at <= now && now < cached.at + CATALOG_TTL;
       let catalog;
-      try { catalog = await queryCatalog(grant); }
-      catch { emit({ type: "error", phase: "catalog", category: "catalog-query", account }); }
+      if (hit) catalog = cached.catalog;
+      else {
+        catalogs.delete(tag);
+        try { catalog = await queryCatalog(grant); }
+        catch { emit({ type: "error", phase: "catalog", category: "catalog-query", account }); }
+      }
       assertOn(state);
       if (version !== manualVersions.get(tag)) continue;
-      if (!Array.isArray(catalog) || !models()?.every((model) => catalog.includes(model))) {
+      const selected = models();
+      if (!Array.isArray(catalog) || !selected?.length || modelKey(selected) !== key || !selected.every((model) => catalog.includes(model))) {
+        catalogs.delete(tag);
         if (standby?.tag === tag) standby = null;
         if (!networkFailure(catalog)) {
           schedule.defer(tag);
@@ -529,12 +549,17 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       assertOn(state);
       if (!latest.some((e) => e.account.active && matches(e, source))) fail(NOT_ENROLLED);
       const target = latest.find((e) => !e.account.active && matches(e, member));
+      const at = hit ? cached.at : now;
       const hot = { ...member, source, revision: state.revision, quota: observed, catalog: [...catalog],
-        fingerprint: fingerprint(grant), checkedAt, validUntil: checkedAt + VALIDITY };
-      if (!target || version !== manualVersions.get(tag) || !validTarget(hot, target.payload)) continue;
+        modelKey: key, fingerprint: identity, checkedAt, validUntil: Math.min(checkedAt + VALIDITY, at + CATALOG_TTL) };
+      if (!target || version !== manualVersions.get(tag) || !validTarget(hot, target.payload)) {
+        catalogs.delete(tag);
+        continue;
+      }
+      if (!hit) catalogs.set(tag, { at, catalog: hot.catalog, fingerprint: identity, modelKey: key });
       failures.delete(tag);
       standby = hot;
-      nextCheck = checkedAt + KEEPALIVE;
+      nextCheck = Math.min(checkedAt + KEEPALIVE, hot.validUntil);
       note = null;
       return "ready";
     }
@@ -748,7 +773,11 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (!matches(current, source) || !sameGrant(current.payload, active.payload)) return false;
       hot = currentStandby(state, current, latest);
     }
-    if (!hot || !job.live() || !job.covers(hot.catalog)) return false;
+    if (!hot || !job.live()) return false;
+    if (!job.covers(hot.catalog)) {
+      catalogs.delete(hot.tag);
+      return false;
+    }
     job.catalog = hot.catalog;
     const target = latest.find((entry) => matches(entry, hot));
     return commit(state, active, source, hot, target, job);
@@ -772,5 +801,14 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   }
 
   return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover,
+    renewalGuard(entries) {
+      const state = snapshot();
+      const active = entries.find(e => e.account.active);
+      if (!state?.roster.some(m => matches(active, m))) return null;
+      return {
+        backups: entries.filter(e => !e.account.active && e.account.switchable && state.roster.some(m => matches(e, m))),
+        beforeRefresh: () => assertOn(state),
+      };
+    },
     stop: () => { disposed = true; invalidateSchedule(); } };
 }

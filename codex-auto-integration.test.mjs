@@ -64,7 +64,7 @@ test('fixed five-minute checks only verify one standby; no active or whole-pool 
   assert.deepEqual(h.calls, ['quota:b', 'models:b']);
   h.advance(30_000);
   await Promise.all([h.auto.tick(), h.auto.tick()]);
-  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'models:b']);
+  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b']);
   assert.equal(h.hot(), 'openai-codex:b');
   assert.equal(h.store.read().lastSwitch, null);
 });
@@ -81,7 +81,7 @@ test('a high-scoring standby cools on observation and must requalify after reset
   h.calls.length = 0;
   await h.auto.tick();
   h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c']);
   h.advance(5 * minute); h.replies.b = quota(79, 0); await h.auto.tick();
   assert.ok(!h.calls.includes('quota:b'));
   h.advance(3 * minute); await h.auto.tick();
@@ -205,9 +205,9 @@ test('fallback Pro Lite stays active until exhaustion; no forced return on a Plu
   const h = await setup(t, ['prolite', 'prolite', 'plus']);
   await h.auto.tick();
   h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c']);
   assert.ok(await h.recover());
-  assert.equal(h.calls[4], 'commit:c');
+  assert.equal(h.calls[3], 'commit:c');
 });
 
 test('local score ties never preempt; a failed challenger revalidates the incumbent', async (t) => {
@@ -217,10 +217,10 @@ test('local score ties never preempt; a failed challenger revalidates the incumb
   assert.equal(h.hot(), 'openai-codex:c');
   h.cache('b', h.replies.c);
   h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c', 'models:c']);
+  assert.deepEqual(h.calls, ['quota:c', 'models:c', 'quota:c']);
   h.cache('b', quota(10, 0)); h.replies.b = quota(10, 90);
   h.advance(5 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls.slice(-3), ['quota:b', 'quota:c', 'models:c']);
+  assert.deepEqual(h.calls.slice(-2), ['quota:b', 'quota:c']);
   assert.equal(h.hot(), 'openai-codex:c');
 });
 
@@ -233,7 +233,7 @@ test('a reset is only a chance to verify; a failed catalog cannot displace the i
   h.advance(5 * minute); await h.auto.tick();
   h.advance(3 * minute); await h.auto.tick();
   h.advance(2 * minute); await h.auto.tick();
-  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'models:b', 'quota:c', 'quota:c', 'models:c', 'quota:b', 'models:b']);
+  assert.deepEqual(h.calls, ['quota:b', 'models:b', 'quota:b', 'quota:c', 'quota:c', 'models:c', 'quota:b']);
   assert.equal(h.hot(), 'openai-codex:b');
 });
 

@@ -191,7 +191,7 @@ for (const phase of ['quota', 'catalog']) {
     // Expire the warm result without running the periodic check. Recovery now
     // qualifies b live, and its old roster revision must not survive removal.
     const realNow = Date.now;
-    Date.now = () => realNow() + 7 * 60_000;
+    Date.now = () => realNow() + (phase === 'catalog' ? 61 : 7) * 60_000;
     t.after(() => { Date.now = realNow; });
     blocked = true;
     const switching = x.exhaust();

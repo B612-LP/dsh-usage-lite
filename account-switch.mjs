@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync, readFileSync, writeFileSync, renameSync, unlinkSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { accessExpired, accountTag, canModifyCodex, CODEX_KEY, CodexRenewalError, oauthPayload, rotateGrant, tokenAccountId } from "./codex-renewal.mjs";
+import { accessExpired, sameGrant, accountTag, canModifyCodex, CODEX_KEY, CodexRenewalError, oauthPayload, rotateGrant, tokenAccountId } from "./codex-renewal.mjs";
 
 const KEY = `  ${CODEX_KEY}:`;
 const flights = new Set();
@@ -144,8 +144,17 @@ function snapshotBlock(payload) {
 }
 
 /** Preflight never installs a target until its authenticated quota request succeeds. */
-export async function switchCodexAccount({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
-  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit, preparedQuota }) {
+export async function switchCodexAccount(options) { return transact(options); }
+
+// Separate entry point: only a trusted caller can select snapshot maintenance.
+export async function renewBackup(options, expected) {
+  if (!expected?.accountId || !options.expectedActiveAccountTag || !options.expectedTargetAccountTag
+      || typeof options.beforeRefresh !== 'function') fail('缺少备用账号续期条件', 409);
+  return transact(options, expected);
+}
+
+async function transact({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
+  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit, preparedQuota }, renewalOnly) {
   if (!canModifyCodex(credentials)) fail("当前环境不支持安全切换 Codex 账号", 503);
   if (flights.has(dshHome)) fail("已有账号切换正在进行，请稍候", 409);
   flights.add(dshHome);
@@ -189,6 +198,12 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
         return undefined;
       });
     };
+    if (renewalOnly) {
+      if (!sameGrant(fields, renewalOnly) || fields.accountId === active?.payload?.accountId
+          || !accessExpired(fields, Date.now() + 86_400_000)) fail('备用凭据已变化或无需续期', 409);
+      await refresh();
+      return { expires: fields.expires };
+    }
     // Only the controller supplies this in-process capability. Never pair a
     // prepared result with a refresh, or allow it to bypass commit-time checks.
     if (preparedQuota !== undefined && (typeof preparedQuota !== "function" || allowRefresh !== false
@@ -233,7 +248,7 @@ export async function switchCodexAccount({ dshHome, id, expectedActiveId, expect
     if (oauthPayload(stored)?.accountId !== accountId) fail("无法确认账号已切换，请刷新核对", 409);
     return { id: target.id, accountId, quota, message: "已切换全局 Codex 账号，无需重启 DSH" };
   } catch (error) {
-    if (error instanceof AccountSwitchError) throw error;
+    if (error instanceof AccountSwitchError || (renewalOnly && error instanceof CodexRenewalError)) throw error;
     if (error instanceof CodexRenewalError) fail(error.kind === "rejected" ? "目标账号登录已过期且无法续期，请重新登录" : "目标账号续期结果未确认，未重发旧令牌", 502);
     throw new AccountSwitchError("账号切换失败，请检查本地凭据或网络后重试", 500);
   } finally { flights.delete(dshHome); }

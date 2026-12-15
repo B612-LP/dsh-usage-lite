@@ -101,6 +101,40 @@ async function accounts(t) {
   return { f, grants, quota, models, open, intercept: (fn) => { intercept = fn; } };
 }
 
+test('maintenance renews only enrolled non-current grants within 24h, under lock, without activation', async t => {
+  const { f, open, grants } = await accounts(t);
+  const h = open({ renewalEnabled: true, refreshTokens: async token => {
+    assert.equal(f.store.locked, true);
+    assert.equal(token, grants.b.refresh);
+    return grants.b;
+  } });
+  await enable(h, ['alpha', 'beta', 'backup']);
+  const before = await f.live();
+  await f.snapshot('omitted', grant('omitted', { expires: 1 }));
+  await f.snapshot('beta', { ...grants.b, expires: Date.now() + 25 * 3600000 });
+  await h.tick();
+  assert.equal(h.refreshes.length, 0);
+  await h.tick({ advance: 3600000 });
+  await h.tick();
+  assert.equal(h.refreshes.length, 1);
+  assert.equal(Number(codexRecord(await f.saved('beta')).fields.expires), grants.b.expires);
+  assert.equal(await f.live(), before);
+  assert.equal(f.store.writes, 0);
+});
+
+test('ambiguous expired backup rotation is not retried and prompts the owner', async t => {
+  const { f, open, grants } = await accounts(t);
+  const h = open({ renewalEnabled: true, refreshTokens: async () => { throw Error('private-upstream'); } });
+  await enable(h, ['alpha', 'beta']);
+  await f.snapshot('beta', { ...grants.b, expires: 1 });
+  await h.tick(); await h.tick();
+  assert.equal(h.refreshes.length, 1);
+  assert.match((await h.get()).autoSwitch.status, /续期未完成.*beta/);
+  await f.snapshot('beta', grants.b);
+  assert.doesNotMatch((await h.get()).autoSwitch.status, /续期未完成/);
+  assert.equal(f.store.writes, 0);
+});
+
 test("reserve is a read-only, identity-bound view of enrolled non-current Plus quotas", async (t) => {
   const { f, open, grants, quota } = await accounts(t);
   const h = open();
@@ -222,6 +256,10 @@ test("five-minute maintenance validates one standby, never the active or sleepin
   assert.equal(first.id, ids.beta, "a Plus target wins over an earlier Pro Lite");
   assert.equal(first.checkedAt, Date.now());
   assert.equal(first.validUntil, Date.now() + 6 * 60_000);
+  assert.deepEqual(catalogAccounts(h), ["b"]);
+  const catalogRequest = h.requests.find(({ url }) => url.startsWith(modelsUrl));
+  assert.equal(catalogRequest.url, `${modelsUrl}0.210.0`);
+  assert.ok(catalogRequest.headers.includes("User-Agent: codex_cli_rs/0.210.0"));
   h.requests.length = 0;
   quota.a = plus(100, 14, { allowed: false, limit_reached: true });
   quota.b = plus(79.99, 99.99);
@@ -229,10 +267,7 @@ test("five-minute maintenance validates one standby, never the active or sleepin
   assert.deepEqual(h.requests, []);
   await h.tick({ advance: 1 });
   assert.deepEqual(quotaAccounts(h), ["b"]);
-  assert.deepEqual(catalogAccounts(h), ["b"]);
-  const catalogRequest = h.requests.find(({ url }) => url.startsWith(modelsUrl));
-  assert.equal(catalogRequest.url, `${modelsUrl}0.210.0`);
-  assert.ok(catalogRequest.headers.includes("User-Agent: codex_cli_rs/0.210.0"));
+  assert.deepEqual(catalogAccounts(h), []);
   const maintained = await h.get();
   assert.equal(maintained.autoSwitch.standby.checkedAt, Date.now());
   assert.equal(activeId(maintained), ids.alpha);
@@ -281,7 +316,7 @@ for (const scenario of ["promotion", "recovery", "tie"]) {
       h.requests.length = 0;
       await h.tick();
       assert.deepEqual(quotaAccounts(h), ["b"]);
-      assert.deepEqual(catalogAccounts(h), ["b"]);
+      assert.deepEqual(catalogAccounts(h), []);
       const standby = (await h.get()).autoSwitch.standby;
       assert.equal(standby.id, ids.beta);
       assert.equal(standby.checkedAt, Date.now());
@@ -324,7 +359,7 @@ test("a standby older than six minutes must be requalified before recovery", asy
   h.requests.length = 0;
   f.store.beforeSave = () => {
     assert.deepEqual(quotaAccounts(h), ["b"]);
-    assert.deepEqual(catalogAccounts(h), ["b"]);
+    assert.deepEqual(catalogAccounts(h), []);
   };
   assert.equal(await h.exhaust("a"), true);
   assert.equal(f.store.writes, 1);
@@ -426,6 +461,39 @@ test("an enrolled inactive grant that expires is neither queried nor renewed aut
   assert.equal(activeId(await h.get()), ids.alpha);
 });
 
+test("standby polls quota but does not slide the one-hour catalog TTL", async (t) => {
+  const { open } = await accounts(t);
+  const h = open();
+  await enable(h, ["alpha", "beta"]);
+  h.requests.length = 0;
+  for (let i = 0; i < 11; i++) await h.tick();
+  assert.deepEqual(quotaAccounts(h), Array(11).fill("b"));
+  assert.deepEqual(catalogAccounts(h), []);
+  await h.tick();
+  assert.deepEqual(catalogAccounts(h), ["b"]);
+});
+
+test("catalog is bound to the grant and selected model set and discarded on quota errors", async (t) => {
+  const { open, grants, f, models, quota } = await accounts(t);
+  let selected = model;
+  models.b = catalog(model, "another");
+  const h = open({ agentDefaultModel: { currentSelection: () => ({ provider: "openai-codex", model: selected }) } });
+  await enable(h, ["alpha", "beta"]);
+  h.requests.length = 0;
+  selected = "another";
+  await h.tick();
+  assert.deepEqual(catalogAccounts(h), ["b"]);
+  grants.b = { ...grants.b, refresh: "FAKE-ROTATED" };
+  await f.snapshot("beta", grants.b);
+  await h.tick();
+  assert.deepEqual(catalogAccounts(h), ["b", "b"]);
+  quota.b = json({}, 503);
+  await h.tick();
+  quota.b = plus(12);
+  await h.tick();
+  assert.deepEqual(catalogAccounts(h), ["b", "b", "b"]);
+});
+
 test("a target must list the selected Codex model in its fresh, account-scoped catalog", async (t) => {
   const { f, models, open } = await accounts(t);
   const h = open();
@@ -433,7 +501,7 @@ test("a target must list the selected Codex model in its fresh, account-scoped c
   await enable(h, ["alpha", "beta"]);
   models.b = catalog("different-model");
   h.requests.length = 0;
-  await h.tick();
+  await h.tick({ advance: 60 * 60_000 });
   assert.ok(catalogAccounts(h).includes("b"));
   assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.writes, 0);
@@ -458,7 +526,7 @@ test("candidate compatibility covers attached Codex model selections, not only t
   await enable(h, ["alpha", "beta"]);
   models.b = catalog(model);
   h.requests.length = 0;
-  await h.tick();
+  await h.tick({ advance: 60 * 60_000 });
   assert.ok(catalogAccounts(h).includes("b"));
   assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.writes, 0);
@@ -857,7 +925,7 @@ test("a Codex model selected during the catalog check blocks committing the olde
   intercept(async (url, account) => {
     if (url.startsWith(modelsUrl) && account === "b") { checking.resolve(); await release.promise; }
   });
-  h.advance(7 * 60_000); // recovery must preflight the stale target
+  h.advance(60 * 60_000); // recovery must preflight the expired catalog
   const recovery = h.exhaust("a");
   try {
     assert.equal(await Promise.race([checking.promise.then(() => true), recovery.then(() => false)]), true);
@@ -883,7 +951,7 @@ test("disabling while a target is being checked prevents a late automatic commit
   intercept(async (url, account) => {
     if (url.startsWith(modelsUrl) && account === "b") { checking.resolve(); await release.promise; }
   });
-  h.advance(7 * 60_000); // recovery must preflight the stale target
+  h.advance(60 * 60_000); // recovery must preflight the expired catalog
   const recovery = h.exhaust("a");
   try {
     assert.equal(await Promise.race([checking.promise.then(() => true), recovery.then(() => false)]), true);
@@ -914,7 +982,7 @@ test("overlapping timer ticks do not start a second check or overwrite an extern
     second = Promise.resolve(h.tick({ advance: 0 }));
   } finally { release.resolve(); await Promise.all([first, second]); }
   assert.deepEqual(quotaAccounts(h), ["b"]);
-  assert.deepEqual(catalogAccounts(h), ["b"]);
+  assert.deepEqual(catalogAccounts(h), []);
   f.store.beforeModify = () => f.current(grants.omitted);
   assert.equal(await h.exhaust("a"), false);
   assert.equal(f.store.calls, 2, "enable plus one live-identity check inside the credential lock");
