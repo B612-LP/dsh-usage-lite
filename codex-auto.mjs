@@ -3,7 +3,7 @@ import { AccountSwitchError } from "./account-switch.mjs";
 import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking, codexAutoQuotaValid,
   coolingUntil, coolingWindow, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
-import { createCodexAutoSchedule, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
+import { createCodexAutoSchedule, networkFailure, transientFailure, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload, sameGrant } from "./codex-renewal.mjs";
 
 const fail = (text, status = 409) => { throw new AccountSwitchError(text, status); };
@@ -101,7 +101,7 @@ export function codexModelsForHost(ctx) {
 // Diagnostic objects contain only allowlisted values; neither account labels nor
 // raw provider responses/errors are sent to the callback. Account pseudonyms are
 // the first 12 hex digits of the existing account identity hash.
-export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
+export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, onNetworkUnavailable, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
   const store = createCodexAutoStore(statePath);
   const viewKey = randomBytes(32);
   const accountRef = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag) ? tag.slice(0, 12) : undefined;
@@ -202,12 +202,16 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       lastSwitch: state.lastSwitch };
   }
 
-  async function fresh(entry, phase) {
-    const order = nextObservation();
+  async function fresh(entry, phase, order = nextObservation()) {
     const version = manualVersions.get(tagOf(entry));
     const epoch = generation;
     try {
-      const quota = await queryQuota(entry.payload, entry.account);
+      let quota;
+      try { quota = await queryQuota(entry.payload, entry.account); }
+      catch {
+        if (phase) emit({ type: "error", phase, category: "quota-query", account: accountRef(tagOf(entry)) });
+        quota = { status: 'error', errorKind: 'network', error: '网络请求失败，请稍后重试' };
+      }
       schedule.recordThrottle(tagOf(entry), quota);
       if (epoch !== generation || version !== manualVersions.get(tagOf(entry))) return null;
       observeQuota(entry, quota, order);
@@ -436,10 +440,15 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const sample = samples.get(tag);
       const reused = sample && sample.fingerprint === fingerprint(entry.payload)
         && now >= sample.checkedAt && now - sample.checkedAt < KEEPALIVE ? sample : null;
+      const cached = cards.find((p) => p.id === id && p.accountTag === tag);
+      if (!reused && cached?.authBlocked) continue;
+      // A stale snapshot may order probes, never populate reused or hot.
+      const history = cached?.status === 'stale' && ['network', 'timeout', 'server', 'blocked', 'rate_limit'].includes(cached.failureKind)
+        ? cached.lastGood : cached;
       const card = reused ? { ...reused.quota, accountTag: tag, lastSuccessAt: reused.checkedAt }
-        : cards.find((p) => p.id === id && p.accountTag === tag && p.plan === plan && p.lastSuccessAt <= now);
+        : history?.plan === plan && history.lastSuccessAt <= now ? history : null;
       if (card) {
-        const refreshAt = cooldownRefreshAt(card, member);
+        const refreshAt = cooldownRefreshAt(reused ? card : cached, member);
         // This account is handled by the dedicated cooldown refresh, not by
         // standby ranking (including while the refresh is in flight or retrying).
         if (refreshAt) continue;
@@ -472,6 +481,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const list = candidates(state, entries, source, old, samples, Date.now());
     const incumbent = list.find((candidate) => candidate.member.tag === old?.tag);
     if (!incumbent) standby = null;
+    let offlineTag;
     for (const { entry, member, reused } of list) {
       assertOn(state);
       const { tag, plan } = member;
@@ -479,15 +489,23 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const grant = { ...entry.payload };
       const checkedAt = reused?.checkedAt ?? Date.now();
       const version = manualVersions.get(tag);
-      const quota = reused?.quota ?? await fresh(entry, "candidate");
+      const order = reused ? null : nextObservation();
+      const quota = reused?.quota ?? await fresh(entry, "candidate", order);
       assertOn(state);
       if (version !== manualVersions.get(tag)) continue;
+      const offline = networkFailure(quota);
+      const stop = offline && offlineTag && offlineTag !== tag;
+      offlineTag = offline ? tag : null;
       schedule.record(tag, quota);
       if (!codexAutoTargetEligible(quota, plan)) {
         if (standby?.tag === tag) standby = null;
-        if (!coolingUntil(quota, checkedAt)) failures.set(tag, checkedAt);
+        if (!transientFailure(quota) && !coolingUntil(quota, checkedAt)) failures.set(tag, checkedAt);
         if (quota?.status === "ok" && quota.plan !== plan) schedule.defer(tag);
         emit({ type: "candidate-excluded", account, reason: quotaReason(quota, plan) });
+        if (stop) {
+          onNetworkUnavailable?.(order);
+          break;
+        }
         continue;
       }
       const observed = { ...quota, lastSuccessAt: checkedAt };
@@ -500,8 +518,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (version !== manualVersions.get(tag)) continue;
       if (!Array.isArray(catalog) || !models()?.every((model) => catalog.includes(model))) {
         if (standby?.tag === tag) standby = null;
-        schedule.defer(tag);
-        failures.set(tag, checkedAt);
+        if (!networkFailure(catalog)) {
+          schedule.defer(tag);
+          failures.set(tag, checkedAt);
+        }
         emit({ type: "candidate-excluded", account, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
         continue;
       }
@@ -532,7 +552,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const card = cards.find((item) => item.id === member.id);
       const at = cooldownRefreshAt(card, member);
       const entry = entries.find((item) => matches(item, member));
-      if (!at || at > now || !entry || !entry.payload.access || accessExpired(entry.payload, now)
+      if (card?.authBlocked || !at || at > now || !entry || !entry.payload.access || accessExpired(entry.payload, now)
           || schedule.throttled(member.tag, now)) return;
       const key = `${at}`;
       const retry = cooldownRetries.get(member.tag);
@@ -542,7 +562,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const order = nextObservation();
       let quota;
       try { quota = await queryQuota(entry.payload, entry.account); }
-      catch { quota = { status: 'error' }; }
+      catch { quota = { status: 'error', errorKind: 'network', error: '网络请求失败，请稍后重试' }; }
       schedule.recordThrottle(member.tag, quota);
       if (quota?.unauthorized || quota?.errorKind === 'auth') {
         cooldownRetries.set(member.tag, { key, next: Date.now() + 30 * 60_000 });

@@ -213,6 +213,14 @@ window.__ModuleLoader__.load({
 			.ul-quota [data-level=high] i { background: var(--dsw-alias-state-warn-primary); }
 			.ul-quota [data-level=full] i { background: var(--dsw-alias-state-error-primary); }
 			.ul-quota .uq-caption { color: var(--muted); font-size: 11px; }
+			.ul-quota .uq-network {
+				margin-bottom: 10px; padding: 6px 9px; border-radius: 6px;
+				background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent);
+				border-inline-start: 3px solid var(--dsw-alias-state-warn-primary);
+			}
+			.ul-quota [data-cached=true] :is(.ur-value, .uq-data) { color: var(--muted); }
+			.ul-quota [data-cached=true] .uq-track i { background: var(--muted); }
+			.ul-quota .ur-name small { flex: none; color: var(--muted); font-weight: 400; }
 			@container (max-width: 405px) {
 				.ul-quota .uq-pair { grid-template-columns: minmax(0, 1fr); }
 				.ul-quota .uq-tools { margin-left: 0; }
@@ -458,6 +466,11 @@ window.__ModuleLoader__.load({
 			const windows = p.windows ?? [];
 			const stale = p.status === "stale";
 			const codex = p.providerId === "openai-codex";
+			const transient = codex && ["network", "timeout", "server", "rate_limit"].includes(p.failureKind);
+			const lastSuccess = p.lastSuccessAt ?? p.staleAt;
+			const failedAt = codex && Number.isFinite(p.lastFailureAt) ? `最近失败于 ${new Date(p.lastFailureAt).toLocaleString("zh-CN", { hour12: false })} · ` : "";
+			const failure = p.error || ({ network: "网络请求失败", timeout: "请求超时", server: "服务暂不可用",
+				rate_limit: "请求受限", blocked: "访问受阻", auth: "登录认证失败" })[p.failureKind] || "查询失败。";
 			const name = codex ? accountName(account) : p.label ?? p.id;
 			const plan = ({ plus: "Plus", prolite: "Pro Lite", pro: "Pro" })[p.plan] ?? p.plan;
 			const action = (label, handler, blocked, busy, refresh = false) => handler ? e("button", {
@@ -477,19 +490,18 @@ window.__ModuleLoader__.load({
 					e("span", null, account.active ? "当前" : "账号"), e("div", null, name)) : null,
 				switchError ? e("div", { role: "alert", style: { ...css.error, marginTop: 6, overflowWrap: "anywhere" } },
 					`切换到 ${accountName(account)}：${switchError}`) : null,
-				stale ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "额度信息未能更新，仍显示上次查询的结果。") : null,
-				stale && Number.isFinite(p.staleAt) ? e("div", { style: { ...css.muted, marginTop: 6 } },
-					`上次成功于 ${new Date(p.staleAt).toLocaleString("zh-CN", { hour12: false })}`) : null,
+				stale || p.status === "error" ? e("div", { style: { ...(transient ? css.muted : css.error), marginTop: 6 } }, `${failedAt}${failure}`) : null,
+				stale && Number.isFinite(lastSuccess) ? e("div", { style: { ...css.muted, marginTop: 6 } },
+					`上次成功于 ${new Date(lastSuccess).toLocaleString("zh-CN", { hour12: false })} · 缓存数据`) : null,
 				p.status === "ok" || stale
 					? [
-						windows.length ? e("div", { className: "uq-pair", key: "windows" }, windows.map((w, i) => e(QuotaWindow, { key: `${p.id}\u0000${i}`, w }))) : null,
+						windows.length ? e("div", { className: "uq-pair", key: "windows", "data-cached": codex && stale }, windows.map((w, i) => e(QuotaWindow, { key: `${p.id}\u0000${i}`, w }))) : null,
 						p.note ? e("div", { style: { ...css.muted, marginTop: 6 } }, p.note) : null,
 						p.status === "ok" && windows.length === 0 && !p.note ? e("div", { style: { ...css.muted, marginTop: 6 } }, "接口没有返回窗口额度。") : null,
 					]
 					: null,
 				p.status === "pending" ? e("div", { style: { ...css.muted, marginTop: 6 } }, "尚未查询。") : null,
 				p.status === "unconfigured" ? e("div", { style: { ...css.muted, marginTop: 6 } }, p.error ?? "未找到该 provider 的凭据。") : null,
-				p.status === "error" ? e("div", { style: { ...css.error, marginTop: 6 } }, p.error ?? "查询失败。") : null,
 				codex ? e("div", { className: "uq-head", style: { marginTop: 10 } },
 					e("details", { className: "uq-extra" },
 						e("summary", null, onRenew ? "权益与续期" : "订阅权益"),
@@ -539,9 +551,14 @@ window.__ModuleLoader__.load({
 			return `${reason}${until}，重新校验前不参与自动接力。`;
 		}
 
+		function hasCachedQuota(p) {
+			const at = p.lastSuccessAt ?? p.staleAt;
+			return p.status === "stale" && Number.isFinite(at) && at > 0;
+		}
+
 		function reserveWindow(p, seconds) {
 			const used = p.windows?.find((w) => w?.windowSeconds === seconds)?.usedPercent;
-			if (p.status !== "ok" || !Number.isFinite(used) || used < 0 || used > 100) return "—";
+			if ((p.status !== "ok" && !hasCachedQuota(p)) || !Number.isFinite(used) || used < 0 || used > 100) return "—";
 			const pct = `${used}%`;
 			return e("span", { className: "ur-value" }, e("i", { "aria-hidden": true, style: { "--pct": pct } }), e("span", null, pct));
 		}
@@ -588,12 +605,12 @@ window.__ModuleLoader__.load({
 						const reason = reserveReason(row);
 						const open = p.id === detailId;
 						return [
-							e("tr", { key: p.id, className: open ? "ur-row ur-open" : "ur-row", "data-status": status },
+							e("tr", { key: p.id, className: open ? "ur-row ur-open" : "ur-row", "data-status": status, "data-cached": hasCachedQuota(p) },
 								e("td", null, e("button", {
 									type: "button", className: "ur-name", disabled, title: reason ?? `${accountName(p.account)} · 额度缓存：${cacheTime(p.lastSuccessAt ?? p.staleAt)}`,
 									"aria-expanded": open, "aria-label": `${accountName(p.account)} 额度详情`,
 									onClick: () => setDetailId(open ? null : p.id),
-								}, e("span", null, name))),
+								}, e("span", null, name), hasCachedQuota(p) ? e("small", null, "缓存") : null)),
 								e("td", null, reserveWindow(p, 18000)), e("td", null, reserveWindow(p, 604800)),
 								e("td", { className: "ur-status" }, reserveLabels[status])),
 							open ? e("tr", { key: `detail:${p.id}` }, e("td", { colSpan: 4, className: "ur-detail-cell" },
@@ -1102,6 +1119,7 @@ window.__ModuleLoader__.load({
 					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
 				e("div", { style: css.quotaGrid },
 					auto || codexCards.length ? e("div", { className: "ul-quota", style: css.providerCard },
+						state.data?.networkUnavailable === true ? e("div", { className: "uq-network", role: "status" }, "网络暂不可用，额度显示上次成功记录。") : null,
 						e(CodexAccountGroup, { cards: codexCards, rows, switching: state.switching, switchError: state.error,
 							switchErrorTarget: state.switchErrorTarget, disabled: writing, canSwitch, auto, renderCard,
 							queryAll: () => query("openai-codex", { id: "codex-all", scope: "quota" }),

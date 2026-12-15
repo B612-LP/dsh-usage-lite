@@ -567,8 +567,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const { status, text, timedOut, errorKind, retryAfterMs } = await quotaRequest("https://chatgpt.com/backend-api/wham/usage", {
       proxy: codexProxy(), headers: codexAuthHeaders({ access, accountId }), ...(strictIdentity ? { responseMetadata: true } : {}),
     });
-    const failure = { errorKind: ["rate_limit", "auth", "server", "http", "timeout", "network"].includes(errorKind)
-      ? errorKind : status === 429 ? "rate_limit" : status === 401 || status === 403 ? "auth"
+    const failure = { errorKind: status === 403 ? "blocked" : ["rate_limit", "auth", "server", "http", "timeout", "network"].includes(errorKind)
+      ? errorKind : status === 429 ? "rate_limit" : status === 401 ? "auth"
         : status >= 500 ? "server" : status ? "http" : timedOut ? "timeout" : "network",
       ...(status === 429 && Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? { retryAfterMs } : {}) };
     if (!status) return { ...base, ...failure, status: "error", error: networkError(timedOut) };
@@ -637,6 +637,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const url = `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CATALOG_CLIENT_VERSION}`;
     try {
       const { status, text } = await quotaRequest(url, { proxy: codexProxy(), headers: codexAuthHeaders(payload, CODEX_CATALOG_CLIENT_VERSION) });
+      if (!status) return { errorKind: "network" };
       if (status !== 200) return null;
       const json = JSON.parse(text);
       if (!Array.isArray(json?.models)) return null;
@@ -840,7 +841,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         ...(dueOnOpen(source, cached) ? { refreshOnOpen: true } : {}),
         ...(identity.providerId === "openai-codex" ? { accountTag: tag, subscription: cached.subscription ?? subscriptionBase() } : {}) };
     });
-    return { version: QUOTA_VERSION, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: renewable,
+    return { version: QUOTA_VERSION, networkUnavailable: snapshot.networkUnavailable === true, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: renewable,
       autoSwitch: auto.view(accounts, providers), activeAccountTag: activeTagOf(activeOf(accounts)), providers };
   }
 
@@ -871,10 +872,38 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     } finally { await unlink(tmp).catch(() => {}); }
   }
 
+  // Ranking hints only. Never reconstruct an authorization from a failed read.
+  function rankingSnapshot({ plan, allowed, limitReached, complete, windows, lastSuccessAt }) {
+    return { status: "ok", plan, allowed, limitReached, complete, windows, lastSuccessAt };
+  }
+
+  function upgradeQuota(card) {
+    if (!card.id.startsWith("openai-codex:") || card.failureKind || card.status !== "stale") return card;
+    if (typeof card.error === "string" && card.error.includes("登录凭据已过期")) {
+      return { ...card, failureKind: "auth", authBlocked: true };
+    }
+    const failureKind = card.error === networkError(false) ? "network" : card.error === networkError(true) ? "timeout" : null;
+    if (!failureKind) return card;
+    // Old stale cards dropped flags. Infer only an ordering hint for unambiguous
+    // Plus windows; the outer card remains stale and cannot authorize a switch.
+    const migrated = { ...card, failureKind };
+    if (card.plan === "plus" && card.accountTag && Number.isSafeInteger(card.lastSuccessAt)
+        && card.lastSuccessAt > 0 && card.lastSuccessAt <= Date.now()
+        && Array.isArray(card.windows) && card.windows.length === 2
+        && [18000, 604800].every((seconds) => card.windows.some((w) => w?.windowSeconds === seconds
+          && Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent < 100))
+        && !String(card.note).includes("已达窗口上限")) {
+      migrated.lastGood = rankingSnapshot({ ...card, complete: true, allowed: true, limitReached: false });
+    }
+    return migrated;
+  }
+
   async function loadQuotas() {
     try {
       const raw = JSON.parse(await readFile(quotaFile, "utf8"));
-      if (raw?.version === QUOTA_VERSION && Array.isArray(raw.providers) && raw.providers.every((p) => typeof p?.id === "string")) quotaSnapshot = raw;
+      if (raw?.version === QUOTA_VERSION && Array.isArray(raw.providers) && raw.providers.every((p) => typeof p?.id === "string")) {
+        quotaSnapshot = { ...raw, providers: raw.providers.map(upgradeQuota) };
+      }
     } catch (error) {
       if (error?.code !== "ENOENT") log("warn", "quota snapshot unreadable, ignoring");
     }
@@ -905,6 +934,15 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     return failedQuota(result.unauthorized || result.expired ? "额度补查失败，请稍后再查或到设置 → 模型重新登录" : result.error);
   }
 
+  // Use request order, not completion order: a slow failed batch must not
+  // reinstate an outage after a newer successful read (or vice versa).
+  let networkOrder = 0;
+  function networkStatus(order, unavailable) {
+    if (quotasClosed || !Number.isSafeInteger(order) || order <= networkOrder) return;
+    networkOrder = order;
+    quotaSnapshot = { ...(quotaSnapshot ?? emptyQuotaSnapshot()), networkUnavailable: unavailable };
+  }
+
   // Quota and subscription are independent observations. Always merge into the
   // latest card for this identity, not the snapshot from before the network call.
   function updateCard(identity, { quota, subscription, order = nextObservation(), manual = false }) {
@@ -914,6 +952,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const scope = subscription ? "subscription" : "quota";
     if (previous && (previous.tag === tag ? previous[scope] : previous.latest) > order) return;
     const now = Date.now();
+    const codex = id.startsWith("openai-codex:");
+    const offline = quota?.errorKind === "network" || quota?.errorKind === "timeout";
+    const responded = quota?.status === "ok" || (!offline && quota?.errorKind && !quota.expired);
+    if (codex && responded) networkStatus(order, false);
     const snapshot = quotaSnapshot ?? emptyQuotaSnapshot();
     const cached = cachedQuota(snapshot, id, tag);
     let card;
@@ -930,7 +972,16 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       else if (cached?.lastSuccessAt) Object.assign(card, { status: "stale", plan: cached.plan,
         windows: cached.windows, note: cached.note, lastSuccessAt: cached.lastSuccessAt, staleAt: cached.lastSuccessAt,
         ...(cached.autoCooldownRetryAt != null ? { autoCooldownRetryAt: cached.autoCooldownRetryAt } : {}) });
-      if (id.startsWith("openai-codex:")) card.subscription = cached?.subscription ?? subscriptionBase();
+      if (codex) {
+        card.subscription = cached?.subscription ?? subscriptionBase();
+        if (safe.status !== "ok") {
+          card.lastFailureAt = now;
+          card.failureKind = errorKind ?? "unknown";
+          if (unauthorized || errorKind === "auth" || cached?.authBlocked) card.authBlocked = true;
+          if (cached?.status === "ok") card.lastGood = rankingSnapshot(cached);
+          else if (cached?.lastGood) card.lastGood = cached.lastGood;
+        }
+      }
     }
     const times = previous?.tag === tag ? previous : { tag };
     times[scope] = order;
@@ -939,6 +990,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     quotaSnapshot = { ...snapshot, ...(manual && quota ? { queriedAt: now } : {}),
       providers: [...snapshot.providers.filter((p) => p.id !== id), card] };
     if (manual && quota && tag) auto.observeManualQuota?.(tag, quota);
+    if (codex && quota && tag && (offline || responded)) return { order, tag, offline };
   }
 
   // Coalesce only equivalent requests: a slow all-Codex refresh must not lock
@@ -984,7 +1036,12 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       if (key) jobs.push(refreshCard(miniMaxIdentity, scope, () => queryMiniMaxQuota(key)));
       else if (selection) throw new AccountSwitchError("未配置 MiniMax 订阅", 409);
     }
-    await Promise.all(jobs);
+    const results = (await Promise.all(jobs)).filter(Boolean);
+    // Parallel reads have no meaningful completion sequence. A response from
+    // any Codex account in this batch rules out a shared outage for the batch.
+    if (results.every((r) => r.offline) && new Set(results.map((r) => r.tag)).size >= 2) {
+      networkStatus(Math.max(...results.map((r) => r.order)), true);
+    }
     await persistQuotas();
   }
 
@@ -1029,6 +1086,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     queryCatalog: queryCodexCatalog,
     cachedProviders: () => quotaSnapshot?.providers ?? [],
     nextObservation,
+    onNetworkUnavailable(order) {
+      networkStatus(order, true);
+      void persistQuotas();
+    },
     observeQuota: (entry, quota, order) => {
       updateCard(codexIdentity(entry), { quota, order });
       void persistQuotas();

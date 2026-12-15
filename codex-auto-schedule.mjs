@@ -5,6 +5,9 @@ import { codexAutoTargetEligible, coolingUntil } from './codex-auto-policy.mjs';
 export const KEEPALIVE = 5 * 60_000;
 export const VALIDITY = KEEPALIVE + 60_000;
 
+export const networkFailure = (result) => result?.errorKind === 'network' || result?.errorKind === 'timeout';
+export const transientFailure = (result) => networkFailure(result) || result?.errorKind === 'server';
+
 export function createCodexAutoSchedule() {
   const waits = new Map();
   const throttles = new Map();
@@ -29,6 +32,7 @@ export function createCodexAutoSchedule() {
     waits.set(tag, { start: now, until });
   }
   function record(tag, quota, now = Date.now()) {
+    if (transientFailure(quota)) return; // Neither add a penalty nor erase an existing cooldown.
     recordThrottle(tag, quota, now);
     if (codexAutoTargetEligible(quota, quota?.plan)) {
       waits.delete(tag);

@@ -296,7 +296,7 @@ for (const reason of ['source', 'model', 'signal', 'stop', 'quota', 'roster', 'a
 
 test('cold-start failure checks at most three candidates, then permits one emergency batch per minute', async (t) => {
   const h = await setup(t, Array(20).fill('plus'));
-  h.hooks.query = async () => ({ status: 'error', errorKind: 'timeout' });
+  h.hooks.query = async () => ({ status: 'error', errorKind: 'http' });
   await h.auto.tick();
   assert.deepEqual(h.calls, ['quota:b', 'quota:c', 'quota:d']);
   assert.equal(await h.recover(), false);

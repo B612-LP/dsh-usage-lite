@@ -921,3 +921,58 @@ test("overlapping timer ticks do not start a second check or overwrite an extern
   assert.equal(f.store.writes, 0);
   assert.equal((await f.store.read()).payload.accountId, "omitted");
 });
+
+test('shared outage stops after two, preserves ranking across rounds and recovers without manual refresh', async (t) => {
+  const { open, quota } = await accounts(t);
+  const h = open();
+  function scored(used) {
+    const body = JSON.parse(plus(0, used).text);
+    body.rate_limit.secondary_window.reset_at = Math.floor(Date.now() / 1000) + 86400;
+    return json(body);
+  }
+  quota.b = scored(1); quota.z = scored(25); quota.omitted = scored(50);
+  await enable(h, ['alpha', 'omitted', 'backup', 'beta']);
+  assert.equal((await h.get()).autoSwitch.standby.id, ids.beta);
+  quota.b = { status: 0, text: '', timedOut: true };
+  quota.z = { status: 0, text: '', timedOut: false };
+  for (let round = 0; round < 3; round++) {
+    h.requests.length = 0;
+    await h.tick();
+    assert.deepEqual(quotaAccounts(h), ['b', 'z']);
+    const view = await h.get();
+    assert.equal(view.networkUnavailable, true);
+    assert.equal(view.autoSwitch.standby, null);
+    assert.equal(activeId(view), ids.alpha);
+    assert.equal(view.providers.find(p => p.id === ids.beta).windows[1].usedPercent, 1);
+  }
+  quota.b = scored(2);
+  h.requests.length = 0;
+  await h.tick();
+  const view = await h.get();
+  assert.deepEqual(quotaAccounts(h), ['b']);
+  assert.equal(view.networkUnavailable, false);
+  assert.equal(view.autoSwitch.standby.id, ids.beta);
+  assert.equal(view.providers.find(p => p.id === ids.backup).status, 'stale');
+});
+
+test('one timeout falls through to a healthy backup; 401 requires successful revalidation', async t => {
+  const { open, quota } = await accounts(t);
+  const h = open();
+  await enable(h, ['alpha', 'beta', 'backup']);
+  const check = async (reply, expected) => {
+    quota.b = reply;
+    h.requests.length = 0;
+    await h.tick();
+    const view = await h.get();
+    assert.equal(view.networkUnavailable, false);
+    assert.deepEqual(quotaAccounts(h), expected);
+    assert.equal(view.autoSwitch.standby.id, expected.at(-1) === 'b' ? ids.beta : ids.backup);
+  };
+  await check({ status: 0, timedOut: true, text: '' }, ['b', 'z']);
+  await check(plus(5), ['b']);
+  await check(json({}, 401), ['b', 'z']);
+  h.advance(31 * 60000);
+  await check(plus(2), ['z']);
+  await h.get(true);
+  await check(plus(3), ['b']);
+});

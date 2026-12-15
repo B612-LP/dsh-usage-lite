@@ -57,3 +57,13 @@ test('Retry-After is per account, survives invalidation and cannot be shortened'
     assert.equal(s.throttled('a', now), false);
   }
 });
+
+test('offline observations do not create waits or overwrite known cooling', () => {
+  const s = createCodexAutoSchedule();
+  s.record('cool', quota(80), now);
+  for (const errorKind of ['timeout', 'network', 'server']) {
+    for (const tag of ['ready', 'cool']) s.record(tag, { status: 'error', errorKind }, now + minute);
+    assert.ok(s.due('ready', now + minute));
+    assert.equal(s.due('cool', now + 20 * minute), false);
+  }
+});
