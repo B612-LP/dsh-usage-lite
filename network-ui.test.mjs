@@ -40,8 +40,9 @@ test('one shared network notice, dated cached percentages including zero, and no
     assert.equal(notices.length, 1);
     assert.equal(notices[0].props.role, 'status');
     assert.match(text(notices), /网络暂不可用/);
-    for (const at of [stale.lastSuccessAt, stale.lastFailureAt]) assert.ok(text(tree).includes(new Date(at).toLocaleString('zh-CN', { hour12: false })));
-    assert.match(text(tree), /最近失败于.*网络请求失败.*上次成功于/);
+    assert.ok(text(tree).includes(new Date(stale.lastSuccessAt).toLocaleString('zh-CN', { hour12: false })));
+    assert.doesNotMatch(text(tree), /最近失败于|网络请求失败|请求超时/);
+    assert.match(text(tree), /上次成功于/);
     if (!expanded) continue;
     const rows = nodes(tree).filter(n => n.props?.['data-status']);
     assert.equal(rows[0].props['data-cached'], true);

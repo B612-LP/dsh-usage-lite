@@ -1092,6 +1092,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     queryCatalog: queryCodexCatalog,
     cachedProviders: () => quotaSnapshot?.providers ?? [],
     nextObservation,
+    isOffline: () => quotaSnapshot?.networkUnavailable === true,
     onNetworkUnavailable(order) {
       networkStatus(order, true);
       void persistQuotas();
@@ -1130,7 +1131,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   let nextRenewal = 0, maintaining = false;
   async function maintainBackups() {
     const now = Date.now();
-    if (maintaining || quotasClosed || switchingAccount || manualFlight || (nextRenewal > now && nextRenewal - now <= 300_000)) return;
+    if (quotaSnapshot?.networkUnavailable || maintaining || quotasClosed || switchingAccount || manualFlight || (nextRenewal > now && nextRenewal - now <= 300_000)) return;
     maintaining = true;
     nextRenewal = now + 300_000;
     try {
@@ -1149,6 +1150,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
           expectedActiveId: active.id, expectedActiveAccountTag: activeTagOf(active),
           discover: discoverCodexAccounts, credentials: credentials(), refreshTokens, journal,
           beforeRefresh() {
+            if (quotaSnapshot?.networkUnavailable) throw new AccountSwitchError("等待网络恢复", 409);
             guard.beforeRefresh();
             if (switchingAccount || manualFlight) throw new AccountSwitchError('账号操作进行中', 409);
           },

@@ -73,7 +73,7 @@ dsh plugin add github:ChrisLou-bioinfo/dsh-usage-lite
 
 - 查询 OpenAI Codex、智谱 GLM Coding 和 MiniMax M Plan 的窗口额度。仅在配置了 `MINIMAX_CN_API_KEY` 时显示和查询 MiniMax，删除配置后不再显示旧额度。
 - Codex 额外按账号查询上游订阅接口的 `active_until`，在账号卡显示「权益有效至」（本地时间），与额度重置时间分开；上游未提供或查询失败时明确提示，已有的旧值标注可能过期及上次成功查询时间。该接口并非公开接口，时间随上游状态变化。
-- 进入「用量统计」先显示缓存。当前 Codex 和 GLM 各自距上次成功查额满 10 分钟或无缓存时，并行补查各自额度，先返回的先更新。不定时补查，不联查备用账号、权益或 MiniMax。展开「管理账号」和 `GET /usage-lite/quotas`（包括旧 `?refresh=1`）仅读本机缓存和当前身份。手动「刷新额度」不受十分钟限制；Codex 可按账号「查询权益」，或显式「刷新全部 Codex 额度」，后者不查权益、GLM 或 MiniMax。刷新额度不会续期或切号。
+- 进入「用量统计」先显示缓存。当前 Codex 和 GLM 各自距上次成功查额满 10 分钟或无缓存时，并行补查各自额度，先返回的先更新。正常情况下不定时补查，也不联查备用账号、权益或 MiniMax。网络失败时保留上次成功结果，不把查询失败当作套餐不符；缓存不能授权切换。面板可见时，浏览器恢复联网或每隔一分钟尝试复核一项：优先当前账号，网络恢复且自动换号开启后，再逐个复核参与名单中因网络失败而待确认的账号。展开「管理账号」和 `GET /usage-lite/quotas`（包括旧 `?refresh=1`）仅读本机缓存和当前身份。手动「刷新额度」不受十分钟限制；Codex 可按账号「查询权益」，或显式「刷新全部 Codex 额度」，后者不查权益、GLM 或 MiniMax。刷新额度不会续期或切号。
 - `POST /usage-lite/quotas/refresh` 使用 `x-usage-lite-action: refresh-quota` 和 JSON `{ id, scope, accountTag? }`，单个 Codex 账号须带当前身份标记。`scope` 取 `quota` 或单个 Codex 账号的 `subscription`，`codex-all` 仅支持额度。面板按 `refreshOnOpen` 标记补查时附上 `onOpen: true`，服务端复核当前身份和缓存时效。兼容旧版无请求体的所有者 POST（全部额度）。
 - 启用续期后，「续期当前账号」仅检查 **DSH 当前使用** 的 Codex 账号。已过期或 `401` 时最多续期一次并补查一次；`403`、`429`、网络异常、额度用尽等不会触发。续期成功、补查失败时保留新凭据。未参与自动换号的备用账号仍需手动确认「切换使用」才能续期。
 

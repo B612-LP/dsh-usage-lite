@@ -70,11 +70,14 @@ function setup({ data = snapshot('off'), allow = () => true, fetch = async () =>
   };
   vm.runInNewContext(source, {
     window: {
+      addEventListener() {}, removeEventListener() {},
       confirm: (message) => { prompts.push(message); return allow(); },
       __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } },
     },
     document, Date: clock, AbortController,
     fetch: async (url, opts) => { calls.push({ url, opts }); return fetch(url, opts); },
+    setInterval: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
+    clearInterval: (id) => timers.delete(id),
     setTimeout: (callback, delay) => { timers.set(++timerId, { callback, delay }); return timerId; },
     clearTimeout: (id) => timers.delete(id),
   });
@@ -406,4 +409,33 @@ test('late status never overrides a foreground renewal or disable; polling skips
     else assert.equal(app.timers.size, 0);
     app.unmount();
   }
+});
+
+test('network uncertainty never disqualifies selected plans or authorizes a save', () => {
+  const pending = { ...lite, status: 'stale', failureKind: 'timeout', error: '请求超时' };
+  const data = snapshot('on', roster, { providers: [plus, pending, spare], networkUnavailable: true });
+  const app = setup({ data });
+  button(app, '参与名单').props.onClick();
+  choose(app, 'spare');
+  for (const networkUnavailable of [true, false]) {
+    app.updateData({ ...data, networkUnavailable });
+    assert.doesNotMatch(text(app.render()), /套餐无法确认|不可参与|账号不足|请求超时/);
+    assert.match(text(options(app)), /Pro Lite/);
+    assert.equal(button(app, '保存参与账号').props.disabled, true);
+  }
+  app.updateData({ ...data, providers: [plus, { ...pending, failureKind: 'auth', error: '需要登录' }, spare] });
+  assert.match(text(app.render()), /套餐无法确认/);
+  app.updateData({ ...data, networkUnavailable: false, providers: [plus, lite, spare] });
+  assert.equal(button(app, '保存参与账号').props.disabled, false);
+});
+
+test('visible panel retries only unresolved quota and stops after recovery', async () => {
+  const failed = { ...lite, accountTag: 'tag-beta', status: 'error', failureKind: 'network' };
+  const data = snapshot('on', roster, { providers: [plus, failed] });
+  const app = setup({ data, fetch: async (_, opts) => response(opts.method === 'POST' ? snapshot('on', roster) : data) });
+  app.mount(); await settle(); app.render();
+  await app.tick(60000); await settle(); app.render();
+  assert.deepEqual(JSON.parse(app.calls.at(-1).opts.body), { id: lite.id, accountTag: 'tag-beta', scope: 'quota' });
+  assert.equal([...app.timers.values()].some(t => t.delay === 60000), false);
+  app.unmount();
 });

@@ -103,7 +103,7 @@ export function codexModelsForHost(ctx) {
 // Diagnostic objects contain only allowlisted values; neither account labels nor
 // raw provider responses/errors are sent to the callback. Account pseudonyms are
 // the first 12 hex digits of the existing account identity hash.
-export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, onNetworkUnavailable, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
+export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, onNetworkUnavailable, isOffline = () => false, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
   const store = createCodexAutoStore(statePath);
   const viewKey = randomBytes(32);
   const accountRef = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag) ? tag.slice(0, 12) : undefined;
@@ -197,13 +197,13 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     catch { return { supported: false, mode: "off", accountIds: [], status: BAD_STATE, standby: null, lastSwitch: null }; }
     const available = !disposed && supported();
     const active = entries.find((entry) => entry.account.active);
-    const hot = available && state.mode === "on" && currentStandby(state, active, entries);
+    const hot = available && !isOffline() && state.mode === "on" && currentStandby(state, active, entries);
     return { supported: available, standby: hot ? { id: hot.id, checkedAt: hot.checkedAt, validUntil: hot.validUntil } : null, mode: state.mode, accountIds: state.roster.map(({ id }) => id),
       revision: state.revision, rosterTag: rosterTagFor(entries),
       reserve: available ? reserveView(state.roster, entries, providers) : null,
       status: !available ? UNSUPPORTED : state.mode === "paused" ? PAUSED : state.mode === "off" ? OFF
         : !state.roster.some((member) => matches(active, member)) ? NOT_ENROLLED
-          : hot ? READY : note?.revision === state.revision ? note.text : WAIT,
+          : isOffline() ? WAIT : hot ? READY : note?.revision === state.revision ? note.text : WAIT,
       lastSwitch: state.lastSwitch };
   }
 
@@ -487,7 +487,15 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const list = candidates(state, entries, source, old, samples, Date.now());
     const incumbent = list.find((candidate) => candidate.member.tag === old?.tag);
     if (!incumbent) standby = null;
-    let offlineTag;
+    // A pool consisting entirely of cooling accounts must not deadlock offline.
+    if (!list.length && isOffline() && active.payload.access && !accessExpired(active.payload)
+        && !schedule.throttled(source.tag) && !cachedProviders().some(p => p.accountTag === source.tag && p.authBlocked)) {
+      await fresh(active, "revalidation");
+      assertOn(state);
+      setNote(state, WAIT);
+      return "no-target";
+    }
+    let offlineTag, incomplete = false;
     for (const { entry, member, reused } of list) {
       assertOn(state);
       const { tag, plan } = member;
@@ -500,7 +508,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       assertOn(state);
       if (version !== manualVersions.get(tag)) continue;
       const offline = networkFailure(quota);
-      const stop = offline && offlineTag && offlineTag !== tag;
+      const stop = offline && (isOffline() || (offlineTag && offlineTag !== tag));
+      if (offline) incomplete = true;
       offlineTag = offline ? tag : null;
       schedule.record(tag, quota);
       if (!codexAutoTargetEligible(quota, plan)) {
@@ -538,7 +547,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (!Array.isArray(catalog) || !selected?.length || modelKey(selected) !== key || !selected.every((model) => catalog.includes(model))) {
         catalogs.delete(tag);
         if (standby?.tag === tag) standby = null;
-        if (!networkFailure(catalog)) {
+        if (networkFailure(catalog)) {
+          incomplete = true;
+          break;
+        } else {
           schedule.defer(tag);
           failures.set(tag, checkedAt);
         }
@@ -564,7 +576,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       return "ready";
     }
     standby = null;
-    setNote(state, NO_TARGET);
+    setNote(state, incomplete ? WAIT : NO_TARGET);
     return "no-target";
   }
 
@@ -614,7 +626,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   function tick(samples = new Map()) {
     let state;
     try { state = snapshot(); } catch { state = null; }
-    if (state && !cooldownFlight) {
+    if (state && !isOffline() && !cooldownFlight) {
       const task = refreshCooldowns(state).catch(() => {}).finally(() => { if (cooldownFlight === task) cooldownFlight = null; });
       cooldownFlight = task;
     }
@@ -666,7 +678,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const startedAt = Date.now();
     const check = (fields) => {
       assertOn(state);
-      if (!job.live() || !job.covers(hot.catalog) || standby !== hot || !validTarget(hot, fields) || Date.now() < startedAt
+      if (isOffline() || !job.live() || !job.covers(hot.catalog) || standby !== hot || !validTarget(hot, fields) || Date.now() < startedAt
           || Date.now() - startedAt > 45_000) fail(NO_TARGET);
     };
     let prepared = false;
@@ -784,6 +796,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   }
 
   function recover({ sourceTag, confirmed, signal, model } = {}) {
+    if (isOffline()) return Promise.resolve(false);
     if (signal?.aborted || typeof sourceTag !== "string" || !/^[0-9a-f]{64}$/.test(sourceTag) || typeof confirmed !== "boolean"
         || (model !== undefined && (typeof model !== "string" || !model.trim()))) return Promise.resolve(false);
     let job = recoveries.get(sourceTag);

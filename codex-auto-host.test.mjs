@@ -1006,8 +1006,9 @@ test('shared outage stops after two, preserves ranking across rounds and recover
   for (let round = 0; round < 3; round++) {
     h.requests.length = 0;
     await h.tick();
-    assert.deepEqual(quotaAccounts(h), ['b', 'z']);
+    assert.deepEqual(quotaAccounts(h), round ? ['b'] : ['b', 'z']);
     const view = await h.get();
+    assert.doesNotMatch(view.autoSwitch.status, /没有额度|没有可用/);
     assert.equal(view.networkUnavailable, true);
     assert.equal(view.autoSwitch.standby, null);
     assert.equal(activeId(view), ids.alpha);
