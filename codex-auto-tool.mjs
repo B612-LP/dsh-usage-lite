@@ -1,5 +1,6 @@
 // Agent and settings UI use the same host-owned account-management operation.
 // Neither caller is allowed to write the state file directly.
+import { MAX_ROSTER } from "./codex-auto-state.mjs";
 const PREFIX = "openai-codex:";
 const ALIAS = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -13,6 +14,7 @@ function publicView(snapshot) {
     supported: auto.supported,
     mode: auto.mode,
     status: auto.status,
+    capacity: MAX_ROSTER,
     members: auto.accountIds.filter((id) => typeof id === "string" && id.startsWith(PREFIX)).map((id) => id.slice(PREFIX.length)),
     current: active?.account?.switchable === true && typeof active.id === "string" && active.id.startsWith(PREFIX)
       && active.account.label === active.id.slice(PREFIX.length) && ALIAS.test(active.account.label) ? active.account.label : null,

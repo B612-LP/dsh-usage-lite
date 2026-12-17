@@ -8,7 +8,7 @@ test("status emits only public fields and never mutates", async () => {
   const s = snapshot(); s.privateSecret = "secret"; s.autoSwitch.rosterTag = "private-tag";
   const tool = createCodexAutoTool({ getView: async () => s, configure: () => assert.fail("must not configure") });
   const result = await tool.execute({ action: "status" });
-  assert.deepEqual(result, { supported: true, mode: "paused", status: "已暂停", members: ["no-3"], current: "no-3" });
+  assert.deepEqual(result, { supported: true, mode: "paused", status: "已暂停", capacity: 60, members: ["no-3"], current: "no-3" });
   assert.doesNotMatch(JSON.stringify(result), /secret|private-tag/);
 });
 

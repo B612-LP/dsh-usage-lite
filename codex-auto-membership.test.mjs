@@ -39,6 +39,21 @@ async function setup(t, tools, beforeQuota = async () => {}, beforeCatalog = asy
   return { f, h, grants, post, view, enroll, remove, enable, setPlan: (value, label) => { if (label) plans.set(label, value); else plan = value; }, exhaust: () => h.exhaust('a', { model: 'test' }), tick: () => tick() };
 }
 
+test('60 long aliases fit in one request; enrollment stops at 60 without replacing members', async (t) => {
+  let tool;
+  const x = await setup(t, { register(value) { tool = value; return () => {}; } });
+  const labels = ['a', ...Array.from({ length: 60 }, (_, i) => String(i).padStart(64, 'x'))];
+  for (const label of labels.slice(1)) await x.f.snapshot(label, grant(label));
+  assert.equal((await x.enable(labels.slice(0, 60))).status, 200);
+  assert.equal((await x.remove(labels[59])).status, 200);
+  const full = await tool.execute({ action: 'enroll', alias: labels[59] });
+  assert.equal(full.capacity, 60);
+  assert.deepEqual(full.members, labels.slice(0, 60));
+  assert.equal((await x.enroll(labels[60])).status, 422);
+  assert.equal((await x.enable(labels)).status, 400);
+  assert.deepEqual((await x.view()).accountIds, full.members.map(id));
+});
+
 test('agent tool uses host membership operations and unregisters on disposal', async (t) => {
   let registered, disposed = 0;
   const x = await setup(t, { register(tool) { registered = tool; return () => { disposed++; }; } });

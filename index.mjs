@@ -20,6 +20,7 @@ import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile 
 import { AccountSwitchError, codexRecord, renewBackup, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
 import { registerCodexRecovery } from "./codex-recovery.mjs";
+import { MAX_ROSTER } from "./codex-auto-state.mjs";
 import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
 import { createCodexAutoLogger } from "./codex-auto-log.mjs";
 import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
@@ -1219,14 +1220,14 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       || (validId(body.expectedActiveId) && validTag(body.expectedActiveAccountTag)));
   const validAutoBody = (body) => (matchesKeys(body, ["operation"]) && ["disable", "resume"].includes(body.operation))
     || (matchesKeys(body, ["operation", "accountIds", "rosterTag"]) && body.operation === "enable" && validTag(body.rosterTag)
-      && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= 20
+      && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= MAX_ROSTER
       && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length)
     || (matchesKeys(body, ["operation", "accountId", "expectedRevision"]) && body.operation === "remove"
       && validId(body.accountId) && (body.expectedRevision === null || typeof body.expectedRevision === "string"))
     || (matchesKeys(body, ["operation", "accountId", "rosterTag", "expectedRevision"]) && body.operation === "enroll"
       && validId(body.accountId) && validTag(body.rosterTag) && (body.expectedRevision === null || typeof body.expectedRevision === "string"));
 
-  function actionRequestBody(req, validate, allowEmpty = false) {
+  function actionRequestBody(req, validate, allowEmpty = false, maxBytes = 4096) {
     return new Promise((resolve, reject) => {
       let bytes = 0;
       let done = false;
@@ -1243,7 +1244,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       };
       const data = (chunk) => {
         bytes += Buffer.byteLength(chunk);
-        if (bytes > 4096) return finish(new AccountSwitchError("请求体过大", 413));
+        if (bytes > maxBytes) return finish(new AccountSwitchError("请求体过大", 413));
         chunks.push(Buffer.from(chunk));
       };
       const aborted = () => finish(new AccountSwitchError("请求体读取失败", 400));
@@ -1325,7 +1326,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   async function codexAutoRoute(req, res) {
     authorizeAction(req, "auto-switch");
-    const body = await actionRequestBody(req, validAutoBody);
+    // Allow a full roster of 64-character snapshot aliases plus IDs and JSON framing.
+    const body = await actionRequestBody(req, validAutoBody, false, 512 + MAX_ROSTER * 80);
     await ensureQuotas();
     await auto.configure(body);
     return jsonRoute(res, 200, { ok: true, ...await currentQuotaSnapshot() });

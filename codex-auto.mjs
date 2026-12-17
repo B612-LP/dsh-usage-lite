@@ -2,7 +2,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { AccountSwitchError } from "./account-switch.mjs";
 import { codexAutoExhausted, codexManualPlusQuotaReason, codexAutoTargetEligible, codexAutoWeeklyRanking, codexAutoQuotaValid,
   coolingUntil, coolingWindow, resetTime, standbyPriority } from "./codex-auto-policy.mjs";
-import { createCodexAutoStore } from "./codex-auto-state.mjs";
+import { createCodexAutoStore, MAX_ROSTER } from "./codex-auto-state.mjs";
 import { createCodexAutoSchedule, networkFailure, transientFailure, KEEPALIVE, VALIDITY } from "./codex-auto-schedule.mjs";
 import { accessExpired, accountTag, CODEX_KEY, oauthPayload, sameGrant } from "./codex-renewal.mjs";
 
@@ -244,7 +244,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const operation = body?.operation;
     const valid = (exact(["operation"]) && ["disable", "resume"].includes(operation))
       || (exact(["operation", "accountIds", "rosterTag"]) && operation === "enable" && validTag(body.rosterTag)
-        && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= 20
+        && Array.isArray(body.accountIds) && body.accountIds.length >= 2 && body.accountIds.length <= MAX_ROSTER
         && body.accountIds.every(validId) && new Set(body.accountIds).size === body.accountIds.length)
       || (exact(["operation", "accountId", "expectedRevision"]) && operation === "remove"
         && validId(body.accountId) && validRevision(body.expectedRevision))
@@ -301,7 +301,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
           return;
         }
         if (current.roster.some(({ id }) => id === accountId)) fail("该账号已在自动换号名单中", 409);
-        if (current.roster.length >= 20) fail("自动换号名单已满", 422);
+        if (current.roster.length >= MAX_ROSTER) fail("自动换号名单已满", 422);
         const discovered = await accounts();
         if (rosterTag !== rosterTagFor(discovered)) fail("可选账号已变化，请重新核对名单");
         const entry = discovered.find(({ id }) => id === accountId);

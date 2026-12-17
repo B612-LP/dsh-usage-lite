@@ -8,7 +8,7 @@ import { dirname, resolve } from "node:path";
 const VERSION = 1;
 const MAX_BYTES = 128 * 1024;
 const MAX_TEXT = 512;
-const MAX_ROSTER = 20;
+export const MAX_ROSTER = 60;
 const ID_PREFIX = "openai-codex:";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONTROL = /[\u0000-\u001f\u007f]/;

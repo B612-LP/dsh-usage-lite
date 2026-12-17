@@ -90,7 +90,7 @@ test("replacement leaves readers of the old file descriptor with a complete prio
 
 test("rejects invalid modes, schemas, identity bindings and switch receipts without writing", (t) => {
   const { dir, store } = fixture(t);
-  const rosterOverCap = Array.from({ length: 21 }, (_, i) => ({ id: `openai-codex:fixture-${i}`, tag: i.toString(16).padStart(64, "0"), plan: "plus" }));
+  const rosterOverCap = Array.from({ length: 61 }, (_, i) => ({ id: `openai-codex:fixture-${i}`, tag: i.toString(16).padStart(64, "0"), plan: "plus" }));
   for (const draft of [
     { ...on, mode: "automatic" }, { ...on, lastSwitch: undefined }, { ...on, credentials: "fixture-secret" },
     { ...on, version: 2, revision: null }, { ...on, version: 1, revision: "invalid-revision" },
