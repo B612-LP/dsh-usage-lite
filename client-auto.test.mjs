@@ -268,7 +268,7 @@ test('rules are tucked into the editor and do not promise an automatic pause', (
   assert.match(copy, /先加入参与名单或关闭自动换号/);
   assert.match(copy, /手动切换不会开启/);
   assert.match(copy, /明确额度耗尽或登录失效.*每 5 分钟评估热备/);
-  assert.match(copy, /先接力.*后台尝试续期.*重新检查.*不续期、不切换账号/);
+  assert.match(copy, /先接力.*此前已失效.*后台尝试续期一次.*结果不明时只复核.*重新检查.*不续期、不切换账号/);
   assert.match(copy, /备用账号 5 小时已用 ≥ 80% 时冷却.*当前账号不提前切换/);
   assert.doesNotMatch(copy, /手动换号会暂停自动换号|95%/);
 });
@@ -341,7 +341,7 @@ test('rejected roster eligibility reconciles from off, preserves the draft, and 
   assert.deepEqual(app.calls.map(({ url }) => url.split('?')[0]), [route, quota]);
   assert.equal(app.state.data, changed);
   assert.match(text(options(app)[0]), /alpha.*套餐不符合条件/);
-  assert.doesNotMatch(text(app.render()), /部分已选账号|个异常/); // draft is not a live roster
+  assert.equal(nodes(app.render(), n => n.props?.className === 'ua-issues').length, 0); // draft is not a live roster
   assert.equal(checkbox(app, 'alpha').props.checked, true);
   assert.equal(checkbox(app, 'beta').props.checked, true);
   assert.equal(checkbox(app, 'spare').props.checked, false);
@@ -424,12 +424,12 @@ test('network uncertainty never disqualifies selected plans or authorizes a save
     app.updateData({ ...data, networkUnavailable });
     assert.doesNotMatch(text(app.render()), /套餐无法确认|不可参与|账号不足|请求超时/);
     assert.match(text(options(app)), /Pro Lite.*网络异常，等待恢复/);
-    assert.doesNotMatch(text(app.render()), /个异常|重新检查 beta/);
+    assert.doesNotMatch(text(app.render()), /其他异常|需要你处理|重新检查 beta/);
     assert.equal(button(app, '保存参与账号').props.disabled, true);
   }
   app.updateData({ ...data, providers: [plus, { ...pending, failureKind: 'auth', error: '需要登录' }, spare] });
   assert.match(text(options(app)[0]), /beta.*登录失效/);
-  assert.match(text(app.render()), /1 个异常/);
+  assert.match(text(app.render()), /1 个需要你处理.*登录失效，续期情况未知/);
   app.updateData({ ...data, networkUnavailable: false, providers: [plus, lite, spare] });
   assert.equal(button(app, '保存参与账号').props.disabled, false);
 });
@@ -443,14 +443,14 @@ test('collapsed summary names only roster problems; auth takes precedence over s
   data.autoSwitch.standby = { id: failed.id, checkedAt: now, validUntil: now + 60_000 };
   data.autoSwitch.reserve = { [spare.id]: { status: 'cooling', validUntil: now + 60_000 } };
   const app = setup({ data });
-  assert.match(text(app.render()), /4 个账号参与.*1 个冷却中.*热备未就绪.*2 个异常.*备用乙.*登录失效.*free.*套餐不符合/);
+  assert.match(text(app.render()), /4 个账号参与.*1 个冷却中.*热备未就绪.*1 个需要你处理.*1 个其他异常.*备用乙.*登录失效.*free.*套餐不符合/);
   assert.doesNotMatch(text(app.render()), /已就绪|stale|private error|tag-beta|部分已选账号/);
   button(app, '参与名单').props.onClick();
   assert.match(text(options(app)[0]), /备用乙.*快照 beta.*登录失效/);
   assert.match(text(options(app)[1]), /free.*套餐不符合条件/);
   assert.match(text(options(app)), /spare.*冷却中/);
   choose(app, '备用乙', false);
-  assert.match(text(app.render()), /2 个异常.*备用乙.*登录失效/);
+  assert.match(text(app.render()), /1 个需要你处理.*1 个其他异常.*备用乙.*登录失效/);
   assert.equal(app.calls.length, 0);
 });
 
@@ -458,7 +458,7 @@ test('missing snapshots and rejected quota reads are named, not treated as faile
   const unavailable = { ...lite, status: 'error', failureKind: 'blocked', error: 'private details' };
   const data = snapshot('on', [...roster, 'openai-codex:gone'], { providers: [plus, unavailable] });
   const app = setup({ data });
-  assert.match(text(app.render()), /2 个异常.*beta.*额度查询被拒绝.*快照 gone.*未找到账号快照/);
+  assert.match(text(app.render()), /2 个其他异常.*beta.*额度查询被拒绝.*快照 gone.*未找到账号快照/);
   assert.doesNotMatch(text(app.render()), /重新授权|登录失效|private details/);
   assert.equal(button(app, '重新检查'), undefined);
   button(app, '参与名单').props.onClick();
@@ -472,15 +472,68 @@ test('auth states distinguish background renewal, uncertainty, verification and 
   const app = setup({ data });
   button(app, '参与名单').props.onClick();
   choose(app, 'spare');
-  for (const [authRecovery, label] of [['renewing', /自动续期中/], ['uncertain', /续期结果待核实/],
-    ['verify', /续期后待复核/], ['reauthorize', /需要重新授权.*设置 → 模型.*重新登录/]]) {
+  for (const [authRecovery, group, label] of [
+    ['queued', '自动修复中', /等待自动检查，尚未续期/],
+    ['checking', '自动修复中', /核实登录状态/],
+    ['renewing', '自动修复中', /正在自动续期.*复核/],
+    ['uncertain', '待自动复核', /续期结果不明.*自动复核.*不重复续期/],
+    ['verify', '待自动复核', /已续期.*等待自动复核/],
+    ['reauthorize', '需要你处理', /自动续期被拒绝.*为该账号重新授权/],
+    ['invalid', '需要你处理', /尝试续期后复核仍未通过.*为该账号重新授权/],
+    ['unavailable', '需要你处理', /无法安全续期.*检查该账号/],
+    ['paused', '需要你处理', /自动修复未启用.*检查该账号/],
+  ]) {
     app.updateData({ ...data, providers: [plus, { ...failed, authRecovery }, spare] });
+    const tree = app.render();
+    assert.ok(text(nodes(tree, n => n.props?.className === 'ua-summary')).includes(`1 个${group}`));
+    const issues = text(nodes(tree, n => n.props?.className === 'ua-issues'));
+    assert.match(issues, label);
     assert.match(text(options(app)[0]), label);
-    assert.match(text(nodes(app.render(), n => n.props?.className === 'ua-issues')), label);
-    assert.equal(!!button(app, '重新检查'), authRecovery !== 'renewing');
+    assert.doesNotMatch(text(tree), /设置 → 模型|重新登录|续期请求/);
+    assert.doesNotMatch(issues, /时间未知/);
+    const manual = group === '需要你处理';
+    assert.equal(issues.includes('无需操作'), !manual);
+    assert.equal(!!button(app, '重新检查'), manual);
+    if (!manual) assert.doesNotMatch(text(tree), /请先处理名单顶部/);
     assert.equal(button(app, '重新授权'), undefined);
     assert.equal(button(app, '保存参与账号').props.disabled, true);
   }
+  assert.equal(app.calls.length, 0);
+});
+
+test('mixed issues put human tasks first, show actual attempt times and keep automatic work read-only', () => {
+  const fail = (p, authRecovery) => ({ ...p, accountTag: 'tag', authRecovery, authBlocked: true,
+    status: 'stale', failureKind: 'timeout', authAttemptAt: now });
+  const providers = [plus, fail(lite, 'uncertain'), fail(spare, 'renewing'), fail(card('manual', 'plus'), 'reauthorize')];
+  const app = setup({ data: snapshot('on', providers.map(p => p.id), { providers }) });
+  assert.match(text(app.render()), /1 个需要你处理.*1 个自动修复中.*1 个待自动复核.*manual.*被拒绝.*续期请求 \d\d:\d\d/);
+  assert.equal(button(app, '重新检查').props['aria-label'], '重新检查 manual');
+  button(app, '参与名单').props.onClick();
+  assert.match(text(options(app)[0]), /manual.*被拒绝/);
+  button(app, '管理账号 · 4').props.onClick();
+  nodes(app.render(), n => n.props?.['aria-label'] === 'beta 额度详情')[0].props.onClick();
+  const table = nodes(app.render(), n => n.type === 'table')[0];
+  assert.match(text(table), /beta.*待复核.*续期结果不明/);
+  assert.doesNotMatch(text(table), /切换使用|刷新额度|查询权益/);
+  assert.equal(app.calls.length, 0);
+});
+
+test('only the latest roster login recovery is reported, without promising quota or reusing a past success', () => {
+  const before = { ...plus, authRecoveredAt: now - 1000, authRecoveredVia: 'renewal' };
+  const outside = { ...spare, authRecoveredAt: now + 1 };
+  const data = snapshot('on', roster);
+  data.autoSwitch.reserve = { [lite.id]: { status: 'cooling', validUntil: now + 60_000 } };
+  const app = setup({ data });
+  for (const [authRecoveredVia, label] of [['renewal', /自动续期并复核通过/], ['check', /自动复核通过/], [undefined, /登录已自动恢复/]]) {
+    app.updateData({ ...data, providers: [before, outside, { ...lite, authRecoveredAt: now, authRecoveredVia }] });
+    const summary = text(nodes(app.render(), n => n.props?.className === 'ua-summary'));
+    assert.match(summary, /1 个冷却中.*最近自动恢复：beta.*\d\d:\d\d/);
+    assert.match(summary, label);
+    if (authRecoveredVia !== 'renewal') assert.doesNotMatch(summary, /续期/);
+    assert.doesNotMatch(summary, /alpha|spare|需要你处理|恢复参与|额度可用|其他异常/);
+  }
+  app.updateData({ ...data, providers: [plus, outside, { ...lite, authRecoveredAt: now, authRecovery: 'queued' }] });
+  assert.doesNotMatch(text(app.render()), /最近自动恢复/);
   assert.equal(app.calls.length, 0);
 });
 
@@ -507,7 +560,7 @@ test('recheck is a single tagged quota request, not a renewal, switch or roster 
   assert.equal(opts.headers['x-usage-lite-action'], 'refresh-quota');
   assert.deepEqual(JSON.parse(opts.body), { id: lite.id, accountTag: 'tag-beta', scope: 'quota' });
   assert.equal(app.prompts.length, 0);
-  assert.doesNotMatch(text(app.render()), /个异常|检查中/);
+  assert.doesNotMatch(text(app.render()), /其他异常|需要你处理|检查中/);
   assert.equal(checkbox(app, 'spare').props.checked, true);
   assert.equal(button(app, '保存参与账号').props.disabled, false);
 });

@@ -835,11 +835,19 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       await persistQuotas();
     }
     const snapshot = quotaSnapshot ?? emptyQuotaSnapshot();
+    let eligible;
+    if (renewable && snapshot.providers.some(p => p.authBlocked)) {
+      try { eligible = auto.renewalGuard(accounts)?.backups; } catch { /* invalid roster: no automatic work */ }
+    }
     const providers = identities.map((source) => {
       const { accountTag: tag, ...identity } = source;
       const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
+      if (cached.authBlocked && !identity.account?.active && !terminalRepair(cached)) {
+        if (!eligible?.some(e => e.id === identity.id)) cached.authRecovery = 'paused';
+        else if (repairing?.id === identity.id && repairing.tag === tag) cached.authRecovery = repairing.phase;
+        else cached.authRecovery ??= 'queued';
+      }
       return { ...quotaBase(), ...cached, ...identity,
-        ...(cached.authBlocked && repairing?.id === identity.id && repairing.tag === tag ? { authRecovery: 'renewing' } : {}),
         ...(dueOnOpen(source, cached) ? { refreshOnOpen: true } : {}),
         ...(identity.providerId === "openai-codex" ? { accountTag: tag, subscription: cached.subscription ?? subscriptionBase() } : {}) };
     });
@@ -982,7 +990,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         ...(cached.autoCooldownRetryAt != null ? { autoCooldownRetryAt: cached.autoCooldownRetryAt } : {}) });
       if (codex) {
         card.subscription = cached?.subscription ?? subscriptionBase();
+        if (cached?.authRecoveredAt && !card.authRecoveredAt) {
+          card.authRecoveredAt = cached.authRecoveredAt;
+          card.authRecoveredVia = cached.authRecoveredVia;
+        }
         if (safe.status !== "ok") {
+          if (cached?.authAttemptAt) card.authAttemptAt ??= cached.authAttemptAt;
+          if (cached?.authReviewAt) card.authReviewAt ??= cached.authReviewAt;
           card.lastFailureAt = now;
           card.failureKind = errorKind ?? "unknown";
           if (unauthorized || errorKind === "auth" || cached?.authBlocked) card.authBlocked = true;
@@ -1107,8 +1121,8 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     },
     onAuthSwitched(entry) {
       // Quarantine synchronously before the replacement standby is elected.
-      // Only a committed handoff can enqueue an early rotation, never a GET,
-      // a quota probe or an old failure loaded from disk.
+      // A committed handoff is direct evidence. Historical and quota-only
+      // failures must first be confirmed against the current saved grant.
       const departed = { ...entry, account: { ...entry.account, active: false } };
       updateCard(codexIdentity(departed), { quota: authError() });
       void persistQuotas();
@@ -1147,69 +1161,102 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   const authError = authRecovery => ({ ...failedQuota('登录已失效，已暂停参与调度'), errorKind: 'auth', authRecovery });
   let nextRenewal = 0, maintaining = false, repairing = null;
 
-  // Read the saved grant back, never the departed live record. Verify outside
-  // the credential lock and discard observations for a changed snapshot.
-  async function verifyBackup(target) {
-    const current = async () => auto.renewalGuard(await discoverCodexAccounts(dshHome))?.backups
-      .find(e => e.id === target.id && activeTagOf(e) === activeTagOf(target));
-    const entry = await current();
-    if (!entry || quotasClosed) return;
+  const reviewDelay = 5 * 60_000;
+  const terminalRepair = card => ['reauthorize', 'invalid', 'unavailable'].includes(card?.authRecovery);
+  const reviewOnly = card => ['verify', 'uncertain'].includes(card?.authRecovery);
+  function reviewDue(card, now) {
+    if (!card?.authBlocked || terminalRepair(card)) return false;
+    const at = card.authReviewAt ?? (reviewOnly(card) ? card.lastFailureAt + reviewDelay : 0);
+    return !Number.isFinite(at) || at <= now;
+  }
+
+  // A cached failure is never permission to rotate a possibly replaced grant.
+  // After an attempt, this same probe may clear quarantine, but cannot rotate again.
+  async function checkBackup(target, phase) {
     const order = nextObservation();
-    let quota = await queryCodexQuota(entry.payload, entry.account, { strictIdentity: true })
+    const quota = await queryCodexQuota(target.payload, target.account, { strictIdentity: true })
       .catch(() => ({ ...failedQuota(genericQuotaError), errorKind: 'network' }));
-    if (quotasClosed || !sameGrant(entry.payload, (await current())?.payload)) return;
-    if (quota.status !== 'ok') quota = { ...quota, authRecovery: 'verify' };
-    if (updateCard(codexIdentity(entry), { quota, order })) auto.observeManualQuota(activeTagOf(entry), quota);
+    const fresh = auto.renewalGuard(await discoverCodexAccounts(dshHome))?.backups.find(e => e.id === target.id);
+    const card = cardFor(target);
+    if (quotasClosed || !sameGrant(target.payload, fresh?.payload) || !card?.authBlocked
+        || terminalRepair(card) || observations.get(target.id)?.quota > order) return false;
+    const invalid = quota.unauthorized === true || quota.expired === true;
+    if (invalid && !phase && !reviewOnly(card)) return true;
+    let result;
+    if (quota.status === 'ok') {
+      result = { ...quota, authRecoveredAt: Date.now(), authRecoveredVia: phase === 'verify' ? 'renewal' : 'check' };
+    } else {
+      const retry = ['network', 'timeout', 'server', 'rate_limit', 'blocked', 'http'].includes(quota.errorKind);
+      const authRecovery = invalid ? 'invalid' : !retry ? 'unavailable' : phase || 'queued';
+      result = { ...quota, authRecovery, authReviewAt: Date.now() + Math.max(reviewDelay, quota.retryAfterMs || 0) };
+    }
+    if (updateCard(codexIdentity(target), { quota: result, order })) auto.observeManualQuota(activeTagOf(target), quota);
     await persistQuotas();
+    return false;
   }
 
   async function maintainBackups() {
     const now = Date.now();
-    if (quotaSnapshot?.networkUnavailable || maintaining || quotasClosed || switchingAccount || manualFlight) return;
-    const scheduled = !(nextRenewal > now && nextRenewal - now <= 300_000);
-    if (!repairs.size && !scheduled) return;
+    if (maintaining || quotasClosed || switchingAccount || manualFlight) return;
+    const scheduled = !(nextRenewal > now && nextRenewal - now <= reviewDelay);
+    if (!repairs.size && !scheduled && !quotaSnapshot?.providers.some(p => reviewDue(p, now))) return;
     maintaining = true;
-    if (scheduled) nextRenewal = now + 300_000;
     try {
       if (!await canRenew()) { repairs.clear(); return; }
       const entries = await discoverCodexAccounts(dshHome);
       const guard = auto.renewalGuard(entries);
       if (!guard) { repairs.clear(); return; }
-      if (switchingAccount || manualFlight) return;
+      if (switchingAccount || manualFlight || quotasClosed) return;
       for (const [id, key] of repairs) {
-        if (!guard.backups.some(e => e.id === id && grantKey(e) === key && cardFor(e)?.authBlocked)) repairs.delete(id);
+        if (!guard.backups.some(e => e.id === id && grantKey(e) === key && cardFor(e)?.authBlocked
+            && !terminalRepair(cardFor(e)) && !reviewOnly(cardFor(e)))) repairs.delete(id);
       }
       const urgent = guard.backups.find(e => repairs.has(e.id));
-      if (!urgent && !scheduled) return;
-      const target = urgent ?? guard.backups.filter(e => accessExpired(e.payload, now + 86_400_000)
-        && !cardFor(e)?.authRecovery && renewalFailures.get(e.id)?.key !== grantKey(e))
+      const pending = guard.backups.filter(e => reviewDue(cardFor(e), now))
+        .sort((a, b) => (cardFor(a).authReviewAt || 0) - (cardFor(b).authReviewAt || 0))[0];
+      if (quotaSnapshot?.networkUnavailable) return;
+      if (!urgent && !pending && !scheduled) return;
+      if (scheduled) nextRenewal = now + reviewDelay;
+      const target = urgent ?? pending ?? guard.backups.filter(e => accessExpired(e.payload, now + 86_400_000)
+        && !cardFor(e)?.authBlocked && renewalFailures.get(e.id)?.key !== grantKey(e))
         .sort((a, b) => Number(a.payload.expires) - Number(b.payload.expires))[0];
-      if (!target) {
-        const pending = guard.backups.find(e => cardFor(e)?.authRecovery === 'verify'
-          && ['timeout', 'network', 'server'].includes(cardFor(e).failureKind) && now - cardFor(e).lastFailureAt >= 300_000);
-        if (pending) await verifyBackup(pending);
-        return;
-      }
+      if (!target) return;
       const active = activeOf(entries);
       const tag = activeTagOf(target);
-      const blocked = cardFor(target)?.authBlocked;
-      if (blocked) repairing = { id: target.id, tag };
+      const card = cardFor(target);
+      const blocked = !!card?.authBlocked;
+      if (blocked) {
+        const phase = reviewOnly(card) ? card.authRecovery : null;
+        repairing = { id: target.id, tag, phase: phase || 'checking' };
+        if (!urgent && !await checkBackup(target, phase)) return;
+        if (phase || !await canRenew() || quotasClosed) return;
+        repairing.phase = 'renewing';
+      }
+      let attemptedAt;
       try {
-        await renewBackup({ dshHome, id: target.id, expectedTargetAccountTag: tag, authFailure: Boolean(urgent),
+        await renewBackup({ dshHome, id: target.id, expectedTargetAccountTag: tag, authFailure: blocked,
           expectedActiveId: active.id, expectedActiveAccountTag: activeTagOf(active),
-          discover: discoverCodexAccounts, credentials: credentials(), refreshTokens, journal,
+          discover: discoverCodexAccounts, credentials: credentials(), journal,
+          refreshTokens: async token => {
+            attemptedAt = Date.now();
+            return refreshTokens(token);
+          },
           beforeRefresh() {
             if (quotaSnapshot?.networkUnavailable) throw new AccountSwitchError("等待网络恢复", 409);
             guard.beforeRefresh();
-            if (switchingAccount || manualFlight) throw new AccountSwitchError('账号操作进行中', 409);
+            if (switchingAccount || manualFlight || quotasClosed || (blocked && (!cardFor(target)?.authBlocked
+                || terminalRepair(cardFor(target)) || reviewOnly(cardFor(target))))) throw new AccountSwitchError('账号状态已变化', 409);
           },
         }, target.payload);
       } catch (error) {
         if (error?.status === 409) return;
         repairs.delete(target.id);
         if (blocked) {
-          const phase = error instanceof CodexRenewalError && error.kind === 'rejected' ? 'reauthorize' : 'uncertain';
-          updateCard(codexIdentity(target), { quota: authError(phase) });
+          const phase = !target.payload.refresh ? 'unavailable'
+            : error instanceof CodexRenewalError && error.kind === 'rejected' ? 'reauthorize'
+            : attemptedAt || error instanceof CodexRenewalError && error.kind === 'unknown' ? 'uncertain' : 'unavailable';
+          updateCard(codexIdentity(target), { quota: { ...authError(phase), authAttemptAt: attemptedAt,
+            authReviewAt: Date.now() + reviewDelay } });
           await persistQuotas();
         } else renewalFailures.set(target.id, { key: grantKey(target) });
         log('warn', `Codex backup renewal requires attention: ${tag.slice(0, 8)}`);
@@ -1219,9 +1266,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       renewalFailures.delete(target.id);
       log('info', `Codex backup renewed: ${tag.slice(0, 8)}`);
       if (blocked) {
-        updateCard(codexIdentity(target), { quota: authError('verify') });
-        void persistQuotas();
-        await verifyBackup(target);
+        repairing.phase = 'verify';
+        updateCard(codexIdentity(target), { quota: { ...authError('verify'), authAttemptAt: attemptedAt,
+          authReviewAt: Date.now() + reviewDelay } });
+        await persistQuotas();
+        const fresh = auto.renewalGuard(await discoverCodexAccounts(dshHome))?.backups
+          .find(e => e.id === target.id && activeTagOf(e) === tag);
+        if (fresh && !quotasClosed) await checkBackup(fresh, 'verify');
       }
     } catch { log('warn', 'Codex backup maintenance unavailable'); }
     finally { maintaining = false; repairing = null; }
