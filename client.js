@@ -307,6 +307,13 @@ window.__ModuleLoader__.load({
 			.ul-auto .ua-state[data-mode=paused]::before, .ul-auto .ua-state[data-mode=unavailable]::before { background: var(--dsw-alias-state-warn-primary); }
 			.ul-auto .ua-meta { color: var(--muted); font-variant-numeric: tabular-nums; gap: 2px 12px; margin-top: 4px; }
 			.ul-auto .ua-notice { margin-top: 6px; color: var(--dsw-alias-state-warn-primary); }
+			.ul-auto .ua-issues { margin-top: 4px; max-height: min(160px, 30vh); overflow: auto; }
+			.ul-auto .ua-issue { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; min-height: 24px; }
+			.ul-auto .ua-reason { grid-column: 2 / -1; color: var(--dsw-alias-state-warn-primary); }
+			.ul-auto .ua-reason[data-tone=auth] { color: var(--dsw-alias-state-error-primary); }
+			.ul-auto .ua-reason[data-tone=renewing] { color: var(--dsw-alias-brand-primary); }
+			.ul-auto .ua-reason[data-tone=standby] { color: var(--dsw-alias-state-success-primary); }
+			.ul-auto .ua-reason[data-tone=muted] { color: var(--muted); }
 			.ul-auto button {
 				display: inline-flex; align-items: center; justify-content: center; gap: 8px; color: inherit; font: inherit;
 				cursor: pointer; border: 0; padding: 4px 7px; background: transparent; border-radius: 6px;
@@ -469,7 +476,8 @@ window.__ModuleLoader__.load({
 			const transient = codex && ["network", "timeout", "server", "rate_limit"].includes(p.failureKind);
 			const lastSuccess = p.lastSuccessAt ?? p.staleAt;
 			const failedAt = codex && Number.isFinite(p.lastFailureAt) ? `最近失败于 ${new Date(p.lastFailureAt).toLocaleString("zh-CN", { hour12: false })} · ` : "";
-			const failure = p.error || ({ network: "网络请求失败", timeout: "请求超时", server: "服务暂不可用",
+			// Preserve the current account's existing renewal instructions when no repair is in progress.
+			const failure = (codex && (!account?.active || p.authRecovery) && authIssue(p)) || p.error || ({ network: "网络请求失败", timeout: "请求超时", server: "服务暂不可用",
 				rate_limit: "请求受限", blocked: "访问受阻", auth: "登录认证失败" })[p.failureKind] || "查询失败。";
 			const name = codex ? accountName(account) : p.label ?? p.id;
 			const plan = ({ plus: "Plus", prolite: "Pro Lite", pro: "Pro" })[p.plan] ?? p.plan;
@@ -534,6 +542,7 @@ window.__ModuleLoader__.load({
 				const sample = auto?.reserve?.[p.id];
 				const status = p.account?.active ? "current" : !auto ? "unknown"
 					: !auto.accountIds.includes(p.id) ? "outside"
+					: authIssue(p) ? "unavailable"
 					: ready && standby.id === p.id ? "standby"
 					: !["cooling", "weekly", "ready", "other-plan"].includes(sample?.status) || sample.validUntil <= now ? "unavailable" : sample.status;
 				const name = names[i] && names.indexOf(names[i]) === names.lastIndexOf(names[i]) ? names[i] : accountName(p.account);
@@ -628,13 +637,23 @@ window.__ModuleLoader__.load({
 				&& Array.isArray(auto.accountIds) && auto.accountIds.every((id) => typeof id === "string" && id) ? auto : null;
 		}
 
+		function authIssue(card) {
+			switch (card?.authRecovery) {
+				case "renewing": return "自动续期中";
+				case "reauthorize": return "需要重新授权，请到设置 → 模型重新登录该账号";
+				case "uncertain": return "续期结果待核实";
+				case "verify": return "续期后待复核";
+				default: return card?.authBlocked || card?.failureKind === "auth" ? "登录失效" : null;
+			}
+		}
+
 		function awaitingNetwork(card) {
-			return card?.providerId === "openai-codex" && card.status !== "ok" && !card.authBlocked
+			return card?.providerId === "openai-codex" && card.status !== "ok" && !authIssue(card)
 				&& ["network", "timeout"].includes(card.failureKind);
 		}
 
 		function eligibleAutoPlan(card) {
-			if (card?.providerId !== "openai-codex" || card.account?.switchable !== true || card.status !== "ok") return null;
+			if (card?.providerId !== "openai-codex" || card.account?.switchable !== true || card.status !== "ok" || authIssue(card)) return null;
 			if (card.plan === "plus") return "Plus";
 			if (card.plan === "prolite") return "Pro Lite";
 			return null;
@@ -643,7 +662,32 @@ window.__ModuleLoader__.load({
 		const autoRosterKey = (ids) => JSON.stringify([...ids].sort());
 		const autoSwitchModes = { off: "未开启", on: "已开启", paused: "已暂停" };
 
-		function AutoSwitchControls({ auto, offline, cards, rows, activeId, disabled, operation, onChange }) {
+		// A transient outage is one shared warning, not a batch of disqualified accounts.
+		function rosterIssue(card) {
+			if (!card) return "未找到账号快照";
+			const auth = authIssue(card);
+			if (auth) return auth;
+			if (!card.account?.switchable) return "账号快照不可用";
+			if (eligibleAutoPlan(card) || awaitingNetwork(card)) return null;
+			if (card.status === "ok" && card.plan) return "套餐不符合条件（仅限 Plus / Pro Lite）";
+			if (card.failureKind === "blocked") return "额度查询被拒绝";
+			if (card.failureKind === "rate_limit") return "额度查询受限，请稍后重试";
+			if (card.failureKind === "server") return "额度服务暂不可用";
+			return "额度待确认";
+		}
+
+		function rosterStatus(row) {
+			const card = row?.p;
+			const issue = rosterIssue(card);
+			const badge = (text, tone) => e("span", { className: "ua-reason", "data-tone": tone }, text);
+			if (issue) return badge(issue, card?.authRecovery === "renewing" ? "renewing" : authIssue(card) ? "auth" : "warning");
+			if (awaitingNetwork(card)) return badge("网络异常，等待恢复", "muted");
+			if (row.status === "standby") return badge("热备就绪", "standby");
+			if (row.status === "weekly") return badge("周额度耗尽，冷却中", "muted");
+			return row.status === "cooling" ? badge("冷却中", "muted") : null;
+		}
+
+		function AutoSwitchControls({ auto, offline, cards, rows, activeId, disabled, operation, onChange, onRecheck, checkingId }) {
 			const standby = rows.find((row) => row.status === "standby");
 			const cooling = rows.filter((row) => row.status === "cooling" || row.status === "weekly").length;
 			const [draft, setDraft] = React.useState(null);
@@ -651,9 +695,30 @@ window.__ModuleLoader__.load({
 			const from = `${auto.rosterTag}:${rosterKey}`;
 			const editing = auto.supported && draft?.from === from;
 			const chosen = editing ? draft.accountIds : auto.accountIds;
-			const cardsById = new Map(cards.map((p) => [p.id, p]));
+			const byId = new Map(rows.map((row) => [row.p.id, row]));
+			const nameOf = (id) => byId.get(id)?.name ?? `快照 ${id.replace(/^openai-codex:/, "")}`;
+			const issuesFor = (ids) => ids.filter((id) => rosterIssue(byId.get(id)?.p))
+				.sort((a, b) => Number(!!authIssue(byId.get(b)?.p)) - Number(!!authIssue(byId.get(a)?.p)));
+			// Never let unsaved edits change the live count or hide a failing account.
+			const issues = issuesFor(auto.accountIds);
+			const [checked, setChecked] = React.useState(null);
+			const checkedCard = checked && byId.get(checked.id)?.p;
+			const showCheck = checkedCard && auto.accountIds.includes(checked.id) && !checkingId
+				&& ["accountTag", "lastFailureAt", "lastSuccessAt", "status", "failureKind", "authRecovery"].every(k => checkedCard[k] === checked[k]);
+			async function recheck(card) {
+				setChecked(null);
+				const result = await onRecheck(card);
+				if (result) setChecked(result);
+			}
+			function checkMessage(card) {
+				if (["network", "timeout"].includes(card.failureKind)) return "网络异常，未能确认登录状态";
+				if (card.status !== "ok" && card.failureKind !== "auth") return "额度查询失败，状态待确认";
+				const issue = rosterIssue(card);
+				return issue === "登录失效" ? "登录仍失效" : issue ?? "已恢复";
+			}
+			const selectedIssues = editing ? issuesFor(chosen) : issues;
 			const eligible = cards.filter(eligibleAutoPlan);
-			const options = [...new Set([...eligible.map((p) => p.id), ...chosen])];
+			const options = [...new Set([...selectedIssues, ...eligible.map((p) => p.id), ...chosen])];
 			const engaged = auto.mode !== "off";
 			const changed = rosterKey !== autoRosterKey(chosen);
 			const modeLabel = auto.supported ? autoSwitchModes[auto.mode] : "不可用";
@@ -665,19 +730,20 @@ window.__ModuleLoader__.load({
 			const notice = routine ? "" : status || (auto.supported ? "" : "当前环境不支持自动换号。");
 			const last = auto.lastSwitch;
 			const lastAt = Number.isFinite(last?.at) ? formatLocalDateTime(last.at) : null;
+			const historyName = (label) => rows.find((row) => row.p.account?.label === label)?.name ?? label;
+			const reason = last?.reason === "auth" ? "登录失效" : last?.reason === "exhausted" ? "额度耗尽" : null;
 			const lastSwitch = lastAt && typeof last.from === "string" && typeof last.to === "string"
 				? e("div", { className: "ua-meta" },
-					e("span", null, `上次切换  ${last.from} → ${last.to}`),
+					e("span", null, `上次切换  ${historyName(last.from)} → ${historyName(last.to)}`),
 					e("time", { title: lastAt, dateTime: new Date(last.at).toISOString() },
-						dayKey(last.at) === dayKey(Date.now()) ? `今天 ${lastAt.slice(11)}` : lastAt)) : null;
+						dayKey(last.at) === dayKey(Date.now()) ? `今天 ${lastAt.slice(11)}` : lastAt),
+					reason ? e("span", null, reason) : null) : null;
 			// Cached plans are display-only: never relax save or switch validation.
-			const pendingPlan = (p) => awaitingNetwork(p) && p.account?.switchable === true;
-			const validSelected = chosen.every((id) => eligibleAutoPlan(cardsById.get(id)) || pendingPlan(cardsById.get(id)));
-			const waiting = chosen.some((id) => pendingPlan(cardsById.get(id)));
-			const selectionHint = !validSelected ? "部分已选账号的套餐无法确认或不符合条件。请先查询额度，或取消勾选。"
+			const waiting = chosen.some((id) => awaitingNetwork(byId.get(id)?.p));
+			const selectionHint = selectedIssues.length ? "请先处理名单顶部的异常账号，或取消勾选后再保存。"
 				: waiting ? null : eligible.length < 2 || !eligible.some((p) => eligibleAutoPlan(p) === "Plus")
 					? "可参与的账号不足。请先刷新账号额度；至少需要两个 Plus / Pro Lite 账号，其中至少一个是 Plus。"
-					: chosen.length < 2 || !chosen.some((id) => eligibleAutoPlan(cardsById.get(id)) === "Plus")
+					: chosen.length < 2 || !chosen.some((id) => eligibleAutoPlan(byId.get(id)?.p) === "Plus")
 						? "请至少选择两个账号，其中至少一个是 Plus。" : null;
 			const needsActive = !chosen.includes(activeId);
 			const activeHint = "当前账号未参与；请先手动切到参与账号，再恢复自动换号。";
@@ -699,6 +765,7 @@ window.__ModuleLoader__.load({
 						auto.supported && auto.mode === "on" && !offline ? e("div", { className: "ua-meta" },
 							standby ? e("span", { title: accountName(standby.p.account) }, `热备 ${standby.name} · 已就绪 · ${cacheTime(auto.standby.checkedAt)} 校验`)
 								: "热备未就绪") : null,
+						issues.length ? e("div", { className: "ua-notice", role: "status" }, `${issues.length} 个异常`) : null,
 						notice ? e("div", { role: "status", className: "ua-notice" }, notice) : null,
 						!editing && auto.supported && auto.mode === "paused" && needsActive ? e("div", { style: css.muted }, activeHint) : null,
 						editing ? lastSwitch : null),
@@ -707,13 +774,28 @@ window.__ModuleLoader__.load({
 							() => setDraft(editing ? null : { from, accountIds: [...auto.accountIds] }), { "aria-expanded": editing }),
 						auto.mode === "paused" && !changed ? button(operation === "resume" ? "恢复中…" : "恢复自动换号",
 							() => applyChange("resume")) : null) : null),
+				issues.length ? e("div", { className: "ua-issues" }, issues.map((id) => {
+					const card = byId.get(id)?.p;
+					const name = nameOf(id);
+					const checking = checkingId === id;
+					return e("div", { key: id, className: "ua-issue" },
+						e("span", { title: accountName(card?.account) }, name),
+						rosterStatus(byId.get(id)),
+						auto.supported && typeof card?.accountTag === "string" && card.accountTag && card.authRecovery !== "renewing"
+							? button(checking ? "检查中…" : "重新检查", () => recheck(card), {
+								"aria-label": `重新检查 ${name}`, "aria-busy": checking, title: "仅验证现有登录凭据与额度，不续期、不切换账号。",
+							}) : null);
+				})) : null,
+				showCheck ? e("div", { role: "status", className: "ua-meta" }, `${nameOf(checked.id)} · 已复查：${checkMessage(checkedCard)}`) : null,
 				editing ? e("div", { className: "ua-editor" },
 					e("fieldset", { disabled },
 						e("legend", null, `已选 ${chosen.length} 个账号 · 新账号需手动加入`),
 						e("div", { className: "ua-list" }, options.map((id) => {
-							const card = cardsById.get(id);
+							const row = byId.get(id);
+							const card = row?.p;
 							const account = card?.account;
 							const plan = eligibleAutoPlan(card);
+							const network = awaitingNetwork(card);
 							const showSnapshot = account?.displayName && account.displayName !== account.label;
 							return e("label", { key: id, className: "ua-row" },
 								e("input", { type: "checkbox", checked: chosen.includes(id), onChange: (event) => {
@@ -721,17 +803,19 @@ window.__ModuleLoader__.load({
 									setDraft((prev) => ({ ...prev, accountIds: checked
 										? [...new Set([...prev.accountIds, id])] : prev.accountIds.filter((entry) => entry !== id) }));
 								} }),
-								e("span", null, account?.displayName || accountName(account),
+								e("span", null, account?.displayName || nameOf(id),
 									id === activeId ? e("span", { className: "ua-current" }, "当前使用") : null),
 								e("span", { className: "ua-snapshot" }, showSnapshot ? `快照 ${account.label}` : null),
-								e("span", { className: "ua-plan" }, plan ?? (pendingPlan(card) ? ({ plus: "Plus", prolite: "Pro Lite" }[card.plan] ?? "待确认") : "不可参与")));
+								e("span", { className: "ua-plan" }, plan ?? (network ? ({ plus: "Plus", prolite: "Pro Lite" }[card.plan] ?? "待确认") : "—")),
+								rosterStatus(row));
 						}))),
 					selectionHint || needsActive ? e("div", { role: "status", className: "ua-notice" }, selectionHint || activeHint) : null,
 					e("details", null,
 						e("summary", null, "换号规则"),
 						e("ul", null,
 							e("li", null, "只在已选账号间切换，影响所有 GPT 会话的新请求。不更改模型，不因网络错误换号。"),
-							e("li", null, "仅在明确额度耗尽后自动切换。每 5 分钟评估热备，优先选择周剩余额度多、重置时间近的账号。"),
+							e("li", null, "仅在明确额度耗尽或登录失效时自动切换。每 5 分钟评估热备，优先选择周剩余额度多、重置时间近的账号。"),
+							e("li", null, "登录失效后先接力，再后台尝试续期。重新检查只验证现有登录凭据与额度，不续期、不切换账号。"),
 							e("li", null, "备用账号 5 小时已用 ≥ 80% 时冷却，不参与自动接力。当前账号不提前切换。"),
 							e("li", null, "手动切换不会暂停自动换号。切到名单外的账号前，请先加入参与名单或关闭自动换号。关闭后，手动切换不会开启它。"),
 							e("li", null, "开启期间，目标账号套餐或额度无法确认时不能切换。"))),
@@ -823,6 +907,7 @@ window.__ModuleLoader__.load({
 					if (data?.ok !== true || !Array.isArray(data.providers)) throw new Error("invalid quota snapshot");
 					if (current()) setState((prev) => ({ ...prev, data: mergeQuery(prev.data, data, lane),
 						error: conflict && !silent ? "账号状态已变化，请确认后重新查询。" : prev.error }));
+					if (!conflict && current() && payload.accountTag) return data.providers.find(p => p.id === payload.id && p.accountTag === payload.accountTag);
 				} catch {
 					if (current() && !silent) setState((prev) => ({ ...prev, error: "查询失败，请稍后重试。" }));
 				} finally {
@@ -1047,7 +1132,7 @@ window.__ModuleLoader__.load({
 			}, []);
 			// A visible panel can recover even with automatic switching disabled.
 			const currentCard = activeCodex(state.data);
-			const activeProbe = currentCard?.accountTag === state.data?.activeAccountTag && !currentCard?.authBlocked
+			const activeProbe = currentCard?.accountTag === state.data?.activeAccountTag && !authIssue(currentCard)
 				&& (awaitingNetwork(currentCard) || state.data?.networkUnavailable);
 			// Once reachable, drain only unresolved roster reads, oldest first. No bulk replay.
 			const probe = activeProbe ? currentCard : auto?.mode === "on" && !state.data.networkUnavailable
@@ -1152,7 +1237,8 @@ window.__ModuleLoader__.load({
 							queryAll: () => query("openai-codex", { id: "codex-all", scope: "quota" }),
 							queryDisabled: writing || !!pending, queryingAll: pending?.id === "codex-all" }),
 						auto ? e(AutoSwitchControls, { auto, offline: state.data.networkUnavailable, cards: codexCards, rows, activeId: active?.id, disabled,
-							operation: state.autoOperation, onChange: configureAutoSwitch }) : null) : null,
+							operation: state.autoOperation, onChange: configureAutoSwitch, checkingId: pending?.scope === "quota" ? pending.id : null,
+							onRecheck: (p) => query("openai-codex", { id: p.id, accountTag: p.accountTag, scope: "quota" }) }) : null) : null,
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 

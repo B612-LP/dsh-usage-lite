@@ -35,6 +35,7 @@ async function setup(t, plans = ['plus', 'plus', 'plus']) {
   const auto = createCodexAuto({ statePath, accounts: async () => structuredClone(entries), supported: () => true,
     credentials: () => ({ modifyRecord: async (_, cb) => cb() }),
     models: () => hooks.models, cachedProviders: () => [...cards.values()],
+    onAuthSwitched: (entry) => hooks.authSwitched?.(entry),
     queryCatalog: async ({ accountId }) => { calls.push(`models:${accountId}`); return hooks.catalog(accountId); },
     observeQuota: (entry, value) => cache(entry.payload.accountId, value),
     queryQuota: async ({ accountId }) => { calls.push(`quota:${accountId}`); return hooks.query(accountId); },
@@ -180,7 +181,113 @@ test('confirmed exhaustion commits before any remote read, coalesces requests an
   await h.auto.tick();
   assert.equal(h.hot(), 'openai-codex:c');
   assert.equal(h.calls.filter((c) => c.startsWith('commit:')).length, 1);
-  assert.deepEqual(h.store.read().lastSwitch, { from: 'a', to: 'b', at: Date.now() });
+  assert.deepEqual(h.store.read().lastSwitch, { from: 'a', to: 'b', at: Date.now(), reason: 'exhausted' });
+});
+
+const unauthorized = { status: 'error', unauthorized: true, errorKind: 'auth' };
+const auth = (h, options) => h.recover({ reason: 'auth', sourceFingerprint: h.auto.fingerprint(h.entries[0].payload), ...options });
+
+test('invalidated OAuth switches locally once, quarantines before refill and never waits for repair', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick(); h.calls.length = 0;
+  const repair = deferred();
+  let departed;
+  h.hooks.authSwitched = (entry) => {
+    departed = entry;
+    h.calls.push('quarantine');
+    h.cache('a', { ...quota(), authBlocked: true });
+    return repair.promise;
+  };
+  const first = auth(h);
+  const second = auth(h, { confirmed: false });
+  assert.deepEqual(await Promise.all([first, second]), [true, true]);
+  await h.auto.tick();
+  assert.deepEqual(h.calls, ['commit:b', 'quarantine', 'quota:c', 'models:c']);
+  assert.equal(departed.id, 'openai-codex:a');
+  assert.equal(departed.account.active, true);
+  assert.ok(h.auto.renewalGuard(h.entries).backups.some((e) => e.id === departed.id));
+  const receipt = { from: 'a', to: 'b', at: Date.now(), reason: 'auth' };
+  assert.deepEqual(h.auto.view(h.entries, []).lastSwitch, receipt);
+  const state = h.store.read();
+  assert.throws(() => h.store.write(state, { ...state, lastSwitch: { ...receipt, reason: 'untrusted' } }));
+  assert.equal(await auth(h), true);
+  h.entries[1].payload.access = 'replaced';
+  assert.equal(await auth(h), false);
+  repair.resolve();
+});
+
+test('ambiguous auth verifies the source once, never treats quota, 403 or network as proof', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick(); h.calls.length = 0;
+  for (const result of [quota(), blocked(), { status: 'error', errorKind: 'blocked' }, { status: 'error', errorKind: 'network' }]) {
+    h.replies.a = result;
+    assert.equal(await auth(h, { confirmed: false }), false);
+  }
+  h.replies.a = unauthorized;
+  h.hooks.authSwitched = () => { throw Error('repair unavailable'); };
+  assert.deepEqual(await Promise.all([auth(h, { confirmed: false }), auth(h, { confirmed: false })]), [true, true]);
+  assert.deepEqual(h.calls.slice(0, 6), [...Array(5).fill('quota:a'), 'commit:b']);
+  assert.equal(h.store.read().lastSwitch.reason, 'auth');
+});
+
+test('explicit auth preempts a slow probe; a late result cannot overwrite quarantine', async (t) => {
+  const h = await setup(t);
+  const started = deferred(), pending = deferred();
+  await h.auto.tick();
+  h.hooks.query = (id) => { if (id === 'a') { started.resolve(); return pending.promise; } return h.replies[id]; };
+  h.hooks.authSwitched = () => h.cache('a', { ...unauthorized, authBlocked: true });
+  const probe = auth(h, { confirmed: false });
+  await started.promise;
+  assert.deepEqual(await Promise.all([probe, auth(h)]), [true, true]);
+  pending.resolve(quota());
+  await h.auto.tick();
+  assert.ok(h.cards.get('a').authBlocked);
+  assert.equal(h.calls.filter((s) => s === 'commit:b').length, 1);
+});
+
+test('rotation before the error or during 401 verification never switches or blocks the new grant', async (t) => {
+  const h = await setup(t);
+  await h.auto.tick(); h.calls.length = 0;
+  const sourceFingerprint = h.auto.fingerprint(h.entries[0].payload);
+  h.entries[0].payload.refresh = 'rotated';
+  assert.equal(await auth(h, { sourceFingerprint }), false);
+  assert.deepEqual(h.calls, []);
+  h.hooks.query = () => { h.entries[0].payload.access = 'rotated-again'; return unauthorized; };
+  assert.equal(await auth(h, { confirmed: false }), false);
+  assert.deepEqual(h.calls, ['quota:a']);
+  assert.equal(h.cards.has('a'), false);
+  assert.equal(h.store.read().lastSwitch, null);
+});
+
+test('only confirmed auth may depart an expired grant, still checking the current and target grants at commit', async (t) => {
+  const h = await setup(t);
+  h.entries[0].payload.expires = Date.now() - 1;
+  await h.auto.tick();
+  assert.equal(await h.recover(), false);
+  h.auto.invalidateSchedule(); await h.auto.tick();
+  h.hooks.beforeCommit = () => { h.entries[0].payload.refresh = 'new'; };
+  assert.equal(await auth(h), false);
+  h.entries[1].payload.expires = Date.now() + 10 * minute + 1000;
+  h.auto.invalidateSchedule(); await h.auto.tick();
+  h.hooks.beforeCommit = () => h.advance(1000);
+  assert.equal(await auth(h), false);
+  h.hooks.beforeCommit = null;
+  h.auto.invalidateSchedule();
+  assert.equal(await auth(h), true);
+  assert.deepEqual(h.calls.filter((s) => s.startsWith('commit:')), ['commit:c']);
+});
+
+test('blocked auth takes priority over fresh samples and previously hot standby evidence', async (t) => {
+  const h = await setup(t);
+  const b = h.entries[1];
+  h.cache('b', { ...quota(), authBlocked: true });
+  await h.auto.tick(new Map([[accountTag('b'), { fingerprint: h.auto.fingerprint(b.payload), quota: quota(), checkedAt: Date.now() }]]));
+  assert.deepEqual(h.calls, ['quota:c', 'models:c']);
+  assert.equal(h.hot(), 'openai-codex:c');
+  h.cache('c', { ...quota(), authBlocked: true });
+  assert.equal(h.hot(), undefined);
+  assert.equal(await auth(h), false);
+  assert.equal(h.store.read().lastSwitch, null);
 });
 
 test('ordinary limits need a fresh blocked window, and Retry-After survives invalidation', async (t) => {

@@ -65,7 +65,9 @@ test("queries accounts independently; expired snapshots never send requests or r
     const card = cards.find((p) => p.account.label === label);
     assert.equal(card.status, "error");
     assert.match(card.error, new RegExp(label));
-    assert.match(card.error, /切换.*重新登录/);
+    assert.equal(card.authBlocked, true);
+    assert.match(card.error, /登录凭据已过期或失效.*额度查询不会刷新令牌/);
+    assert.doesNotMatch(card.error, /切换.*重新登录/);
   }
   // Either the credential expiry or JWT expiry can mark an account expired.
   assert.equal(h.requests.length, 2);

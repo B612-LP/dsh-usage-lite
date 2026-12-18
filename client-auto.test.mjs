@@ -267,7 +267,8 @@ test('rules are tucked into the editor and do not promise an automatic pause', (
   assert.match(copy, /额度无法确认时不能切换/);
   assert.match(copy, /先加入参与名单或关闭自动换号/);
   assert.match(copy, /手动切换不会开启/);
-  assert.match(copy, /明确额度耗尽.*每 5 分钟评估热备/);
+  assert.match(copy, /明确额度耗尽或登录失效.*每 5 分钟评估热备/);
+  assert.match(copy, /先接力.*后台尝试续期.*重新检查.*不续期、不切换账号/);
   assert.match(copy, /备用账号 5 小时已用 ≥ 80% 时冷却.*当前账号不提前切换/);
   assert.doesNotMatch(copy, /手动换号会暂停自动换号|95%/);
 });
@@ -276,7 +277,8 @@ test('pending plans direct to the quota query; saved but ineligible accounts can
   const app = setup({ data: snapshot('on', [...roster, ineligible[3].id]) });
   button(app, '参与名单').props.onClick();
   assert.equal(checkbox(app, 'stale').props.checked, true);
-  assert.match(text(app.render()), /套餐无法确认或不符合条件/);
+  assert.match(text(options(app)[0]), /stale.*额度待确认/);
+  assert.match(text(app.render()), /先处理名单顶部的异常账号/);
   assert.equal(button(app, '保存参与账号').props.disabled, true);
   choose(app, 'stale', false);
   assert.equal(checkbox(app, 'stale'), undefined);
@@ -338,7 +340,8 @@ test('rejected roster eligibility reconciles from off, preserves the draft, and 
   await button(app, '开启自动换号').props.onClick();
   assert.deepEqual(app.calls.map(({ url }) => url.split('?')[0]), [route, quota]);
   assert.equal(app.state.data, changed);
-  assert.match(text(app.render()), /部分已选账号的套餐无法确认或不符合条件/);
+  assert.match(text(options(app)[0]), /alpha.*套餐不符合条件/);
+  assert.doesNotMatch(text(app.render()), /部分已选账号|个异常/); // draft is not a live roster
   assert.equal(checkbox(app, 'alpha').props.checked, true);
   assert.equal(checkbox(app, 'beta').props.checked, true);
   assert.equal(checkbox(app, 'spare').props.checked, false);
@@ -420,13 +423,121 @@ test('network uncertainty never disqualifies selected plans or authorizes a save
   for (const networkUnavailable of [true, false]) {
     app.updateData({ ...data, networkUnavailable });
     assert.doesNotMatch(text(app.render()), /套餐无法确认|不可参与|账号不足|请求超时/);
-    assert.match(text(options(app)), /Pro Lite/);
+    assert.match(text(options(app)), /Pro Lite.*网络异常，等待恢复/);
+    assert.doesNotMatch(text(app.render()), /个异常|重新检查 beta/);
     assert.equal(button(app, '保存参与账号').props.disabled, true);
   }
   app.updateData({ ...data, providers: [plus, { ...pending, failureKind: 'auth', error: '需要登录' }, spare] });
-  assert.match(text(app.render()), /套餐无法确认/);
+  assert.match(text(options(app)[0]), /beta.*登录失效/);
+  assert.match(text(app.render()), /1 个异常/);
   app.updateData({ ...data, networkUnavailable: false, providers: [plus, lite, spare] });
   assert.equal(button(app, '保存参与账号').props.disabled, false);
+});
+
+test('collapsed summary names only roster problems; auth takes precedence over stale standby, cache and network', () => {
+  const failed = { ...lite, account: { ...lite.account, displayName: '备用乙' }, accountTag: 'tag-beta',
+    status: 'stale', failureKind: 'timeout', authBlocked: true, error: 'private error details' };
+  const other = { ...ineligible[0], accountTag: 'tag-free' };
+  const outside = { ...ineligible[3], failureKind: 'auth' };
+  const data = snapshot('on', [plus.id, other.id, spare.id, failed.id], { providers: [plus, spare, other, outside, failed] });
+  data.autoSwitch.standby = { id: failed.id, checkedAt: now, validUntil: now + 60_000 };
+  data.autoSwitch.reserve = { [spare.id]: { status: 'cooling', validUntil: now + 60_000 } };
+  const app = setup({ data });
+  assert.match(text(app.render()), /4 个账号参与.*1 个冷却中.*热备未就绪.*2 个异常.*备用乙.*登录失效.*free.*套餐不符合/);
+  assert.doesNotMatch(text(app.render()), /已就绪|stale|private error|tag-beta|部分已选账号/);
+  button(app, '参与名单').props.onClick();
+  assert.match(text(options(app)[0]), /备用乙.*快照 beta.*登录失效/);
+  assert.match(text(options(app)[1]), /free.*套餐不符合条件/);
+  assert.match(text(options(app)), /spare.*冷却中/);
+  choose(app, '备用乙', false);
+  assert.match(text(app.render()), /2 个异常.*备用乙.*登录失效/);
+  assert.equal(app.calls.length, 0);
+});
+
+test('missing snapshots and rejected quota reads are named, not treated as failed logins or rechecked without tags', () => {
+  const unavailable = { ...lite, status: 'error', failureKind: 'blocked', error: 'private details' };
+  const data = snapshot('on', [...roster, 'openai-codex:gone'], { providers: [plus, unavailable] });
+  const app = setup({ data });
+  assert.match(text(app.render()), /2 个异常.*beta.*额度查询被拒绝.*快照 gone.*未找到账号快照/);
+  assert.doesNotMatch(text(app.render()), /重新授权|登录失效|private details/);
+  assert.equal(button(app, '重新检查'), undefined);
+  button(app, '参与名单').props.onClick();
+  assert.match(text(options(app)[1]), /快照 gone.*未找到账号快照/);
+  assert.equal(button(app, '保存参与账号').props.disabled, true);
+});
+
+test('auth states distinguish background renewal, uncertainty, verification and manual reauthorization', () => {
+  const failed = { ...lite, accountTag: 'tag-beta', authBlocked: true }; // even a stale ok flag is not authority
+  const data = snapshot('on', roster, { providers: [plus, failed, spare] });
+  const app = setup({ data });
+  button(app, '参与名单').props.onClick();
+  choose(app, 'spare');
+  for (const [authRecovery, label] of [['renewing', /自动续期中/], ['uncertain', /续期结果待核实/],
+    ['verify', /续期后待复核/], ['reauthorize', /需要重新授权.*设置 → 模型.*重新登录/]]) {
+    app.updateData({ ...data, providers: [plus, { ...failed, authRecovery }, spare] });
+    assert.match(text(options(app)[0]), label);
+    assert.match(text(nodes(app.render(), n => n.props?.className === 'ua-issues')), label);
+    assert.equal(!!button(app, '重新检查'), authRecovery !== 'renewing');
+    assert.equal(button(app, '重新授权'), undefined);
+    assert.equal(button(app, '保存参与账号').props.disabled, true);
+  }
+  assert.equal(app.calls.length, 0);
+});
+
+test('recheck is a single tagged quota request, not a renewal, switch or roster mutation', async () => {
+  const failed = { ...lite, status: 'error', failureKind: 'auth', accountTag: 'tag-beta' };
+  const data = snapshot('on', roster, { providers: [plus, failed, spare] });
+  const wait = deferred();
+  const app = setup({ data, fetch: () => wait.promise });
+  button(app, '参与名单').props.onClick();
+  choose(app, 'spare');
+  const recheck = button(app, '重新检查');
+  assert.equal(recheck.props['aria-label'], '重新检查 beta');
+  const pending = recheck.props.onClick();
+  await recheck.props.onClick();
+  assert.equal(button(app, '检查中…').props.disabled, true);
+  assert.equal(button(app, '保存参与账号').props.disabled, true);
+  wait.resolve(response({ ...data, providers: [plus, { ...lite, accountTag: 'tag-beta' }, spare] }));
+  await pending;
+  assert.match(text(app.render()), /beta · 已复查：已恢复/);
+  assert.equal(app.calls.length, 1);
+  const [{ url, opts }] = app.calls;
+  assert.equal(url, '/usage-lite/quotas/refresh');
+  assert.equal(opts.method, 'POST');
+  assert.equal(opts.headers['x-usage-lite-action'], 'refresh-quota');
+  assert.deepEqual(JSON.parse(opts.body), { id: lite.id, accountTag: 'tag-beta', scope: 'quota' });
+  assert.equal(app.prompts.length, 0);
+  assert.doesNotMatch(text(app.render()), /个异常|检查中/);
+  assert.equal(checkbox(app, 'spare').props.checked, true);
+  assert.equal(button(app, '保存参与账号').props.disabled, false);
+});
+
+test('explicit recheck confirms a persistent failure without mistaking an outage for a fresh rejection', async () => {
+  const failed = { ...lite, accountTag: 'tag-beta', status: 'error', failureKind: 'auth', authBlocked: true };
+  const data = snapshot('on', roster, { providers: [plus, failed] });
+  const app = setup({ data });
+  assert.doesNotMatch(text(app.render()), /已复查/);
+  await button(app, '重新检查').props.onClick();
+  assert.match(text(app.render()), /beta · 已复查：登录仍失效/);
+  data.providers = [plus, { ...failed, failureKind: 'timeout' }];
+  await button(app, '重新检查').props.onClick();
+  assert.match(text(app.render()), /beta · 已复查：网络异常，未能确认登录状态/);
+});
+
+test('history resolves snapshot labels, disambiguates duplicate names, and never invents an old reason', () => {
+  const alias = (p, displayName) => ({ ...p, account: { ...p.account, displayName } });
+  const data = snapshot('on', roster, { providers: [alias(plus, '甲'), alias(lite, '乙')] });
+  const app = setup({ data });
+  button(app, '参与名单').props.onClick();
+  const history = () => text(nodes(app.render(), n => n.props?.className === 'ua-meta'));
+  data.autoSwitch.lastSwitch = { from: 'beta', to: 'alpha', at: now, reason: 'auth' };
+  assert.match(history(), /乙 → 甲.*登录失效/);
+  data.providers[1] = alias(lite, '甲');
+  data.autoSwitch.lastSwitch.reason = 'exhausted';
+  assert.match(history(), /甲（快照：beta） → 甲（快照：alpha）.*额度耗尽/);
+  data.autoSwitch.lastSwitch = { from: 'removed', to: 'alpha', at: now };
+  assert.match(history(), /removed → 甲/);
+  assert.doesNotMatch(history(), /登录失效|额度耗尽/);
 });
 
 test('visible panel retries only unresolved quota and stops after recovery', async () => {

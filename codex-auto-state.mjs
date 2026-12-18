@@ -53,10 +53,15 @@ function validateCore(next) {
   // A paused roster may become incomplete after a safe removal; only an active
   // roster must satisfy the switching prerequisites.
   if (mode === "on" && (entries.length < 2 || !entries.some(({ plan }) => plan === "plus"))) fail("INVALID");
-  if (lastSwitch !== null && (!exactKeys(lastSwitch, ["from", "to", "at"])
-      || !textValid(lastSwitch.from) || !textValid(lastSwitch.to)
-      || !Number.isSafeInteger(lastSwitch.at) || lastSwitch.at < 0 || lastSwitch.at > 8_640_000_000_000_000)) fail("INVALID");
-  return { mode, roster: entries, lastSwitch: lastSwitch && { from: lastSwitch.from, to: lastSwitch.to, at: lastSwitch.at } };
+  // Version 1 receipts written before authentication recovery have no reason.
+  if (lastSwitch !== null) {
+    const legacy = exactKeys(lastSwitch, ["from", "to", "at"]);
+    if (!legacy && (!exactKeys(lastSwitch, ["from", "to", "at", "reason"])
+        || !["auth", "exhausted"].includes(lastSwitch.reason))) fail("INVALID");
+    if (!textValid(lastSwitch.from) || !textValid(lastSwitch.to)
+        || !Number.isSafeInteger(lastSwitch.at) || lastSwitch.at < 0 || lastSwitch.at > 8_640_000_000_000_000) fail("INVALID");
+  }
+  return { mode, roster: entries, lastSwitch: lastSwitch && { ...lastSwitch } };
 }
 
 function access(operation) {

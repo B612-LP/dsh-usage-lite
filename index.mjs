@@ -23,7 +23,7 @@ import { registerCodexRecovery } from "./codex-recovery.mjs";
 import { MAX_ROSTER } from "./codex-auto-state.mjs";
 import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
 import { createCodexAutoLogger } from "./codex-auto-log.mjs";
-import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, tokenAccountId } from "./codex-renewal.mjs";
+import { accessExpired, accountTag, canModifyCodex, CodexRenewalError, createRenewalJournal, jwtClaims, renewActiveCodex, sameGrant, tokenAccountId } from "./codex-renewal.mjs";
 import { codexProxy, createQuotaTransport, createTokenRefresher } from "./quota-transport.mjs";
 
 export const name = "dsh-usage-lite";
@@ -558,7 +558,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const accountId = typeof payload?.accountId === "string" ? payload.accountId : null;
     const relogin = account.active
       ? "当前账号登录凭据已过期或失效：可点「续期当前账号」，或到设置 → 模型重新登录"
-      : `账号「${account.label}」登录凭据已过期：请切换到此账号并重新登录后再查（额度查询不会刷新令牌）`;
+      : `账号「${account.displayName || account.label}」登录凭据已过期或失效，请检查登录状态（额度查询不会刷新令牌）`;
     if (accountId && accessExpired(payload)) return { ...base, status: "error", expired: true, errorKind: "auth", error: relogin };
     if (!access || !accountId) {
       return { ...base, status: "unconfigured", error: "未找到 Codex 登录凭据，请到设置 → 模型登录" };
@@ -839,13 +839,14 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       const { accountTag: tag, ...identity } = source;
       const { accountTag: _, ...cached } = cachedQuota(snapshot, identity.id, tag) ?? {};
       return { ...quotaBase(), ...cached, ...identity,
+        ...(cached.authBlocked && repairing?.id === identity.id && repairing.tag === tag ? { authRecovery: 'renewing' } : {}),
         ...(dueOnOpen(source, cached) ? { refreshOnOpen: true } : {}),
         ...(identity.providerId === "openai-codex" ? { accountTag: tag, subscription: cached.subscription ?? subscriptionBase() } : {}) };
     });
     const autoSwitch = auto.view(accounts, providers);
     if (autoSwitch.mode === 'on') {
       const warnings = accounts.filter(e => !e.account.active && autoSwitch.accountIds.includes(e.id)
-        && renewalFailures.get(e.id)?.key === grantKey(e)).map(e => e.account.displayName || e.account.label);
+        && !cardFor(e)?.authBlocked && renewalFailures.get(e.id)?.key === grantKey(e)).map(e => e.account.displayName || e.account.label);
       if (warnings.length) autoSwitch.status += ` · 备用账号续期未完成，请检查登录：${warnings.join('、')}`;
     }
     return { version: QUOTA_VERSION, networkUnavailable: snapshot.networkUnavailable === true, queriedAt: snapshot.queriedAt, canSwitch: canSwitch(), canRenew: renewable,
@@ -985,6 +986,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
           card.lastFailureAt = now;
           card.failureKind = errorKind ?? "unknown";
           if (unauthorized || errorKind === "auth" || cached?.authBlocked) card.authBlocked = true;
+          if (cached?.authRecovery && !card.authRecovery) card.authRecovery = cached.authRecovery;
           if (cached?.status === "ok") card.lastGood = rankingSnapshot(cached);
           else if (cached?.lastGood) card.lastGood = cached.lastGood;
         }
@@ -1029,6 +1031,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       for (const entry of entries) {
         const identity = codexIdentity(entry);
         if (skipFresh(identity)) return;
+        if (scope === 'quota' && repairing?.id === entry.id && repairing.tag === identity.accountTag) continue;
         jobs.push(refreshCard(identity, scope, () => scope === "subscription"
           ? queryCodexSubscription(entry.payload)
           : queryCodexQuota(entry.payload, entry.account, { strictIdentity: true })));
@@ -1102,6 +1105,16 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       updateCard(codexIdentity(entry), { quota, order });
       void persistQuotas();
     },
+    onAuthSwitched(entry) {
+      // Quarantine synchronously before the replacement standby is elected.
+      // Only a committed handoff can enqueue an early rotation, never a GET,
+      // a quota probe or an old failure loaded from disk.
+      const departed = { ...entry, account: { ...entry.account, active: false } };
+      updateCard(codexIdentity(departed), { quota: authError() });
+      void persistQuotas();
+      repairs.set(entry.id, grantKey(entry));
+      setImmediate(() => { void maintainBackups(); });
+    },
     trySwitch: async (body) => {
       if (switchingAccount || manualFlight) return null;
       switchingAccount = true;
@@ -1129,25 +1142,60 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   const grantKey = ({ payload }) => createHash('sha256').update(JSON.stringify([
     payload.accountId, payload.access, payload.refresh, payload.expires,
   ])).digest('hex');
-  let nextRenewal = 0, maintaining = false;
+  const repairs = new Map();
+  const cardFor = entry => cachedQuota(quotaSnapshot, entry.id, activeTagOf(entry));
+  const authError = authRecovery => ({ ...failedQuota('登录已失效，已暂停参与调度'), errorKind: 'auth', authRecovery });
+  let nextRenewal = 0, maintaining = false, repairing = null;
+
+  // Read the saved grant back, never the departed live record. Verify outside
+  // the credential lock and discard observations for a changed snapshot.
+  async function verifyBackup(target) {
+    const current = async () => auto.renewalGuard(await discoverCodexAccounts(dshHome))?.backups
+      .find(e => e.id === target.id && activeTagOf(e) === activeTagOf(target));
+    const entry = await current();
+    if (!entry || quotasClosed) return;
+    const order = nextObservation();
+    let quota = await queryCodexQuota(entry.payload, entry.account, { strictIdentity: true })
+      .catch(() => ({ ...failedQuota(genericQuotaError), errorKind: 'network' }));
+    if (quotasClosed || !sameGrant(entry.payload, (await current())?.payload)) return;
+    if (quota.status !== 'ok') quota = { ...quota, authRecovery: 'verify' };
+    if (updateCard(codexIdentity(entry), { quota, order })) auto.observeManualQuota(activeTagOf(entry), quota);
+    await persistQuotas();
+  }
+
   async function maintainBackups() {
     const now = Date.now();
-    if (quotaSnapshot?.networkUnavailable || maintaining || quotasClosed || switchingAccount || manualFlight || (nextRenewal > now && nextRenewal - now <= 300_000)) return;
+    if (quotaSnapshot?.networkUnavailable || maintaining || quotasClosed || switchingAccount || manualFlight) return;
+    const scheduled = !(nextRenewal > now && nextRenewal - now <= 300_000);
+    if (!repairs.size && !scheduled) return;
     maintaining = true;
-    nextRenewal = now + 300_000;
+    if (scheduled) nextRenewal = now + 300_000;
     try {
-      if (!await canRenew()) return;
+      if (!await canRenew()) { repairs.clear(); return; }
       const entries = await discoverCodexAccounts(dshHome);
       const guard = auto.renewalGuard(entries);
-      if (!guard || switchingAccount || manualFlight) return;
-      const target = guard.backups.filter(e => accessExpired(e.payload, now + 86_400_000)
-        && renewalFailures.get(e.id)?.key !== grantKey(e))
+      if (!guard) { repairs.clear(); return; }
+      if (switchingAccount || manualFlight) return;
+      for (const [id, key] of repairs) {
+        if (!guard.backups.some(e => e.id === id && grantKey(e) === key && cardFor(e)?.authBlocked)) repairs.delete(id);
+      }
+      const urgent = guard.backups.find(e => repairs.has(e.id));
+      if (!urgent && !scheduled) return;
+      const target = urgent ?? guard.backups.filter(e => accessExpired(e.payload, now + 86_400_000)
+        && !cardFor(e)?.authRecovery && renewalFailures.get(e.id)?.key !== grantKey(e))
         .sort((a, b) => Number(a.payload.expires) - Number(b.payload.expires))[0];
-      if (!target) return;
+      if (!target) {
+        const pending = guard.backups.find(e => cardFor(e)?.authRecovery === 'verify'
+          && ['timeout', 'network', 'server'].includes(cardFor(e).failureKind) && now - cardFor(e).lastFailureAt >= 300_000);
+        if (pending) await verifyBackup(pending);
+        return;
+      }
       const active = activeOf(entries);
-      const tag = accountTag(target.payload.accountId);
+      const tag = activeTagOf(target);
+      const blocked = cardFor(target)?.authBlocked;
+      if (blocked) repairing = { id: target.id, tag };
       try {
-        await renewBackup({ dshHome, id: target.id, expectedTargetAccountTag: tag,
+        await renewBackup({ dshHome, id: target.id, expectedTargetAccountTag: tag, authFailure: Boolean(urgent),
           expectedActiveId: active.id, expectedActiveAccountTag: activeTagOf(active),
           discover: discoverCodexAccounts, credentials: credentials(), refreshTokens, journal,
           beforeRefresh() {
@@ -1156,15 +1204,27 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
             if (switchingAccount || manualFlight) throw new AccountSwitchError('账号操作进行中', 409);
           },
         }, target.payload);
-        renewalFailures.delete(target.id);
-        log('info', `Codex backup renewed: ${tag.slice(0, 8)}`);
       } catch (error) {
         if (error?.status === 409) return;
-        renewalFailures.set(target.id, { key: grantKey(target) });
+        repairs.delete(target.id);
+        if (blocked) {
+          const phase = error instanceof CodexRenewalError && error.kind === 'rejected' ? 'reauthorize' : 'uncertain';
+          updateCard(codexIdentity(target), { quota: authError(phase) });
+          await persistQuotas();
+        } else renewalFailures.set(target.id, { key: grantKey(target) });
         log('warn', `Codex backup renewal requires attention: ${tag.slice(0, 8)}`);
+        return;
+      }
+      repairs.delete(target.id);
+      renewalFailures.delete(target.id);
+      log('info', `Codex backup renewed: ${tag.slice(0, 8)}`);
+      if (blocked) {
+        updateCard(codexIdentity(target), { quota: authError('verify') });
+        void persistQuotas();
+        await verifyBackup(target);
       }
     } catch { log('warn', 'Codex backup maintenance unavailable'); }
-    finally { maintaining = false; }
+    finally { maintaining = false; repairing = null; }
   }
 
   ctx.effect(() => registerCodexRecovery(ctx, auto), "dsh-usage-lite: Codex recovery");

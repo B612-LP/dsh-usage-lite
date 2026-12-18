@@ -60,7 +60,7 @@ function reserveView(roster, entries, providers, now = Date.now()) {
     const row = (status, details) => [member.id, { status, ...details }];
     if (entry?.account.active) return row("current");
     if (!matches(entry, member)) return row("unavailable");
-    if ((card?.accountTag && card.accountTag !== member.tag) || card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
+    if (card?.authBlocked || (card?.accountTag && card.accountTag !== member.tag) || card?.plan !== member.plan || !Number.isFinite(card.lastSuccessAt) || card.lastSuccessAt > now) return row("unavailable");
     const short = coolingWindow(card);
     if (short) {
       const resetAt = resetTime(short, card.lastSuccessAt);
@@ -103,7 +103,7 @@ export function codexModelsForHost(ctx) {
 // Diagnostic objects contain only allowlisted values; neither account labels nor
 // raw provider responses/errors are sent to the callback. Account pseudonyms are
 // the first 12 hex digits of the existing account identity hash.
-export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, onNetworkUnavailable, isOffline = () => false, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic }) {
+export function createCodexAuto({ statePath, accounts, credentials, supported, models, queryQuota, queryCatalog, observeQuota, onNetworkUnavailable, isOffline = () => false, nextObservation = () => Date.now(), cachedProviders = () => [], trySwitch, onDiagnostic, onAuthSwitched }) {
   const store = createCodexAutoStore(statePath);
   const viewKey = randomBytes(32);
   const accountRef = (tag) => typeof tag === "string" && /^[0-9a-f]{64}$/.test(tag) ? tag.slice(0, 12) : undefined;
@@ -218,6 +218,11 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         quota = { status: 'error', errorKind: 'network', error: '网络请求失败，请稍后重试' };
       }
       schedule.recordThrottle(tagOf(entry), quota);
+      if (phase === "active") {
+        // A late 401 must not quarantine a grant rotated during the probe.
+        const current = (await accounts()).find((item) => item.account.active);
+        if (current?.id !== entry.id || !sameGrant(current.payload, entry.payload)) return null;
+      }
       if (epoch !== generation || version !== manualVersions.get(tagOf(entry))) return null;
       observeQuota(entry, quota, order);
       if (phase) { try { emit(quotaEvent(quota, tagOf(entry), phase)); } catch {} }
@@ -409,6 +414,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const now = Date.now();
     const selected = models();
     return hot.checkedAt <= now && now < hot.validUntil && schedule.due(hot.tag, now)
+      && !cachedProviders().some((card) => card.accountTag === hot.tag && card.authBlocked)
       && fingerprint(fields) === hot.fingerprint && !accessExpired(fields, now + SWITCH_MARGIN)
       && selected?.length && modelKey(selected) === hot.modelKey && selected.every((model) => hot.catalog.includes(model))
       && codexAutoTargetEligible(hot.quota, hot.plan);
@@ -447,7 +453,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       const reused = sample && sample.fingerprint === fingerprint(entry.payload)
         && now >= sample.checkedAt && now - sample.checkedAt < KEEPALIVE ? sample : null;
       const cached = cards.find((p) => p.id === id && p.accountTag === tag);
-      if (!reused && cached?.authBlocked) continue;
+      if (cached?.authBlocked) continue;
       // A stale snapshot may order probes, never populate reused or hot.
       const history = cached?.status === 'stale' && ['network', 'timeout', 'server', 'blocked', 'rate_limit'].includes(cached.failureKind)
         ? cached.lastGood : cached;
@@ -682,7 +688,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
           || Date.now() - startedAt > 45_000) fail(NO_TARGET);
     };
     let prepared = false;
-    emit({ type: "switch-attempt", account, intent: "exhausted", ...codexAutoWeeklyRanking(hot.quota, startedAt) });
+    const reason = job.reason;
+    emit({ type: "switch-attempt", account, intent: reason, ...codexAutoWeeklyRanking(hot.quota, startedAt) });
     try {
       const result = await trySwitch({ id: hot.id, expectedActiveId: active.id, expectedActiveAccountTag: source.tag,
         expectedTargetAccountTag: hot.tag, allowRefresh: false,
@@ -698,7 +705,8 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         },
         beforeCommit(current) {
           check(target.payload);
-          if (!prepared || !sameGrant(currentGrant, current) || !current.access || !(Number(current.expires) > Date.now()) || accessExpired(current)) {
+          if (!prepared || !sameGrant(currentGrant, current) || !current.access || !(Number(current.expires) > 0)
+              || (reason !== "auth" && accessExpired(current))) {
             emit({ type: "candidate-excluded", account, phase: "commit", reason: "commit-precondition" });
             fail(CHECK_FAILED);
           }
@@ -723,20 +731,26 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     const epoch = ++generation;
     standby = note = null;
     nextCheck = 0;
-    schedule.defer(source.tag, job.until ?? Date.now() + KEEPALIVE);
+    if (reason === "exhausted") schedule.defer(source.tag, job.until ?? Date.now() + KEEPALIVE);
     try {
       await credentials().modifyRecord(CODEX_KEY, async () => {
         if (generation !== epoch || disposed) return;
         const latest = requireState();
         if (latest.revision === state.revision) {
-          save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(target), at: Date.now() } });
+          save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(target), at: Date.now(), reason } });
         }
       });
     } catch { emit({ type: "error", phase: "commit", category: "state-write" }); }
     if (epoch === generation && !disposed) {
-      previous = { source: source.tag, target: hot.tag, catalog: hot.catalog };
+      previous = { source: source.tag, sourceFingerprint: fingerprint(currentGrant), target: hot.tag,
+        targetFingerprint: hot.fingerprint, catalog: hot.catalog };
+      if (reason === "auth") {
+        // Quarantine the departed grant synchronously, before electing its
+        // replacement. Repair is best-effort and never on the retry path.
+        try { Promise.resolve(onAuthSwitched?.(active)).catch(() => {}); } catch { /* Already committed. */ }
+      }
       void tick();
-      if (!job.queried) {
+      if (reason === "exhausted" && !job.queried) {
         void learnCooldown(source).catch(() => {});
       }
     }
@@ -753,17 +767,27 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     if (!source || !job.live()) return false;
     if (source.tag !== job.sourceTag) {
       job.catalog = previous?.catalog;
-      return previous?.source === job.sourceTag && previous.target === source.tag && job.covers(previous.catalog);
+      return previous?.source === job.sourceTag && previous.target === source.tag && job.covers(previous.catalog)
+        && (!job.sourceFingerprint || previous.sourceFingerprint === job.sourceFingerprint)
+        && previous.targetFingerprint === fingerprint(active.payload);
     }
-    if (!job.confirmed) {
+    if (job.sourceFingerprint && job.sourceFingerprint !== fingerprint(active.payload)) return false;
+    if (!job.direct()) {
       if (schedule.throttled(source.tag)) return false;
-      const quota = await fresh(active, "active");
+      // A later explicit failure from the same grant need not wait behind
+      // another session's inconclusive 401/429 probe.
+      const quota = await Promise.race([fresh(active, "active"), new Promise((resolve) => { job.wake = resolve; })]);
       assertOn(state);
-      job.queried = true;
-      if (!job.confirmed && !codexAutoExhausted(quota, source.plan)) return false;
-      job.until = coolingUntil(quota, Date.now());
+      job.queried = !!quota;
+      if (quota?.status === "error" && (quota.unauthorized === true || (quota.expired === true && accessExpired(active.payload)))) {
+        job.verified = "auth";
+      } else if (codexAutoExhausted(quota, source.plan)) {
+        job.verified = "exhausted";
+        job.until = coolingUntil(quota, Date.now());
+      }
     }
-    if (!job.live()) return false;
+    job.reason = job.evidence();
+    if (!job.reason || !job.live()) return false;
     let hot = currentStandby(state, active, entries);
     let latest = entries;
     if (!hot) {
@@ -791,29 +815,39 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       return false;
     }
     job.catalog = hot.catalog;
+    job.reason = job.evidence();
     const target = latest.find((entry) => matches(entry, hot));
     return commit(state, active, source, hot, target, job);
   }
 
-  function recover({ sourceTag, confirmed, signal, model } = {}) {
+  function recover({ sourceTag, sourceFingerprint, confirmed, reason = "exhausted", signal, model } = {}) {
     if (isOffline()) return Promise.resolve(false);
     if (signal?.aborted || typeof sourceTag !== "string" || !/^[0-9a-f]{64}$/.test(sourceTag) || typeof confirmed !== "boolean"
+        || !["auth", "exhausted"].includes(reason)
+        || (sourceFingerprint !== undefined && (typeof sourceFingerprint !== "string" || !/^[0-9a-f]{64}$/.test(sourceFingerprint)))
         || (model !== undefined && (typeof model !== "string" || !model.trim()))) return Promise.resolve(false);
-    let job = recoveries.get(sourceTag);
+    const key = `${sourceTag}:${sourceFingerprint ?? ""}`;
+    const caller = { signal, model, confirmed, reason };
+    let job = recoveries.get(key);
     if (!job) {
-      const callers = [{ signal, model }];
-      job = { sourceTag, confirmed, callers, live: () => callers.some((caller) => !caller.signal?.aborted),
-        covers: (catalog) => callers.every((caller) => caller.signal?.aborted || !caller.model || catalog.includes(caller.model)) };
-      recoveries.set(sourceTag, job);
-      job.promise = attempt(job).catch(() => false).finally(() => recoveries.delete(sourceTag));
+      const callers = [caller];
+      const live = (c) => !c.signal?.aborted;
+      const proven = (c) => live(c) && (c.confirmed || c.reason === job.verified);
+      job = { sourceTag, sourceFingerprint, callers,
+        direct: () => callers.some((c) => live(c) && c.confirmed),
+        evidence: () => ["auth", "exhausted"].find((kind) => callers.some((c) => c.reason === kind && proven(c))),
+        live: () => callers.some((c) => job.reason ? c.reason === job.reason && proven(c) : live(c)),
+        covers: (catalog) => callers.every((c) => !live(c) || !c.model || catalog.includes(c.model)) };
+      recoveries.set(key, job);
+      job.promise = attempt(job).catch(() => false).finally(() => recoveries.delete(key));
     } else {
-      job.callers.push({ signal, model });
-      job.confirmed ||= confirmed;
+      job.callers.push(caller);
+      if (confirmed) job.wake?.();
     }
     return job.promise.then((ok) => ok && !signal?.aborted && (!model || !job.catalog || job.catalog.includes(model)));
   }
 
-  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover,
+  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover, fingerprint,
     renewalGuard(entries) {
       const state = snapshot();
       const active = entries.find(e => e.account.active);

@@ -150,11 +150,11 @@ export async function switchCodexAccount(options) { return transact(options); }
 export async function renewBackup(options, expected) {
   if (!expected?.accountId || !options.expectedActiveAccountTag || !options.expectedTargetAccountTag
       || typeof options.beforeRefresh !== 'function') fail('缺少备用账号续期条件', 409);
-  return transact(options, expected);
+  return transact(options, expected, options.authFailure === true);
 }
 
 async function transact({ dshHome, id, expectedActiveId, expectedActiveAccountTag, discover, queryQuota, credentials, refreshTokens, journal,
-  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit, preparedQuota }, renewalOnly) {
+  expectedTargetAccountTag, allowRefresh = true, validateIdentity, beforeRefresh, quotaFailure, validateTarget, beforeCommit, preparedQuota }, renewalOnly, authFailure = false) {
   if (!canModifyCodex(credentials)) fail("当前环境不支持安全切换 Codex 账号", 503);
   if (flights.has(dshHome)) fail("已有账号切换正在进行，请稍候", 409);
   flights.add(dshHome);
@@ -200,7 +200,7 @@ async function transact({ dshHome, id, expectedActiveId, expectedActiveAccountTa
     };
     if (renewalOnly) {
       if (!sameGrant(fields, renewalOnly) || fields.accountId === active?.payload?.accountId
-          || !accessExpired(fields, Date.now() + 86_400_000)) fail('备用凭据已变化或无需续期', 409);
+          || (!authFailure && !accessExpired(fields, Date.now() + 86_400_000))) fail('备用凭据已变化或无需续期', 409);
       await refresh();
       return { expires: fields.expires };
     }

@@ -23,15 +23,15 @@ function setup(recover = async () => true) {
         return { kind: "grant", payload: { type: "oauth", accountId: id } };
       } };
     },
-  }, { recover(args) { calls.push(args); return recover(args); } });
+  }, { fingerprint: (grant) => `fixture:${grant.accountId}`, recover(args) { calls.push(args); return recover(args); } });
   const stream = handlers.get("llm/stream"), error = handlers.get("agent/request-error");
   async function fail(failure = explicit, { provider = "openai-codex", signal = new AbortController().signal,
-    agent = { session: { id: "session" } }, kind = "error", step = 1, turn = 1 } = {}) {
-    const options = Object.freeze({ provider, signal, sessionId: agent.session.id, model: "codex-test" });
+    agent = { session: { id: "session" } }, kind = "error", step = 1, turn = 1, prefix = [] } = {}) {
+    const options = Object.freeze({ provider, signal, sessionId: agent.session?.id ?? agent.id, model: "codex-test" });
     const chunk = Object.freeze({ type: "finish", reason: { kind, failure } });
     const result = [];
-    for await (const item of stream(options, () => [chunk])) result.push(item);
-    assert.deepEqual(result, [chunk]);
+    for await (const item of stream(options, () => [...prefix, chunk])) result.push(item);
+    assert.deepEqual(result, [...prefix, chunk]);
     return (change = {}) => error({ agent, turn, step, provider, signal, failure: structuredClone(failure), ...change }, async () => "default");
   }
   return { calls, dispose, fail, handlers, get reads() { return reads; }, change(value) { id = value; } };
@@ -79,4 +79,38 @@ test("one recovery per agent step, preserving downstream error handling on rejec
   assert.equal(await (await h.fail({ code: "PI_AI_ERROR", message: "Codex error: You have reached your usage limit." }, { ...context, step: 2 }))(), "default");
   assert.deepEqual(await (await h.fail({ status: 429, message: '{"error":{"type":"usage_limit_reached"}}' }, { ...context, turn: 2 }))(), { kind: "retry" });
   assert.deepEqual(h.calls.map((call) => call.confirmed), [true, false, true]);
+});
+
+const invalidated = { code: "AUTH", status: 401, message: "Encountered invalidated oauth token for user, failing request" };
+const generic = { code: "AUTH", status: 401, message: "Invalid API key" };
+
+test("bind auth evidence to the initiating grant, distinguish generic 401 and share the per-step quota budget", async () => {
+  const h = setup();
+  const context = { agent: { id: "session" }, signal: new AbortController().signal };
+  const error = await h.fail(invalidated, context);
+  h.change("second");
+  assert.deepEqual(await error(), { kind: "retry" });
+  assert.equal(await (await h.fail(explicit, context))(), "default");
+  assert.deepEqual(await (await h.fail(generic, { ...context, step: 2 }))(), { kind: "retry" });
+  assert.equal(await (await h.fail(invalidated, context))(), "default");
+  assert.deepEqual(h.calls.map(({ reason, confirmed, sourceFingerprint }) => [reason, confirmed, sourceFingerprint]), [
+    ["auth", true, "fixture:source"], ["auth", false, "fixture:second"],
+  ]);
+  assert.equal(JSON.stringify(h.calls).includes(invalidated.message), false);
+});
+
+test("auth recovery rejects conflicting statuses, evidence substitutions, and partially emitted work", async () => {
+  const h = setup();
+  for (const status of [403, 429, 503]) assert.equal(await (await h.fail({ ...invalidated, status }))(), "default");
+  assert.equal(await (await h.fail({ ...generic, status: undefined }))(), "default");
+  assert.equal(await (await h.fail(generic))({ failure: invalidated }), "default");
+  for (const chunk of [
+    { type: "block-start", blockType: "tool-call" }, { type: "tool-call-delta", argumentsDelta: "{}" },
+    { type: "block-end", block: { type: "tool-call" } }, { type: "text-delta", text: "already delivered" },
+  ]) assert.equal(await (await h.fail(invalidated, { prefix: [chunk] }))(), "default");
+  assert.equal(h.calls.length, 0);
+  for (const message of ["Codex error: token_expired", "The access token has been revoked", '{"error":{"code":"token_invalidated"}}']) {
+    assert.deepEqual(await (await h.fail({ ...invalidated, message }))(), { kind: "retry" });
+  }
+  assert.ok(h.calls.every(({ reason, confirmed }) => reason === "auth" && confirmed));
 });

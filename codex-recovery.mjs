@@ -12,6 +12,22 @@ function exhaustion(failure) {
   return null;
 }
 
+// Only unambiguous token failures can bypass a fresh source check. In
+// particular, a generic AUTH or "invalid API key" label is not proof.
+function classify(failure) {
+  const confirmed = exhaustion(failure);
+  if (confirmed != null) return { reason: "exhausted", confirmed };
+  if (failure.status != null && failure.status !== 401) return null;
+  if (["RATE_LIMIT", "QUOTA", "NETWORK", "TIMEOUT", "ABORTED"].includes(failure.code)) return null;
+  const message = typeof failure.message === "string" ? failure.message : "";
+  const invalidated = /\b(?:(?:invalidated|revoked|expired) (?:oauth |access )token|(?:oauth |access )?token (?:has been |was |is )?(?:invalidated|revoked|expired))\b/i;
+  const tokenCode = /\b(?:access_|oauth_)?token_(?:invalidated|revoked|expired)\b/i;
+  if (invalidated.test(message) || tokenCode.test(message) || tokenCode.test(failure.code)) {
+    return { reason: "auth", confirmed: true };
+  }
+  return failure.status === 401 ? { reason: "auth", confirmed: false } : null;
+}
+
 export function registerCodexRecovery(ctx, auto) {
   if (typeof ctx.on !== "function") return;
   // DSH snapshots each chunk before dispatching its failure. The turn signal
@@ -28,13 +44,18 @@ export function registerCodexRecovery(ctx, auto) {
     return (async function* () {
       let sourceTag;
       try {
-        const record = await ctx.get("credentials").readRecord(CODEX_KEY);
-        sourceTag = accountTag(oauthPayload(record)?.accountId);
+        const grant = oauthPayload(await ctx.get("credentials").readRecord(CODEX_KEY));
+        request.sourceFingerprint = auto.fingerprint(grant);
+        sourceTag = accountTag(grant?.accountId);
       } catch { /* Never obstruct a model request for an unavailable observer. */ }
       for await (const chunk of iterable) {
+        // Only the failing model request may be retried. Never replay a
+        // partially emitted tool call or duplicate already-visible output.
+        if (chunk.type === "tool-call-delta" || chunk.blockType === "tool-call" || chunk.block?.type === "tool-call"
+            || (chunk.type === "text-delta" && chunk.text) || (chunk.block?.type === "text" && chunk.block.text)) sourceTag = null;
         if (sourceTag && chunk.type === "finish" && chunk.reason?.kind === "error" && chunk.reason.failure) {
           const { code, status, requestId } = chunk.reason.failure;
-          Object.assign(request, { sourceTag, code, status, requestId, confirmed: exhaustion(chunk.reason.failure) });
+          Object.assign(request, { sourceTag, code, status, requestId, evidence: classify(chunk.reason.failure) });
         }
         yield chunk;
       }
@@ -43,15 +64,17 @@ export function registerCodexRecovery(ctx, auto) {
   const error = ctx.on("agent/request-error", async ({ agent, signal, turn, step, provider, failure }, next) => {
     const request = failed.get(signal);
     if (!request?.sourceTag || disposed || provider !== "openai-codex" || signal.aborted
-        || agent?.session?.id !== request.sessionId || request.code !== failure?.code
+        || (agent?.session?.id ?? agent?.id) !== request.sessionId || request.code !== failure?.code
         || request.status !== failure?.status || request.requestId !== failure?.requestId) return next();
     failed.delete(signal);
-    const confirmed = request.confirmed;
+    const evidence = classify(failure);
     const previous = attempts.get(agent);
-    if (confirmed == null || confirmed !== exhaustion(failure) || (previous?.turn === turn && previous?.step === step)) return next();
+    if (!evidence || request.evidence?.reason !== evidence.reason || request.evidence.confirmed !== evidence.confirmed
+        || (previous?.turn === turn && previous.step >= step)) return next();
     attempts.set(agent, { turn, step });
     try {
-      const ok = await auto.recover({ sourceTag: request.sourceTag, model: request.model, confirmed, signal });
+      const { sourceTag, sourceFingerprint, model } = request;
+      const ok = await auto.recover({ sourceTag, sourceFingerprint, model, ...evidence, signal });
       if (ok && !disposed && !signal.aborted) return { kind: "retry" };
     } catch { /* Preserve the original error and normal retry policy. */ }
     return next();

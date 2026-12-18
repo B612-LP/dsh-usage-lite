@@ -31,7 +31,10 @@ function importHostPackage(name) {
   return import(pathToFileURL(join(packageDir, "lib", "index.js")).href);
 }
 
-test("installed Cordis delivers a cloned error and commits a local standby before retry", { skip, timeout: 15_000 }, async (t) => {
+for (const [reason, failure] of [
+  ['exhausted', { code: 'QUOTA', message: 'Codex error: usage_limit_reached' }],
+  ['auth', { code: 'AUTH', status: 401, message: 'Encountered invalidated oauth token for user, failing request' }],
+]) test(`installed Cordis delivers a cloned ${reason} error and commits a local standby before retry`, { skip, timeout: 15_000 }, async (t) => {
   const [{ Context }, { LocalCredentialProvider }] = await Promise.all([
     importHostPackage("cordis"), importHostPackage("dsh-credentials-local"),
   ]);
@@ -74,15 +77,15 @@ test("installed Cordis delivers a cloned error and commits a local standby befor
   const signal = new AbortController().signal;
   const agent = { session: { id: "offline" } };
   const request = Object.freeze({ ...selection, sessionId: agent.session.id, signal });
-  const failure = { code: "QUOTA", message: "Codex error: usage_limit_reached" };
   const stream = ctx.waterfall(ctx, "llm/stream", request, () => [{ type: "finish", reason: { kind: "error", failure } }]);
   for await (const chunk of stream) assert.equal(chunk.reason.failure, failure);
-  const payload = { provider: selection.provider, turn: 1, step: 1, signal, agent, failure: structuredClone(failure) };
+  const payload = { provider: selection.provider, turn: 1, step: 8, signal, agent, failure: structuredClone(failure) };
   const start = performance.now();
   const action = await ctx.waterfall(ctx, "agent/request-error", payload, async () => undefined);
   t.diagnostic(`isolated Desktop error to retry: ${(performance.now() - start).toFixed(1)} ms`);
   assert.deepEqual(action, { kind: "retry" });
   assert.equal((await ctx.get("credentials").readRecord(key)).payload.accountId, "second");
+  assert.equal(store.read().lastSwitch.reason, reason);
   assert.equal(upstream.filter(([id]) => id === "second").length, 2);
   await tick();
 });
