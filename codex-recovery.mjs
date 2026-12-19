@@ -1,4 +1,15 @@
+import timers from "node:timers/promises";
 import { CODEX_KEY, accountTag, oauthPayload } from "./codex-renewal.mjs";
+
+const MAX_WAIT = 2_000, MAX_RETRIES = 4;
+
+// pi-ai's bare message plus a short Retry-After is different from proof
+// of a full account. Never derive a delay from free-form provider text.
+function shortLimit(failure) {
+  return failure.status === 429 && failure.code === "RATE_LIMIT"
+    && failure.message === "You have hit your ChatGPT usage limit."
+    && failure.providerRetryAfterMs !== undefined;
+}
 
 // pi-ai turns *all* HTTP 429s into the same friendly text. That text
 // warrants checking the source window, but is not proof of exhaustion.
@@ -34,7 +45,43 @@ export function registerCodexRecovery(ctx, auto) {
   // survives that copy; match the session and failure as well. Never infer the
   // source account from the active grant *after* a slow failure.
   const failed = new WeakMap(), attempts = new WeakMap();
-  let disposed = false;
+  const lifetime = new AbortController();
+  let disposed = false, gate;
+  const readGrant = async () => oauthPayload(await ctx.get("credentials").readRecord(CODEX_KEY));
+
+  // Share server deadlines across sessions using the newly activated grant.
+  // A successful handoff itself has no delay. Only a real 429 opens the gate.
+  async function settle(request, window, delay, state, policy, signal) {
+    const now = Date.now();
+    if (!policy || !Number.isFinite(policy.maxDelayMs) || state.retries >= MAX_RETRIES
+        || !Number.isSafeInteger(delay) || delay <= 0 || delay > Math.min(MAX_WAIT, policy.maxDelayMs)
+        || now + delay >= window.until) return false;
+    if (policy.mode !== "always" && !(policy.mode === "normal" && policy.retryableCodes.includes("RATE_LIMIT")
+        && state.retries < policy.maxRetries)) return false;
+    state.retries++;
+    if (gate?.window !== window) gate = { window, until: 0 };
+    const current = gate;
+    current.until = Math.max(current.until, now + delay);
+    const cancel = AbortSignal.any([signal, lifetime.signal]);
+    while (!cancel.aborted && current === gate && current.until < window.until) {
+      const remaining = current.until - Date.now();
+      if (remaining > MAX_WAIT) return false;
+      if (remaining > 0) {
+        await timers.setTimeout(remaining, undefined, { signal: cancel });
+        continue;
+      }
+      const grant = await readGrant();
+      if (cancel.aborted || current !== gate || auto.fingerprint(grant) !== request.sourceFingerprint
+          || auto.handoffWindow(request) !== window) return false;
+      // Another worker can extend the deadline even during the credential read.
+      if (current.until > Date.now()) continue;
+      current.until = Date.now() + 150;
+      auto.recordHandoffRetry?.(request.sourceTag, Date.now() - now);
+      return true;
+    }
+    return false;
+  }
+
   const stream = ctx.on("llm/stream", (options, next) => {
     if (options.provider !== "openai-codex" || !options.sessionId || !options.signal) return next();
     const { signal, sessionId, model } = options;
@@ -44,7 +91,7 @@ export function registerCodexRecovery(ctx, auto) {
     return (async function* () {
       let sourceTag;
       try {
-        const grant = oauthPayload(await ctx.get("credentials").readRecord(CODEX_KEY));
+        const grant = await readGrant();
         request.sourceFingerprint = auto.fingerprint(grant);
         sourceTag = accountTag(grant?.accountId);
       } catch { /* Never obstruct a model request for an unavailable observer. */ }
@@ -55,13 +102,14 @@ export function registerCodexRecovery(ctx, auto) {
             || (chunk.type === "text-delta" && chunk.text) || (chunk.block?.type === "text" && chunk.block.text)) sourceTag = null;
         if (sourceTag && chunk.type === "finish" && chunk.reason?.kind === "error" && chunk.reason.failure) {
           const { code, status, requestId } = chunk.reason.failure;
-          Object.assign(request, { sourceTag, code, status, requestId, evidence: classify(chunk.reason.failure) });
+          const delay = shortLimit(chunk.reason.failure) ? chunk.reason.failure.providerRetryAfterMs : undefined;
+          Object.assign(request, { sourceTag, code, status, requestId, delay, evidence: classify(chunk.reason.failure) });
         }
         yield chunk;
       }
     })();
   }, { prepend: true });
-  const error = ctx.on("agent/request-error", async ({ agent, signal, turn, step, provider, failure }, next) => {
+  const error = ctx.on("agent/request-error", async ({ agent, signal, turn, step, provider, failure, retryPolicy }, next) => {
     const request = failed.get(signal);
     if (!request?.sourceTag || disposed || provider !== "openai-codex" || signal.aborted
         || (agent?.session?.id ?? agent?.id) !== request.sessionId || request.code !== failure?.code
@@ -70,14 +118,25 @@ export function registerCodexRecovery(ctx, auto) {
     const evidence = classify(failure);
     const previous = attempts.get(agent);
     if (!evidence || request.evidence?.reason !== evidence.reason || request.evidence.confirmed !== evidence.confirmed
-        || (previous?.turn === turn && previous.step >= step)) return next();
-    attempts.set(agent, { turn, step });
+        || (previous?.turn === turn && previous.step > step)) return next();
+    const state = previous?.turn === turn && previous.step === step ? previous : { turn, step, retries: 0 };
+    attempts.set(agent, state);
     try {
-      const { sourceTag, sourceFingerprint, model } = request;
-      const ok = await auto.recover({ sourceTag, sourceFingerprint, model, ...evidence, signal });
-      if (ok && !disposed && !signal.aborted) return { kind: "retry" };
+      const { sourceTag, sourceFingerprint, model, delay } = request;
+      const window = shortLimit(failure) && auto.handoffWindow?.(request);
+      // The first failure may belong to a different session that started
+      // *after* the commit. It must not probe or rotate the new account.
+      if (window) {
+        state.attempted = true;
+        if (delay === failure.providerRetryAfterMs && await settle(request, window, delay, state, retryPolicy, signal)
+            && attempts.get(agent) === state) return { kind: "retry" };
+      } else if (!state.attempted) {
+        state.attempted = true;
+        const ok = await auto.recover({ sourceTag, sourceFingerprint, model, ...evidence, signal });
+        if (ok && !disposed && !signal.aborted) return { kind: "retry" };
+      }
     } catch { /* Preserve the original error and normal retry policy. */ }
     return next();
   }, { prepend: true });
-  return () => { disposed = true; error?.(); stream?.(); };
+  return () => { disposed = true; lifetime.abort(); error?.(); stream?.(); };
 }

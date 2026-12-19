@@ -86,6 +86,18 @@ for (const [reason, failure] of [
   assert.deepEqual(action, { kind: "retry" });
   assert.equal((await ctx.get("credentials").readRecord(key)).payload.accountId, "second");
   assert.equal(store.read().lastSwitch.reason, reason);
+  const limit = { status: 429, code: 'RATE_LIMIT', message: 'You have hit your ChatGPT usage limit.', providerRetryAfterMs: 1000 };
+  const again = ctx.waterfall(ctx, 'llm/stream', request, () => [{ type: 'finish', reason: { kind: 'error', failure: limit } }]);
+  for await (const chunk of again) assert.equal(chunk.reason.failure, limit);
+  const retryPolicy = { mode: 'normal', retryableCodes: ['RATE_LIMIT'], maxRetries: 20, maxDelayMs: 60_000 };
+  const waiting = performance.now();
+  const followup = await ctx.waterfall(ctx, 'agent/request-error', { ...payload, retryPolicy, failure: structuredClone(limit) }, async () => 'default');
+  assert.deepEqual(followup, reason === 'exhausted' ? { kind: 'retry' } : 'default');
+  if (reason === 'exhausted') {
+    const elapsed = performance.now() - waiting;
+    assert.ok(elapsed >= 999);
+    t.diagnostic(`isolated Desktop Retry-After 1000 ms to retry: ${elapsed.toFixed(1)} ms`);
+  }
   assert.equal(upstream.filter(([id]) => id === "second").length, 2);
   await tick();
 });

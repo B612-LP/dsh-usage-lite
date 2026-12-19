@@ -3,7 +3,7 @@ import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-const TYPES = new Set(["check-start", "check-end", "check-skipped", "quota", "candidate-excluded", "switch-attempt", "switch-result", "error", "schedule"]);
+const TYPES = new Set(["check-start", "check-end", "check-skipped", "quota", "candidate-excluded", "switch-attempt", "switch-result", "handoff-retry", "error", "schedule"]);
 const ENUMS = {
   reason: new Set(["busy", "disposed", "configuring", "unsupported", "state-unreadable", "mode-off", "mode-paused", "not-enrolled", "hold", "current-unavailable", "no-models", "active-account", "recovery-requires-plus", "weekly-requires-plus", "weekly-threshold", "no-target-wait", "identity-mismatch", "missing-access", "access-expired", "quota-unavailable", "quota-unauthorized", "plan-mismatch", "incomplete", "blocked", "invalid-windows", "missing-window", "exhausted", "threshold", "catalog-unavailable", "model-unavailable", "source-changed", "state-changed", "commit-precondition", "no-target", "usage", "candidate-wait", "prolite", "auth", "rate_limit", "rate-limit-server", "network", "clock-rollback", "clock-invalid"]),
   phase: new Set(["active", "candidate", "revalidation", "validate-target", "catalog", "commit", "check"]),
@@ -19,6 +19,7 @@ function safeEvent(event) {
   const record = { at: new Date().toISOString(), type: event.type };
   if (typeof event.account === "string" && /^[a-f0-9]{12}$/.test(event.account)) record.account = event.account;
   if (event.type === "schedule" && Number.isSafeInteger(event.nextAt) && event.nextAt >= 0 && event.nextAt <= 8640000000000000) record.nextAt = event.nextAt;
+  if (event.type === "handoff-retry" && Number.isSafeInteger(event.waitMs) && event.waitMs >= 0 && event.waitMs <= 10_000) record.waitMs = event.waitMs;
   if (event.type === "switch-attempt") {
     for (const [key, max] of [["weeklyRemaining", 100], ["resetInSeconds", 605100], ["score", 100]]) {
       const value = event[key];

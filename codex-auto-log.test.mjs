@@ -38,6 +38,17 @@ test("strict field, value and nested whitelists prevent leaking arbitrary data",
   assert.equal((await fs.stat(path.dirname(file))).mode & 0o777, 0o700);
 });
 
+test("handoff retries log bounded elapsed times, not raw failure data", async (t) => {
+  const { file } = await fixture(t);
+  const logger = createCodexAutoLogger({ path: file });
+  for (const waitMs of [1003, -1, 10_001, 'secret']) {
+    await logger.log({ type: 'handoff-retry', waitMs, message: 'secret' });
+  }
+  const records = await entries(file);
+  assert.deepEqual(records.map(r => r.waitMs), [1003, undefined, undefined, undefined]);
+  assert.doesNotMatch(JSON.stringify(records), /secret/);
+});
+
 test("ranking diagnostics retain only bounded values and fixed fallback reasons", async (t) => {
   const { file } = await fixture(t);
   const logger = createCodexAutoLogger({ path: file });

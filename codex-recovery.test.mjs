@@ -5,7 +5,7 @@ import { accountTag, CODEX_KEY } from "./codex-renewal.mjs";
 
 const explicit = { message: "Codex error: usage_limit_reached", code: "QUOTA" };
 const friendly = { status: 429, message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~10 min.", code: "RATE_LIMIT" };
-function setup(recover = async () => true) {
+function setup(recover = async () => true, handoffWindow) {
   const handlers = new Map(), calls = [];
   let id = "source", reads = 0;
   const dispose = registerCodexRecovery({
@@ -23,7 +23,7 @@ function setup(recover = async () => true) {
         return { kind: "grant", payload: { type: "oauth", accountId: id } };
       } };
     },
-  }, { fingerprint: (grant) => `fixture:${grant.accountId}`, recover(args) { calls.push(args); return recover(args); } });
+  }, { handoffWindow, fingerprint: (grant) => `fixture:${grant.accountId}`, recover(args) { calls.push(args); return recover(args); } });
   const stream = handlers.get("llm/stream"), error = handlers.get("agent/request-error");
   async function fail(failure = explicit, { provider = "openai-codex", signal = new AbortController().signal,
     agent = { session: { id: "session" } }, kind = "error", step = 1, turn = 1, prefix = [] } = {}) {
@@ -79,6 +79,92 @@ test("one recovery per agent step, preserving downstream error handling on rejec
   assert.equal(await (await h.fail({ code: "PI_AI_ERROR", message: "Codex error: You have reached your usage limit." }, { ...context, step: 2 }))(), "default");
   assert.deepEqual(await (await h.fail({ status: 429, message: '{"error":{"type":"usage_limit_reached"}}' }, { ...context, turn: 2 }))(), { kind: "retry" });
   assert.deepEqual(h.calls.map((call) => call.confirmed), [true, false, true]);
+});
+
+const throttle = { code: "RATE_LIMIT", status: 429, message: "You have hit your ChatGPT usage limit.", providerRetryAfterMs: 1000 };
+const retryPolicy = { mode: "normal", maxRetries: 20, retryableCodes: ["RATE_LIMIT"], maxDelayMs: 60_000 };
+const retry = { kind: "retry" };
+
+test("replay four post-handoff bursts, including a step started by a peer after commit", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  for (const [step, offsets] of [[229, [1574, 2950, 4276, 5573]], [269, [3472, 6093]],
+    [330, [341, 1619, 2925]], [478, [490, 1992, 3483, 5058]]]) {
+    const start = Date.now(), window = { until: start + 10_000 };
+    const h = setup(undefined, req => req.sourceFingerprint === "fixture:target" && window);
+    const context = { agent: { id: "test" }, step };
+    if (step !== 269) assert.deepEqual(await (await h.fail(friendly, context))({ retryPolicy }), retry);
+    h.change("target");
+    for (const offset of offsets) {
+      t.mock.timers.tick(start + offset - Date.now());
+      const pending = (await h.fail(throttle, context))({ retryPolicy });
+      const before = h.reads;
+      t.mock.timers.tick(999);
+      await Promise.resolve();
+      assert.equal(h.reads, before);
+      t.mock.timers.tick(1);
+      assert.deepEqual(await pending, retry);
+    }
+    if (offsets.length === 4) assert.equal(await (await h.fail(throttle, context))({ retryPolicy }), "default");
+    assert.equal(await (await h.fail(explicit, context))({ retryPolicy }), "default");
+    assert.equal(h.calls.length, step === 269 ? 0 : 1);
+    h.dispose();
+  }
+});
+
+test("shared deadlines respect the longer wait and stagger concurrent retries", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  const window = { until: Date.now() + 10_000 };
+  const h = setup(undefined, () => window);
+  const resumed = [];
+  const record = action => { resumed.push(Date.now()); return action; };
+  const one = (await h.fail(throttle))({ retryPolicy }).then(record);
+  const two = (await h.fail({ ...throttle, providerRetryAfterMs: 2000 }))({ retryPolicy }).then(record);
+  t.mock.timers.tick(1000);
+  await Promise.resolve();
+  assert.equal(h.reads, 2);
+  t.mock.timers.tick(1000);
+  assert.deepEqual(await Promise.race([one, two]), retry);
+  assert.deepEqual(resumed, [102_000]);
+  t.mock.timers.tick(150);
+  assert.deepEqual(await Promise.all([one, two]), [retry, retry]);
+  assert.deepEqual(resumed, [102_000, 102_150]);
+  assert.equal(h.calls.length, 0);
+});
+
+test("short retry is cancelled on changed grant, handoff, abort or disposal", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100_000 });
+  for (const cause of ["change", "abort", "dispose", "handoff"]) {
+    const controller = new AbortController();
+    let window = { until: Date.now() + 10_000 };
+    const h = setup(undefined, () => window);
+    const pending = (await h.fail(throttle, { signal: controller.signal }))({ retryPolicy });
+    if (cause === "change") h.change("other");
+    if (cause === "handoff") window = { ...window };
+    if (cause === "abort") controller.abort();
+    if (cause === "dispose") h.dispose();
+    if (cause === "change" || cause === "handoff") t.mock.timers.tick(1000);
+    assert.equal(await pending, "default");
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test("short retries reject substituted, long, unsupported, out-of-window and partially emitted failures", async () => {
+  const window = { until: Date.now() + 10_000 };
+  const h = setup(undefined, () => window);
+  for (const policy of [undefined, { ...retryPolicy, maxRetries: 0 }, { ...retryPolicy, retryableCodes: [] }, { ...retryPolicy, maxDelayMs: 900 }]) {
+    assert.equal(await (await h.fail(throttle))({ retryPolicy: policy }), "default");
+  }
+  for (const providerRetryAfterMs of [0, -1, 2001, Infinity, 0.5, "1000"]) {
+    assert.equal(await (await h.fail({ ...throttle, providerRetryAfterMs }))({ retryPolicy }), "default");
+  }
+  assert.equal(await (await h.fail(friendly))({ failure: throttle, retryPolicy }), "default");
+  assert.equal(await (await h.fail(throttle, { prefix: [{ type: "text-delta", text: "seen" }] }))({ retryPolicy }), "default");
+  window.until = Date.now() + 500;
+  assert.equal(await (await h.fail(throttle))({ retryPolicy }), "default");
+  assert.equal(h.calls.length, 0);
+  const normal = setup(async () => false, () => null);
+  assert.equal(await (await normal.fail(throttle))({ retryPolicy }), "default");
+  assert.equal(normal.calls[0].confirmed, false);
 });
 
 const invalidated = { code: "AUTH", status: 401, message: "Encountered invalidated oauth token for user, failing request" };
