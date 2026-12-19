@@ -184,23 +184,17 @@ test('confirmed exhaustion commits before any remote read, coalesces requests an
   assert.deepEqual(h.store.read().lastSwitch, { from: 'a', to: 'b', at: Date.now(), reason: 'exhausted' });
 });
 
-test('only a recent exhaustion commit can confirm the exact target grant and model', async (t) => {
+test('new peers verify a shared ambiguous limit once without rotating a healthy target', async (t) => {
   const h = await setup(t);
-  const target = { sourceTag: accountTag('b'), sourceFingerprint: h.auto.fingerprint(h.entries[1].payload), model: 'model' };
-  const check = (overrides) => h.auto.handoffWindow({ ...target, ...overrides });
-  assert.equal(check(), null);
   await h.auto.tick();
   assert.ok(await h.recover());
   await h.auto.tick();
-  const window = check();
-  assert.equal(window.until, Date.now() + 10_000);
-  for (const mismatch of [{ sourceTag: accountTag('c') }, { sourceFingerprint: 'changed' }, { model: 'other' }]) {
-    assert.equal(check(mismatch), null);
-  }
-  h.advance(-1); assert.equal(check(), null);
-  h.advance(10_000); assert.equal(check(), window);
-  h.advance(1); assert.equal(check(), null);
-  h.advance(-2); h.auto.invalidateSchedule(); assert.equal(check(), null);
+  h.calls.length = 0;
+  const target = { sourceTag: accountTag('b'), sourceFingerprint: h.auto.fingerprint(h.entries[1].payload), confirmed: false };
+  assert.deepEqual(await Promise.all([h.recover(target), h.recover(target)]), [false, false]);
+  assert.deepEqual(h.calls, ['quota:b']);
+  assert.equal(h.entries[1].account.active, true);
+  assert.equal(h.hot(), 'openai-codex:c');
 });
 
 const unauthorized = { status: 'error', unauthorized: true, errorKind: 'auth' };

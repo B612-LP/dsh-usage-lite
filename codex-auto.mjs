@@ -729,8 +729,6 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     // newer manual/configuration operation can turn that success into a failure.
     if (state.generation !== generation || disposed) return true;
     const epoch = ++generation;
-    const committedAt = Date.now();
-    let revision;
     standby = note = null;
     nextCheck = 0;
     if (reason === "exhausted") schedule.defer(source.tag, job.until ?? Date.now() + KEEPALIVE);
@@ -739,15 +737,13 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         if (generation !== epoch || disposed) return;
         const latest = requireState();
         if (latest.revision === state.revision) {
-          const lastSwitch = { from: labelOf(active), to: labelOf(target), at: committedAt, reason };
-          revision = save(latest, { ...latest, lastSwitch }).revision;
+          save(latest, { ...latest, lastSwitch: { from: labelOf(active), to: labelOf(target), at: Date.now(), reason } });
         }
       });
     } catch { emit({ type: "error", phase: "commit", category: "state-write" }); }
     if (epoch === generation && !disposed) {
       previous = { source: source.tag, sourceFingerprint: fingerprint(currentGrant), target: hot.tag,
-        targetFingerprint: hot.fingerprint, catalog: hot.catalog,
-        window: reason === "exhausted" && revision ? Object.freeze({ revision, committedAt, until: committedAt + 10_000 }) : null };
+        targetFingerprint: hot.fingerprint, catalog: hot.catalog };
       if (reason === "auth") {
         // Quarantine the departed grant synchronously, before electing its
         // replacement. Repair is best-effort and never on the retry path.
@@ -851,20 +847,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     return job.promise.then((ok) => ok && !signal?.aborted && (!model || !job.catalog || job.catalog.includes(model)));
   }
 
-  // Process-local identity: neither a stale lastSwitch on disk nor another
-  // handoff to the same account can authorize a pending short retry.
-  function handoffWindow({ sourceTag, sourceFingerprint, model }) {
-    const window = previous?.window, now = Date.now();
-    if (!window || now < window.committedAt || now >= window.until || isOffline()
-        || previous.target !== sourceTag || previous.targetFingerprint !== sourceFingerprint
-        || !model || !previous.catalog.includes(model)) return null;
-    return snapshot()?.revision === window.revision ? window : null;
-  }
-
-  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover, fingerprint, handoffWindow,
-    recordHandoffRetry(tag, waitMs) {
-      emit({ type: "handoff-retry", account: accountRef(tag), reason: "rate_limit", waitMs });
-    },
+  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover, fingerprint,
     renewalGuard(entries) {
       const state = snapshot();
       const active = entries.find(e => e.account.active);

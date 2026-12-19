@@ -90,14 +90,9 @@ for (const [reason, failure] of [
   const again = ctx.waterfall(ctx, 'llm/stream', request, () => [{ type: 'finish', reason: { kind: 'error', failure: limit } }]);
   for await (const chunk of again) assert.equal(chunk.reason.failure, limit);
   const retryPolicy = { mode: 'normal', retryableCodes: ['RATE_LIMIT'], maxRetries: 20, maxDelayMs: 60_000 };
-  const waiting = performance.now();
   const followup = await ctx.waterfall(ctx, 'agent/request-error', { ...payload, retryPolicy, failure: structuredClone(limit) }, async () => 'default');
-  assert.deepEqual(followup, reason === 'exhausted' ? { kind: 'retry' } : 'default');
-  if (reason === 'exhausted') {
-    const elapsed = performance.now() - waiting;
-    assert.ok(elapsed >= 999);
-    t.diagnostic(`isolated Desktop Retry-After 1000 ms to retry: ${elapsed.toFixed(1)} ms`);
-  }
+  assert.equal(followup, 'default', 'a second 429 belongs to the host, even immediately after handoff');
+  assert.equal((await ctx.get('credentials').readRecord(key)).payload.accountId, 'second');
   assert.equal(upstream.filter(([id]) => id === "second").length, 2);
   await tick();
 });
