@@ -24,6 +24,39 @@ function text(tree) {
 
 const usage = { input: 20, output: 30, cacheRead: 80, cacheWrite: 5, reasoning: 12, calls: 3 };
 
+test('the registered page mounts quota and stats together and keeps quota on stats failure', async () => {
+  let page, state, failStats;
+  const effects = [], requests = [];
+  const hooks = {
+    ...React, useMemo: make => make(), useCallback: fn => fn, useRef: current => ({ current }),
+    useEffect: fn => effects.push(fn),
+    useState: initial => initial.status ? [state ??= initial, update => { state = update(state); }] : [initial, () => {}],
+  };
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load: ({ factory }) => factory(() => hooks).apply({ slots: {
+      inject: (_, mount) => mount(), register: (_, render) => { page = render; },
+    } }) } },
+    AbortController, setInterval: () => 0, clearInterval() {},
+    fetch: url => new Promise((_, reject) => {
+      requests.push(url.split('?')[0]);
+      if (url.includes('/stats')) failStats = reject;
+    }),
+  });
+  const quota = () => {
+    const root = page();
+    return root.type(root.props).children.find(child => child?.type?.name === 'QuotaSection');
+  };
+  const child = quota();
+  child.type(child.props);
+  const cleanups = effects.map(fn => fn());
+  assert.deepEqual(requests.sort(), ['/usage-lite/quotas', '/usage-lite/stats']);
+  failStats(new Error('stats offline'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.status, 'error');
+  assert.equal(quota().props.cache, child.props.cache);
+  cleanups.forEach(fn => fn?.());
+});
+
 test('summary keeps the cache hit rate and counts cached tokens but not reasoning twice', () => {
   const cards = client.SummaryCards({ totals: usage });
   assert.equal(text(cards), '合计（含缓存） 135 未缓存输入 20 输出 30 缓存命中率 80.0%');

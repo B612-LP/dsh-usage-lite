@@ -31,7 +31,7 @@ const deferred = () => {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 // Test request/handler behavior and effect lifetimes using the same module-table stubs as the other client tests.
-function setup({ data = snapshot('off'), allow = () => true, fetch = async () => response(data), visibility = 'visible', clock = Date } = {}) {
+function setup({ data = snapshot('off'), cache, allow = () => true, fetch = async () => response(data), visibility = 'visible', clock = Date } = {}) {
   let client, hooks, cursor, phase, timerId = 0, mounted = false;
   const sectionHooks = [{ value: { data, busy: false, renewing: false, error: null, switching: null, notice: null } }];
   const controlHooks = [], groupHooks = [];
@@ -83,7 +83,10 @@ function setup({ data = snapshot('off'), allow = () => true, fetch = async () =>
   });
   function render() {
     phase = [];
-    const tree = invoke(client.QuotaSection, null, sectionHooks);
+    const tree = invoke(client.QuotaSection, { cache }, sectionHooks);
+    for (const name of ['QuotaPreview', 'QuotaWindow']) {
+      for (const node of nodes(tree, n => n.type?.name === name)) node.children = [invoke(node.type, node.props, [])];
+    }
     for (const node of nodes(tree, (n) => n.type?.name === 'AutoSwitchControls')) node.children = [invoke(node.type, node.props, controlHooks)];
     for (const node of nodes(tree, (n) => n.type?.name === 'CodexAccountGroup')) node.children = [invoke(node.type, node.props, groupHooks)];
     for (const node of nodes(tree, (n) => n.type?.name === 'QuotaProviderCard')) node.children = [invoke(node.type, node.props, [])];
@@ -120,6 +123,53 @@ const button = (app, label) => nodes(app.render(), (n) => n.type === 'button' &&
 const options = (app) => nodes(app.render(), (n) => n.type === 'label');
 const checkbox = (app, alias) => options(app).find((n) => n.children[1].children[0] === alias)?.children[0];
 const choose = (app, alias, checked = true) => checkbox(app, alias).props.onChange({ target: { checked } });
+
+test('opening shows placeholders, reopening shows only display data until a fresh GET confirms the active identity', async () => {
+  const cache = {};
+  const first = setup({ data: null, cache, fetch: async () => response(snapshot('on', roster, {
+    providers: [{ ...plus, accountTag: 'tag-alpha', lastSuccessAt: now, windows: [{ label: '周窗口', usedPercent: 35 }] }, lite],
+  })) });
+  first.mount();
+  assert.equal(nodes(first.render(), n => n.props?.className === 'ul-quota').length, 2);
+  await settle();
+  first.render();
+  first.unmount();
+  assert.doesNotMatch(JSON.stringify(cache), /alpha|beta|accountTag|rosterTag|refreshOnOpen/);
+  const pending = deferred();
+  const next = setup({ data: null, cache, fetch: () => pending.promise });
+  next.mount();
+  const preview = next.render();
+  assert.match(text(preview), /上次额度.*35%/);
+  assert.equal(nodes(preview, n => n.type === 'button').length, 0);
+  assert.equal(next.timers.size, 0);
+  assert.equal(next.calls.length, 1);
+  pending.resolve(response(snapshot('off', [], { providers: [card('new', 'plus', { active: true })] })));
+  await settle();
+  assert.match(text(next.render()), /当前 new/);
+  assert.doesNotMatch(text(next.render()), /35%|alpha/);
+  assert.equal(next.calls.length, 1);
+  next.unmount();
+});
+
+test('expired previews are hidden, rejected reads purge the preview and closing cancels the request', async () => {
+  const cache = { preview: { at: now - 600_001, cards: [{ title: 'expired' }] } };
+  const app = setup({ data: null, cache, fetch: async () => response(null, 403) });
+  app.mount();
+  assert.doesNotMatch(text(app.render()), /expired/);
+  await settle();
+  assert.equal(cache.preview, null);
+  assert.match(text(app.render()), /读取额度缓存失败/);
+  app.unmount();
+  const pending = deferred();
+  const late = setup({ data: null, cache, fetch: () => pending.promise });
+  late.mount();
+  late.unmount();
+  assert.equal(late.calls[0].opts.signal.aborted, true);
+  pending.resolve(response(snapshot('on', roster)));
+  await settle();
+  assert.equal(late.state.data, null);
+  assert.equal(cache.preview, null);
+});
 
 async function selectRoster(app) {
   button(app, '设置参与账号').props.onClick();

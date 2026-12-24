@@ -221,6 +221,13 @@ window.__ModuleLoader__.load({
 			.ul-quota [data-cached=true] :is(.ur-value, .uq-data) { color: var(--muted); }
 			.ul-quota [data-cached=true] .uq-track i { background: var(--muted); }
 			.ul-quota .ur-name small { flex: none; color: var(--muted); font-weight: 400; }
+			/* Reserve the collapsed desktop cards, then let narrow or additional meters grow naturally. */
+			.ul-preview .ul-quota { box-sizing: border-box; min-height: 146px; }
+			.ul-preview .ul-quota[data-codex=true] { min-height: 246.5px; }
+			@container (max-width: 440px) {
+				.ul-preview .ul-quota { min-height: 236px; }
+				.ul-preview .ul-quota[data-codex=true] { min-height: 319px; }
+			}
 			@container (max-width: 405px) {
 				.ul-quota .uq-pair { grid-template-columns: minmax(0, 1fr); }
 				.ul-quota .uq-tools { margin-left: 0; }
@@ -924,7 +931,37 @@ window.__ModuleLoader__.load({
 			return { ...data, providers: data.providers.flatMap((p) => p.id === lane ? card ?? [] : p) };
 		}
 
-		function QuotaSection() {
+		// Only presentation data survives closing Settings. Never reuse an identity, roster,
+		// refreshOnOpen flag or action until a new owner-authorized GET has completed.
+		function quotaPreview(data) {
+			const cards = [activeCodex(data), ...data.providers.filter(p => p.providerId !== "openai-codex")];
+			return { at: Date.now(), cards: cards.filter(Boolean).map(p => ({
+				codex: p.providerId === "openai-codex", title: p.providerId === "openai-codex" ? "Codex" : p.label,
+				lastSuccessAt: p.lastSuccessAt,
+				windows: p.status === "ok" ? (p.windows ?? []).map(({ label, usedPercent, resetAt, detail }) =>
+					({ label, usedPercent, resetAt, detail })) : [],
+			})) };
+		}
+
+		function QuotaPreview({ preview }) {
+			const cards = preview && Date.now() - preview.at < 600_000 && preview.cards.length
+				? preview.cards : [{ codex: true }, { codex: false }];
+			const line = (width) => e("div", { style: { width, height: 10, borderRadius: 5, background: "var(--wash)" } });
+			return e("div", { style: css.quotaGrid, "aria-busy": true, "aria-label": "正在核对订阅额度", className: "ul-preview" },
+				cards.map(({ codex, title, windows, lastSuccessAt }, i) => e("div", { key: i, className: "ul-quota",
+					style: css.providerCard, "data-codex": codex },
+					e("div", { className: "uq-head", style: { minHeight: 26 } },
+						title ? e("span", { style: css.providerName }, title) : line("22%"),
+						e("span", { className: "uq-tools" }, windows?.length ? `上次额度 · ${cacheTime(lastSuccessAt)}` : "读取中…")),
+					codex ? e("div", { className: "uq-owner", style: { minHeight: 18 } }, title ? "正在核对当前账号…" : line("40%")) : null,
+					e("div", { className: "uq-pair", "data-cached": true }, windows?.length
+						? windows.map((w, j) => e(QuotaWindow, { key: j, w }))
+						: [0, 1].map(j => e("div", { key: j, style: { paddingTop: 8 } }, line("38%"), e("div", { className: "uq-track" }), line("64%")))),
+					codex ? e("div", { style: { marginTop: 24 } }, line("45%")) : null)));
+		}
+
+		function QuotaSection(props) {
+			const cache = props?.cache;
 			const [state, setState] = React.useState({ data: null, busy: false, renewing: false, error: null, switching: null, notice: null });
 			const operationLock = React.useRef(false);
 			const queries = React.useRef(new Map());
@@ -1153,9 +1190,10 @@ window.__ModuleLoader__.load({
 			React.useEffect(() => {
 				mounted.current = true;
 				const version = ++requestVersion.current;
+				const initial = new AbortController();
 				void (async () => {
 					try {
-						const data = await readQuotaSnapshot();
+						const data = await readQuotaSnapshot(initial.signal);
 						if (version !== requestVersion.current) return;
 						setState((prev) => ({ ...prev, data, error: null }));
 						// Only the initial snapshot may start upstream reads, never a status poll or re-render.
@@ -1166,19 +1204,25 @@ window.__ModuleLoader__.load({
 						const glm = data.providers.find((p) => p.id === "zai-coding-cn");
 						if (glm?.refreshOnOpen) void query(glm.id, { id: glm.id, scope: "quota", onOpen: true });
 					} catch {
-						if (version === requestVersion.current) setState((prev) => ({ ...prev, error: "读取额度缓存失败，请刷新页面后重试。" }));
+						if (version !== requestVersion.current) return;
+						if (cache) cache.preview = null;
+						setState((prev) => ({ ...prev, error: "读取额度缓存失败，请刷新页面后重试。" }));
 					}
 				})();
 				return () => {
 					mounted.current = false;
 					++requestVersion.current;
+					initial.abort();
 					operationLock.current = false;
 					for (const controller of queries.current.values()) controller.abort();
 					queries.current.clear();
 					renewalPoll.current?.();
 					renewalPoll.current = null;
 				};
-			}, []);
+			}, [cache]);
+			React.useEffect(() => {
+				if (cache && state.data) cache.preview = quotaPreview(state.data);
+			}, [cache, state.data]);
 			// A visible panel can recover even with automatic switching disabled.
 			const currentCard = activeCodex(state.data);
 			const activeProbe = currentCard?.accountTag === state.data?.activeAccountTag && !authIssue(currentCard)
@@ -1275,6 +1319,7 @@ window.__ModuleLoader__.load({
 			return e("div", null,
 				e("style", null, quotaStyles),
 				e("div", { style: css.sectionTitle }, "订阅额度"),
+				!state.data && !state.error ? e(QuotaPreview, { preview: cache?.preview }) : null,
 				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
 				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
 				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
@@ -1292,8 +1337,10 @@ window.__ModuleLoader__.load({
 					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
 		}
 
-		function StatsPage() {
-			const [state, setState] = React.useState({ status: "loading", data: null, error: null, range: "all", fetchedAt: 0 });
+		function StatsPage({ cache }) {
+			// Mount both readers on the first commit, even when statistics fail or are still loading.
+			const quota = React.useMemo(() => e(QuotaSection, { cache }), [cache]);
+			const [state, setState] = React.useState({ status: "loading", data: null, error: null, range: "all" });
 			const load = React.useCallback(async () => {
 				setState((prev) => ({ ...prev, status: prev.data === null ? "loading" : "refreshing", error: null }));
 				try {
@@ -1301,7 +1348,7 @@ window.__ModuleLoader__.load({
 					if (!response.ok) throw new Error(`HTTP ${response.status}`);
 					const data = await response.json();
 					if (data?.ok !== true) throw new Error("unexpected payload");
-					setState((prev) => ({ ...prev, status: "ok", data, fetchedAt: Date.now() }));
+					setState((prev) => ({ ...prev, status: "ok", data }));
 				} catch (error) {
 					setState((prev) => ({ ...prev, status: prev.data === null ? "error" : "ok", error: String(error?.message ?? error) }));
 				}
@@ -1312,43 +1359,35 @@ window.__ModuleLoader__.load({
 				return () => clearInterval(timer);
 			}, [load]);
 
-			if (state.status === "loading") return e("div", { style: css.muted }, "正在读取用量数据…");
-			if (state.status === "error" || state.data === null) {
-				const offlineHint = typeof location !== "undefined" && !/^https?:$/.test(location.protocol)
-					? "当前窗口不是 HTTP 页面（Electron/桌面窗口），请在浏览器版 Web GUI 打开本页。"
-					: null;
-				return e("div", { style: css.wrap },
-					e("div", { style: css.error }, "读取用量数据失败：", state.error ?? "未知错误"),
-					offlineHint === null ? null : e("div", { style: css.muted }, offlineHint),
-					e("div", null, e("button", { style: css.button, onClick: () => { void load(); } }, "重试")));
-			}
-
-			const view = sliceByRange(state.data, state.range);
-			const t = view.totals;
-			const updated = new Date(state.data.generatedAt).toLocaleTimeString("zh-CN", { hour12: false });
+			const view = state.data && sliceByRange(state.data, state.range);
+			const t = view?.totals;
+			const updated = state.data && new Date(state.data.generatedAt).toLocaleTimeString("zh-CN", { hour12: false });
+			const loading = state.status === "loading" || state.status === "refreshing";
+			const offline = typeof location !== "undefined" && !/^https?:$/.test(location.protocol);
 
 			return e("div", { style: css.wrap },
 				e("style", null, statsStyles),
 				e("div", { style: css.headRow },
 					e("div", { style: { flex: 1 } },
 						e("div", { style: css.title }, "Token 用量总览"),
-						e("div", { style: css.muted },
-							`共 ${formatInt(state.data.sessions)} 个会话，其中 ${formatInt(state.data.sessionsWithUsage)} 个有模型调用；`
-							+ `累计 ${formatInt(t.calls ?? 0)} 次计费调用 · 更新于 ${updated}`)),
-					e("button", { style: css.button, onClick: () => { void load(); } },
-						state.status === "refreshing" ? "刷新中…" : "刷新")),
-				e(QuotaSection, null),
-				e("div", { style: css.rangeRow },
+						state.error ? e("div", { style: css.error, role: "alert" }, offline ? "请在浏览器版 Web GUI 打开本页。" : `读取用量数据失败：${state.error}`)
+							: e("div", { style: css.muted }, !view ? "正在读取用量数据…" :
+								`共 ${formatInt(state.data.sessions)} 个会话，其中 ${formatInt(state.data.sessionsWithUsage)} 个有模型调用；`
+								+ `累计 ${formatInt(t.calls ?? 0)} 次计费调用 · 更新于 ${updated}`)),
+					e("button", { style: css.button, disabled: loading, onClick: () => { void load(); } },
+						state.error ? "重试" : state.status === "refreshing" ? "刷新中…" : "刷新")),
+				quota,
+				view && e("div", { style: css.rangeRow },
 					RANGES.map((r) => e("button", {
 						key: r.id, style: css.rangeBtn(state.range === r.id),
 						onClick: () => setState((prev) => ({ ...prev, range: r.id })),
 					}, r.label))),
-				e(SummaryCards, { totals: t }),
-				e(DailyChart, { days: view.days }),
-				e("div", null,
+				view && e(SummaryCards, { totals: t }),
+				view && e(DailyChart, { days: view.days }),
+				view && e("div", null,
 					e("div", { style: css.sectionTitle }, "按模型"),
 					e(UsageTable, { rows: view.models, byModel: true })),
-				e("div", null,
+				view && e("div", null,
 					e("div", { style: css.sectionTitle }, "按工作区（全部时间）"),
 					e(UsageTable, { rows: view.workspaces.filter((w) => w.total > 0), byModel: false })));
 		}
@@ -1356,14 +1395,12 @@ window.__ModuleLoader__.load({
 		// ── 注册 ─────────────────────────────────────────────────────────────
 		function apply(ctx) {
 			try {
-				ctx.slots?.inject?.("settings.section", () => ctx.slots.register({
-					name: "settings.section",
-					id: "usage-lite",
-					// 置顶：设置页默认选中 = order 最小的分区（账号=-10、通用=0），
-					// -20 让「打开设置第一眼」就是用量统计。
-					order: -20,
-					label: "用量统计",
-				}, StatsPage));
+				ctx.slots?.inject?.("settings.section", () => {
+					const cache = { preview: null };
+					return ctx.slots.register({
+						name: "settings.section", id: "usage-lite", order: -20, label: "用量统计",
+					}, () => e(StatsPage, { cache }));
+				});
 			} catch (error) {
 				console.error("[dsh-usage-lite] failed to register settings section", error);
 			}
