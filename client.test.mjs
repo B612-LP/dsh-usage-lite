@@ -11,7 +11,7 @@ class FixedDate extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
 }
-vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaWindow, QuotaProviderCard, humanizeReset, SummaryCards, UsageTable, sliceByRange, apply });'), {
+vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaWindow, QuotaProviderCard, humanizeReset, Summary, UsageRanking, UsageTrend, trendCurve, zh, apply });'), {
   window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   Date: FixedDate,
 });
@@ -39,6 +39,7 @@ test('the registered page mounts quota and stats together and keeps quota on sta
     AbortController, setInterval: () => 0, clearInterval() {},
     fetch: url => new Promise((_, reject) => {
       requests.push(url.split('?')[0]);
+      if (url.includes('/stats')) assert.match(url, /range=24h&/);
       if (url.includes('/stats')) failStats = reject;
     }),
   });
@@ -57,37 +58,96 @@ test('the registered page mounts quota and stats together and keeps quota on sta
   cleanups.forEach(fn => fn?.());
 });
 
+test('changing the range cancels late responses and never shows all-time values for a selected period', async () => {
+  let page, state, effects;
+  const current = { current: null }, requests = [];
+  const hooks = {
+    ...React, useMemo: make => make(), useCallback: fn => fn, useRef: () => current,
+    useEffect: fn => effects.push(fn),
+    useState: initial => [state ??= initial, update => { state = update(state); }],
+  };
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load: ({ factory }) => factory(() => hooks).apply({ slots: {
+      inject: (_, mount) => mount(), register: (_, render) => { page = render; },
+    } }) } },
+    AbortController, fetch: (url, { signal }) => new Promise(resolve => requests.push({ url, signal,
+      respond: view => resolve({ ok: true, json: async () => ({ ok: true, totals: { total: 999 }, view }) }),
+    })),
+  });
+  const render = () => { effects = []; const root = page(); return root.type(root.props); };
+  const select = node => node?.type === 'select' ? node : node?.children?.map(select).find(Boolean);
+  const root = render();
+  const cleanup = effects[0]();
+  select(root).props.onChange({ target: { value: '5h' } });
+  assert.ok(requests[0].signal.aborted);
+  cleanup();
+  render(); effects[0]();
+  assert.match(requests[1].url, /range=5h&/);
+  requests[1].respond({ range: '5h', totals: { total: 42 }, days: [], models: [], workspaces: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  requests[0].respond({ range: '24h', totals: { total: 500 }, days: [], models: [], workspaces: [] });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.view.totals.total, 42);
+  const ranking = render().children.find(child => child?.type?.name === 'UsageRanking');
+  assert.equal(ranking.props.by, 'workspace');
+  ranking.props.setBy('model');
+  select(render()).props.onChange({ target: { value: '30d' } });
+  assert.equal(state.by, 'model');
+  assert.equal(state.view, null);
+  render(); effects[0]();
+  requests[2].respond(undefined);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.status, 'error');
+  assert.equal(state.view, null);
+});
+
 test('summary keeps the cache hit rate and counts cached tokens but not reasoning twice', () => {
-  const cards = client.SummaryCards({ totals: usage });
-  assert.equal(text(cards), '合计（含缓存） 135 未缓存输入 20 输出 30 缓存命中率 80.0%');
+  const cards = client.Summary({ totals: usage });
+  assert.equal(text(cards), '135 Tokens 未缓存输入 20 输出 30 缓存命中率 80.0%');
   assert.match(cards.children[0].props.title, /缓存读 80 · 缓存写 5 · 输出 30（含推理 12）/);
-  const empty = client.SummaryCards({ totals: {} });
+  const empty = client.Summary({ totals: {} });
   assert.match(text(empty), /缓存命中率 —/);
   assert.doesNotMatch(empty.children[0].props.title, /推理|NaN/);
 });
 
-test('date-filtered model rows use five columns with labeled narrow-layout metrics', () => {
-  const cell = { ...usage, provider: 'example', model: 'long-model-name'.repeat(6), date: '2026-06-15' };
-  const { models } = client.sliceByRange({ cells: [cell, { ...cell, date: '2026-06-14' }] }, 'today');
-  const table = client.UsageTable({ rows: models, byModel: true });
-  const [head, body] = table.children;
-  assert.equal(text(head), '模型 调用 未缓存输入 输出 合计（含缓存）');
-  const cells = body.children[0][0].children;
-  assert.equal(cells.length, 5);
-  assert.equal(text(cells[0]), `${cell.model} example`);
-  assert.equal(text(cells.slice(1)), '调用 3 未缓存输入 20 输出 30 合计（含缓存） 135');
-  assert.match(cells[4].props.title, /合计 135\n.*缓存读 80 · 缓存写 5 · 输出 30（含推理 12）/);
-  assert.doesNotMatch(text(table), /缓存读|缓存写|推理/);
-  assert.match(text(client.UsageTable({ rows: [], byModel: true })), /没有模型调用记录/);
+test('ranking uses only selected-period rows, shares and session counts; models stay accessible', () => {
+  const row = { ...usage, label: 'project', cwd: '/project', sessions: 7, total: 135 };
+  const model = { ...usage, provider: 'example', model: 'model-name', total: 135 };
+  const view = { totals: row, models: [model], workspaces: [row] };
+  const render = (by, expanded) => {
+    const state = [false, expanded];
+    React.useState = () => [state.shift(), () => {}];
+    return text(client.UsageRanking({ view, by, t: client.zh }));
+  };
+  assert.match(render('workspace', null), /project.*135 80.0%/);
+  assert.doesNotMatch(render('workspace', null), /用量占比|model-name/);
+  assert.match(render('workspace', '/project'), /用量占比 +100.0%.*未缓存输入 +20.*输出 +30.*会话 +7/);
+  assert.match(render('model', JSON.stringify(['example','model-name'])), /model-name.*调用 +3.*example/);
+  view.workspaces = [];
+  assert.match(render('workspace', null), /没有用量/);
 });
 
-test('workspace rows show sessions rather than calls and omit zero reasoning in details', () => {
-  const row = { ...usage, label: 'project', cwd: '/project', sessions: 7, reasoning: 0, total: 135 };
-  const [head, body] = client.UsageTable({ rows: [row], byModel: false }).children;
-  assert.equal(text(head), '工作区 会话 未缓存输入 输出 合计（含缓存）');
-  assert.match(text(body), /project\s+会话 7/);
-  assert.doesNotMatch(body.children[0][0].children[4].props.title, /推理/);
-  assert.equal(client.UsageTable({ rows: [], byModel: false }), null);
+test('trend is safe on a single point and supports keyboard inspection of zero-use intervals', () => {
+  React.useId = () => 'id';
+  React.useRef = () => ({ current: null });
+  React.useEffect = () => {};
+  let inspect = null;
+  React.useState = initial => initial === null ? [inspect, n => { inspect = n; }] : [initial, () => {}];
+  const days = Array.from({ length: 48 }, (_, i) => ({ from: now + i * 1800000, to: now + (i+1) * 1800000,
+    total: i ? 135 : 0, input: i ? 20 : 0, cacheRead: i ? 80 : 0 }));
+  const view = { range: '24h', stepMs: 1800000, from: now, to: now + 86400000, days };
+  const render = () => client.UsageTrend({ view, t: client.zh });
+  assert.match(text(render()), /每 30 分钟/);
+  assert.equal(render().props['aria-valuenow'], 48);
+  render().props.onKeyDown({key:'Home', preventDefault() {}});
+  assert.equal(render().props['aria-valuenow'], 1);
+  assert.match(text(render()), /缓存命中率 —/);
+  render().props.onKeyDown({key:'ArrowRight', preventDefault() {}});
+  assert.match(text(render()), /缓存命中率 80.0%/);
+  view.days = [days[1]];
+  view.range = 'today';
+  assert.doesNotMatch(JSON.stringify(render()), /NaN|Infinity/);
+  assert.equal(client.trendCurve([{x:1,y:3}]), 'M1,3');
 });
 
 test('paired quota meters show exact usage, resets and the 80% warning boundary', () => {

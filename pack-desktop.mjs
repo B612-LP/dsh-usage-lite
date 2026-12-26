@@ -20,7 +20,13 @@ for (const file of [...pkg.files, 'README.md']) {
     // in the Host's working directory instead of the installed profile package.
     const entry = pathToFileURL(join(stage, release, 'index.mjs'));
     const patch = await readFile(join(root, file), 'utf8');
-    await writeFile(join(stage, file), patch.replace('"dsh-usage-lite"', JSON.stringify(entry.href)));
+    // A changed module URL on the same Cordis row can leave its old fiber
+    // running. A release-specific row lets profile reconciliation drain that
+    // fiber and mount the new one in the same install, without a disable step.
+    const row = `usage-lite-${pkg.version.replaceAll('.', '-')}`;
+    if (!patch.includes('id: usage-lite\n') || !patch.includes('"dsh-usage-lite"')) throw new Error('Unexpected usage-lite patch');
+    await writeFile(join(stage, file), patch.replace('id: usage-lite\n', `id: ${row}\n`)
+      .replace('"dsh-usage-lite"', JSON.stringify(entry.href)));
   } else await copyFile(join(root, file), join(folder, file));
 }
 pkg.files = [release, 'client.js', 'cordis.patch.yml'];

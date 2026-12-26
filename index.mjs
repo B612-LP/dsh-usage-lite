@@ -4,11 +4,11 @@
 //   GET /usage-lite/stats   全量聚合快照（含按天、按模型、按工作区、会话数）
 //   GET /usage-lite/health  探活
 //
-// 数据源：ctx.sessionQuery（live 优先、持久化兜底），只折叠
-// assistant/message 事件上 source.kind === "model" 的 usage 样本；
+// 数据源：live 会话优先，持久化只读句柄兜底，旧服务兼容 sessionQuery。
+// 只折叠 assistant/message 事件上 source.kind === "model" 的 usage 样本；
 // inheritedEventCount 之前的事件属于父会话（fork/resume 继承），跳过以免重复计数。
 //
-// 增量索引：以持久化日志 mtime 为变更信号（live 会话每次都重读），
+// 增量索引：保留 v1 日聚合，滚动窗口仅按需补充近 30 天时间点；
 // 快照持久化到 ~/.dsh/usage-lite/index.json。
 // 请求路径非阻塞：/stats 立即返回内存快照，变更检测在后台进行（stale-while-revalidate）。
 // 本文件是纯 Node ESM，无构建步骤，不依赖第三方包。
@@ -34,8 +34,35 @@ export const inject = ["webServer", "sessionQuery", "tools"]; // Other optional 
 
 const ROUTE_PREFIX = "/usage-lite";
 const INDEX_VERSION = 1;
-const SCAN_TTL_MS = 4000;           // 两次全量扫描（列表 + mtime 比对）之间的最小间隔
+const SCAN_TTL_MS = 4000;           // 两次元数据比对之间的最小间隔
 const PERSIST_MIN_INTERVAL = 10000; // 索引落盘节流
+const DAY_MS = 86_400_000;
+const WINDOWS = new Map([
+  ["5h", { stepMs: 600_000, count: 30 }],
+  ["24h", { stepMs: 1_800_000, count: 48 }],
+  ["7d", { stepMs: 14_400_000, count: 42 }],
+  ["30d", { stepMs: DAY_MS, count: 30 }],
+]);
+
+function rollingWindow(range, to) {
+  const spec = WINDOWS.get(range);
+  if (!spec) return null;
+  const { stepMs, count } = spec;
+  const from = to - stepMs * count;
+  // Include both endpoints of the requested range; only the last bucket includes its upper bound.
+  const bucket = (time) => time < from || time > to ? -1 : Math.min(count - 1, Math.floor((time - from) / stepMs));
+  return { from, to, stepMs, count, bucket };
+}
+
+// A v1 session wholly within one bucket needs no timestamp backfill. Never
+// guess how calls in a cell crossing a boundary should be distributed.
+function needsPoints(entry, window) {
+  if (!window || entry.points || !entry.cells.size) return false;
+  if (entry.firstAt === null || entry.lastAt === null) return true;
+  if (entry.lastAt < window.from || entry.firstAt > window.to) return false;
+  return entry.firstAt < window.from || entry.lastAt > window.to
+    || window.bucket(entry.firstAt) !== window.bucket(entry.lastAt);
+}
 
 const emptyTotals = () => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, calls: 0 });
 
@@ -59,6 +86,45 @@ function sumInto(target, source) {
 
 function totalOf(t) {
   return t.input + t.output + t.cacheRead + t.cacheWrite;
+}
+
+// Feed rows in session order, so a workspace counts each contributing session
+// once regardless of how many of its models or buckets matched the window.
+function rollup() {
+  const totals = emptyTotals();
+  const models = new Map();
+  const workspaces = new Map();
+  let current, workspace;
+  const sorted = (rows) => [...rows.values()].map((row) => ({ ...row, total: totalOf(row) }))
+    .sort((a, b) => b.total - a.total);
+  return {
+    add(entry, key, usage, bucket) {
+      if (entry !== current) {
+        current = entry;
+        const cwd = entry.cwd;
+        workspace = workspaces.get(cwd);
+        if (!workspace) {
+          const label = cwd == null ? "(未知工作区)" : cwd.split("/").filter(Boolean).pop() ?? cwd;
+          workspace = { cwd, label, sessions: 0, ...emptyTotals() };
+          workspaces.set(cwd, workspace);
+        }
+        workspace.sessions++;
+      }
+      let model = models.get(key);
+      if (!model) {
+        const sep = key.indexOf("\u0000");
+        model = { provider: key.slice(0, sep), model: key.slice(sep + 1), ...emptyTotals() };
+        models.set(key, model);
+      }
+      sumInto(totals, usage);
+      sumInto(model, usage);
+      sumInto(workspace, usage);
+      sumInto(bucket, usage);
+    },
+    result() {
+      return { totals: { ...totals, total: totalOf(totals) }, models: sorted(models), workspaces: sorted(workspaces) };
+    },
+  };
 }
 
 /** 本地时区日键 YYYY-MM-DD（与浏览器 dayKey 一致）。 */
@@ -85,9 +151,10 @@ function samplesOf(events, skipCount) {
 }
 
 /** 把一个会话的样本折叠成索引条目。 */
-function foldSession(header, events, inheritedCount, mtimeMs) {
-  // cells: Map<date, Map<"provider\0model", totals>> —— 按天×模型的最细粒度
+function foldSession(header, events, inheritedCount, stamp) {
   const cells = new Map();
+  const cutoff = Date.now() - 30 * DAY_MS;
+  const points = [];
   let firstAt;
   let lastAt;
   for (const sample of samplesOf(events, inheritedCount ?? 0)) {
@@ -104,11 +171,17 @@ function foldSession(header, events, inheritedCount, mtimeMs) {
       byModel.set(key, cell);
     }
     addUsage(cell, sample.usage);
+    if (sample.time >= cutoff) {
+      const u = sample.usage;
+      points.push([sample.time, key, u.inputTokens ?? 0, u.outputTokens ?? 0,
+        u.cacheReadTokens ?? 0, u.cacheWriteTokens ?? 0, u.reasoningTokens ?? 0]);
+    }
     if (firstAt === void 0 || sample.time < firstAt) firstAt = sample.time;
     if (lastAt === void 0 || sample.time > lastAt) lastAt = sample.time;
   }
   return {
-    mtimeMs: mtimeMs ?? null,
+    ...stamp,
+    points: points.length ? points : undefined,
     createdAt: header.createdAt ?? null,
     cwd: header.cwd ?? null,
     depth: header.delegationDepth ?? 0,
@@ -120,8 +193,9 @@ function foldSession(header, events, inheritedCount, mtimeMs) {
 
 // ── 索引快照持久化（版本化，缺文件/坏文件都从空开始，绝不抛出） ────────────────
 
-function serializeEntries(entries, writtenAt) {
-  const sessions = {};
+function serializeEntries(entries, writtenAt, legacyWrittenAt) {
+  const sessions = Object.create(null);
+  let hasLegacy = false;
   for (const [id, entry] of entries) {
     const cells = {};
     for (const [date, byModel] of entry.cells) {
@@ -129,8 +203,11 @@ function serializeEntries(entries, writtenAt) {
       for (const [key, cell] of byModel) models[key] = cell;
       cells[date] = models;
     }
+    if (!entry.extent && entry.mtimeMs == null) hasLegacy = true;
     sessions[id] = {
-      mtimeMs: entry.mtimeMs,
+      mtimeMs: entry.mtimeMs ?? null,
+      extent: entry.extent,
+      points: entry.points,
       createdAt: entry.createdAt,
       cwd: entry.cwd,
       depth: entry.depth,
@@ -139,7 +216,9 @@ function serializeEntries(entries, writtenAt) {
       cells,
     };
   }
-  return { version: INDEX_VERSION, writtenAt, sessions };
+  // A snapshot written halfway through migration must not move the freshness
+  // baseline of v1 rows that we have not yet checked (or could not read).
+  return { version: INDEX_VERSION, writtenAt, legacyWrittenAt: hasLegacy ? legacyWrittenAt : undefined, sessions };
 }
 
 function parseIndexFile(text) {
@@ -153,6 +232,8 @@ function parseIndexFile(text) {
     }
     entries.set(id, {
       mtimeMs: s.mtimeMs ?? null,
+      extent: s.extent,
+      points: Array.isArray(s.points) && s.points.length ? s.points : undefined,
       createdAt: s.createdAt ?? null,
       cwd: s.cwd ?? null,
       depth: s.depth ?? 0,
@@ -161,7 +242,7 @@ function parseIndexFile(text) {
       cells,
     });
   }
-  return entries;
+  return { entries, writtenAt: raw.legacyWrittenAt ?? raw.writtenAt };
 }
 
 /** records.<id> payload 下的标量字段（只支持一层 payload，够本文件用）。 */
@@ -318,27 +399,34 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   /** sessionId → 折叠条目。 */
   const entries = new Map();
-  let loaded = false;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const requested = new Set();
+  const failures = new Map(); // id → latest possible activity, Infinity if unknown
+  let listingFailed = false;
+  let catalog = new Map();
+  let loading, writtenAt;
   let scanning = null;
-  let lastScanAt = 0;
+  let lastScanAt = -Infinity;
   let dirty = false;
   let lastPersistAt = 0;
   let persistTimer = null;
+  let writing;
 
-  async function loadIndex() {
-    try {
-      const text = await readFile(indexFile, "utf8");
-      for (const [id, entry] of parseIndexFile(text)) entries.set(id, entry);
-    } catch (error) {
+  function loadIndex() {
+    return loading ??= readFile(indexFile, "utf8").then((text) => {
+      const index = parseIndexFile(text);
+      writtenAt = index.writtenAt;
+      for (const [id, entry] of index.entries) entries.set(id, entry);
+    }).catch((error) => {
       if (error?.code !== "ENOENT") log("warn", "index snapshot unreadable, starting empty", error);
-    }
-    loaded = true;
+    });
   }
 
   async function persistNow() {
     dirty = false;
     lastPersistAt = Date.now();
-    const payload = JSON.stringify(serializeEntries(entries, lastPersistAt));
+    const payload = JSON.stringify(serializeEntries(entries, lastPersistAt, writtenAt));
     await mkdir(indexDir, { recursive: true });
     const tmp = `${indexFile}.tmp`;
     await writeFile(tmp, payload);
@@ -352,129 +440,195 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     persistTimer = setTimeout(() => {
       persistTimer = null;
       if (!dirty) return;
-      persistNow().catch((error) => log("warn", "index persist failed", error));
+      writing = persistNow().catch((error) => log("warn", "index persist failed", error));
     }, wait);
     if (typeof persistTimer.unref === "function") persistTimer.unref();
   }
 
-  async function mtimeOfPersisted(record) {
+  // One metadata listing, not stat(id) or query.readSession(id) per cold log:
+  // historical JSONL revisions can change when *another* session changes.
+  async function listRecords() {
+    const persistence = ctx.get?.("sessionPersistence");
+    const sessions = ctx.get?.("sessions");
+    const records = new Map();
+    if (persistence?.list && sessions?.list) {
+      for (const row of await persistence.list({ signal })) records.set(row.header.id, row);
+      for (const { header } of sessions.list()) records.set(header.id, { header, live: true });
+    } else {
+      for (const row of await sessionQuery.listSessions(signal)) records.set(row.header.id, row);
+      // A temporarily detached backend makes sessionQuery list live rows only.
+      // That is not evidence that the entire cold history has been deleted.
+      if (!persistence && sessions?.list && ![...records.values()].some((row) => row.persisted)
+          && [...entries.keys()].some((id) => !records.has(id))) {
+        throw new Error("persistent session catalog unavailable");
+      }
+    }
+    return records;
+  }
+
+  async function stampOf(record, prev) {
+    if (record.live) return { extent: "live" };
+    // Committed rows are append-only. Unlike opaque revisions, these lengths
+    // are comparable across restarts and independent of unrelated migrations.
+    const extent = record.eventCount != null ? `events:${record.eventCount}`
+      : record.sizeBytes != null ? `bytes:${record.sizeBytes}` : undefined;
+    if (extent && (!prev || prev.extent)) return { extent };
+    // Bootstrap legacy v1 entries without replaying their bodies. The former
+    // locate() API is absent on current DSH, so old mtimeMs can be null.
+    const location = record.location ?? ctx.get?.("sessionPersistence")?.locate?.(record.header);
+    const mtimeMs = location?.path ? (await stat(location.path)).mtimeMs : undefined;
+    return { extent, mtimeMs };
+  }
+
+  function changed(prev, stamp, record) {
+    if (!prev || record.live || prev.extent === "live") return true;
+    if (stamp.extent && prev.extent) return stamp.extent !== prev.extent;
+    if (stamp.mtimeMs != null) {
+      return prev.mtimeMs != null ? prev.mtimeMs !== stamp.mtimeMs : stamp.mtimeMs > writtenAt;
+    }
+    // No portable lengths: revisions are valid only within this provider's lifetime.
+    return prev.revision != null && record.revision !== prev.revision;
+  }
+
+  async function readEntry(record, stamp) {
+    const { header } = record;
+    const live = ctx.get?.("sessions")?.get?.(header.id);
+    if (live?.ownEvents) {
+      return foldSession(live.header, live.ownEvents(), 0, { extent: "live", liveSeq: live.seq });
+    }
+    const persistence = ctx.get?.("sessionPersistence");
+    if (!record.live && persistence?.open) {
+      const handle = await persistence.open(header.id, "read", { signal });
+      try {
+        const { events } = await handle.read(0, undefined, { signal });
+        return foldSession(handle.header, events, handle.inheritedEventCount, stamp);
+      } finally {
+        await handle.close();
+      }
+    }
+    const { events, inheritedEventCount } = await sessionQuery.readSession(header.id);
+    return foldSession(header, events, inheritedEventCount, stamp);
+  }
+
+  async function updateEntry(record, force) {
+    const id = record.header.id;
+    const prev = entries.get(id);
     try {
-      const persistence = ctx.get?.("sessionPersistence");
-      const location = persistence?.locate?.(record.header);
-      if (location?.path === void 0) return void 0;
-      const identity = await stat(location.path);
-      return identity.mtimeMs;
-    } catch {
-      return void 0;
+      if (!force && record.live && prev?.liveSeq != null && ctx.get?.("sessions")?.get?.(id)?.seq === prev.liveSeq) return;
+      const stamp = await stampOf(record, prev);
+      if (signal.aborted) return;
+      if (!force && !changed(prev, stamp, record)) {
+        if (stamp.extent && !prev.extent) {
+          Object.assign(prev, stamp);
+          schedulePersist();
+        }
+        const cutoff = Date.now() - 30 * DAY_MS;
+        if (prev.points && prev.firstAt < cutoff && prev.points.some(([time]) => time < cutoff)) {
+          const recent = prev.points.filter(([time]) => time >= cutoff);
+          prev.points = recent.length ? recent : undefined;
+          schedulePersist();
+        }
+        prev.revision = record.revision;
+        return;
+      }
+      const next = await readEntry(record, stamp);
+      if (signal.aborted) return;
+      next.revision = record.revision;
+      entries.set(id, next);
+      failures.delete(id);
+      requested.delete(id);
+      schedulePersist();
+    } catch (error) {
+      if (signal.aborted) return;
+      // An unreadable archived log must not taint every recent view. Only
+      // exclude it with a current file timestamp, never the old index alone.
+      let until = Infinity;
+      if (!record.live && record.location?.path) {
+        const file = await stat(record.location.path).catch(() => null);
+        if (file?.isFile() && file.mtimeMs > 0) {
+          until = Math.max(Math.ceil(file.mtimeMs / 1000) * 1000, prev?.lastAt ?? 0, record.header.createdAt ?? 0);
+        }
+      }
+      failures.set(id, until);
+      requested.delete(id);
+      log("warn", `fold failed for session ${id}`, error);
     }
   }
 
-  /**
-   * 增量对齐索引与当前会话清单：只重读新增/变更（live 会话每次都重读）。
-   * 单飞行：并发请求共享同一次扫描。
-   */
-  function refresh(now = Date.now()) {
-    if (scanning !== null) return scanning;
-    if (loaded === false) return Promise.resolve();
-    if (now - lastScanAt < SCAN_TTL_MS) return Promise.resolve();
+  // Keep one read handle at most. A first install starts with the newest
+  // sessions; requests join this scan and enqueue only ambiguous old cells.
+  function refresh() {
+    if (signal.aborted || scanning) return scanning;
+    const list = Date.now() - lastScanAt >= SCAN_TTL_MS;
+    if (!list && !requested.size) return null;
     scanning = (async () => {
-      const records = await sessionQuery.listSessions();
-      const seen = new Set();
-      for (const record of records) {
-        const id = record.header.id;
-        seen.add(id);
-        const mtime = record.live ? now : await mtimeOfPersisted(record);
-        const prev = entries.get(id);
-        if (prev !== void 0 && !record.live && mtime !== void 0 && prev.mtimeMs === mtime) continue;
-        try {
-          const { events, inheritedEventCount } = await sessionQuery.readSession(id);
-          entries.set(id, foldSession(record.header, events, inheritedEventCount, mtime));
-          schedulePersist();
-        } catch (error) {
-          log("warn", `fold failed for session ${id}`, error);
+      if (list) {
+        catalog = await listRecords();
+        if (signal.aborted) return;
+        listingFailed = false;
+        failures.clear();
+        for (const id of entries.keys()) {
+          if (!catalog.has(id)) {
+            entries.delete(id);
+            schedulePersist();
+          }
+        }
+        const ordered = [...catalog.values()].sort((a, b) => Number(!!b.live) - Number(!!a.live)
+          || Number(requested.has(b.header.id)) - Number(requested.has(a.header.id))
+          || (b.header.createdAt ?? 0) - (a.header.createdAt ?? 0));
+        for (const record of ordered) {
+          if (signal.aborted) return;
+          await updateEntry(record, requested.has(record.header.id));
         }
       }
-      for (const id of [...entries.keys()]) {
-        if (!seen.has(id)) {
-          entries.delete(id);
-          schedulePersist();
-        }
+      for (const id of requested) {
+        if (signal.aborted) return;
+        if (catalog.has(id)) await updateEntry(catalog.get(id), true);
+        requested.delete(id);
       }
-      lastScanAt = Date.now();
-    })()
-      .catch((error) => log("error", "index refresh failed", error))
-      .finally(() => { scanning = null; });
+    })().catch((error) => {
+      if (signal.aborted) return;
+      listingFailed = true;
+      requested.clear();
+      log("error", "index refresh failed", error);
+    }).finally(() => {
+      if (list) lastScanAt = Date.now();
+      scanning = null;
+    });
     return scanning;
   }
 
-  /** 由索引条目聚合成响应快照。 */
+  /** Full v1 snapshot; keep the route's original shape without a range. */
   function statsSnapshot() {
-    const totals = emptyTotals();
-    const byDay = new Map();     // date → totals
-    const byModel = new Map();   // key → {provider, model, totals}
-    const byWorkspace = new Map();
-    const mergedCells = new Map(); // "date\u0000provider\u0000model" → totals
+    const all = rollup();
+    const byDay = new Map();
+    const mergedCells = new Map();
     let sessionsWithUsage = 0;
-    let firstAt;
-    let lastAt;
+    let firstAt, lastAt;
     for (const entry of entries.values()) {
       if (entry.cells.size === 0) continue;
-      sessionsWithUsage += 1;
-      const wsKey = entry.cwd ?? "(未知工作区)";
-      let ws = byWorkspace.get(wsKey);
-      if (ws === void 0) {
-        const label = entry.cwd === void 0 || entry.cwd === null
-          ? "(未知工作区)"
-          : entry.cwd.split("/").filter(Boolean).pop() ?? entry.cwd;
-        ws = { cwd: entry.cwd, label, sessions: 0, totals: emptyTotals() };
-        byWorkspace.set(wsKey, ws);
-      }
-      ws.sessions += 1;
-      for (const [date, byModelOfDay] of entry.cells) {
-        if (entry.firstAt !== null && (firstAt === void 0 || entry.firstAt < firstAt)) firstAt = entry.firstAt;
-        if (entry.lastAt !== null && (lastAt === void 0 || entry.lastAt > lastAt)) lastAt = entry.lastAt;
-        for (const [key, cell] of byModelOfDay) {
-          sumInto(totals, cell);
-          let day = byDay.get(date);
-          if (day === void 0) {
-            day = emptyTotals();
-            byDay.set(date, day);
-          }
-          sumInto(day, cell);
-          let model = byModel.get(key);
-          if (model === void 0) {
-            const sep = key.indexOf("\u0000");
-            model = { provider: key.slice(0, sep), model: key.slice(sep + 1), totals: emptyTotals() };
-            byModel.set(key, model);
-          }
-          sumInto(model.totals, cell);
-          sumInto(ws.totals, cell);
+      sessionsWithUsage++;
+      if (entry.firstAt !== null && (firstAt === undefined || entry.firstAt < firstAt)) firstAt = entry.firstAt;
+      if (entry.lastAt !== null && (lastAt === undefined || entry.lastAt > lastAt)) lastAt = entry.lastAt;
+      for (const [date, byModel] of entry.cells) {
+        if (!byDay.has(date)) byDay.set(date, emptyTotals());
+        for (const [key, cell] of byModel) {
+          all.add(entry, key, cell, byDay.get(date));
           const cellKey = `${date}\u0000${key}`;
-          let merged = mergedCells.get(cellKey);
-          if (merged === void 0) {
-            merged = emptyTotals();
-            mergedCells.set(cellKey, merged);
-          }
-          sumInto(merged, cell);
+          if (!mergedCells.has(cellKey)) mergedCells.set(cellKey, emptyTotals());
+          sumInto(mergedCells.get(cellKey), cell);
         }
       }
     }
     return {
       ok: true,
       generatedAt: Date.now(),
-      totals: { ...totals, total: totalOf(totals) },
+      ...all.result(),
       sessions: entries.size,
       sessionsWithUsage,
       firstAt: firstAt ?? null,
       lastAt: lastAt ?? null,
-      days: [...byDay.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))
-        .map(([date, cell]) => ({ date, ...cell, total: totalOf(cell) })),
-      models: [...byModel.values()]
-        .map((m) => ({ provider: m.provider, model: m.model, ...m.totals, total: totalOf(m.totals) }))
-        .sort((a, b) => b.total - a.total),
-      workspaces: [...byWorkspace.values()]
-        .map((w) => ({ label: w.label, cwd: w.cwd, sessions: w.sessions, ...w.totals, total: totalOf(w.totals) }))
-        .sort((a, b) => b.total - a.total),
+      days: [...byDay.keys()].sort().map((date) => ({ date, ...byDay.get(date), total: totalOf(byDay.get(date)) })),
       cells: [...mergedCells.entries()].map(([cellKey, cell]) => {
         const [date, provider, model] = cellKey.split("\u0000");
         return { date, provider, model, ...cell };
@@ -482,16 +636,87 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     };
   }
 
+  function calendarView(range, snapshot) {
+    const { generatedAt: to, totals, models, workspaces } = snapshot;
+    let rows = snapshot.days;
+    let result = { totals, models, workspaces };
+    if (range === "today") {
+      const date = dayKeyOf(to);
+      const today = rollup();
+      const day = { date, ...emptyTotals() };
+      for (const entry of entries.values()) {
+        for (const [key, cell] of entry.cells.get(date) ?? []) today.add(entry, key, cell, day);
+      }
+      rows = [{ ...day, total: totalOf(day) }];
+      result = today.result();
+    }
+    const days = rows.map((day) => {
+      const midnight = new Date(`${day.date}T00:00:00`);
+      const from = midnight.getTime();
+      const next = midnight.setDate(midnight.getDate() + 1); // local days may be 23 or 25 hours
+      return { ...day, from, to: Math.min(next, to) };
+    });
+    return { range, from: days[0]?.from ?? to, to, stepMs: DAY_MS, ...result, days };
+  }
+
+  function rollingView(range, window) {
+    const { from, to, stepMs, count, bucket } = window;
+    const days = Array.from({ length: count }, (_, i) => ({
+      from: from + i * stepMs, to: from + (i + 1) * stepMs, ...emptyTotals(),
+    }));
+    const selected = rollup();
+    for (const [id, entry] of entries) {
+      if (!entry.cells.size || entry.lastAt < from || entry.firstAt > to) continue;
+      if (entry.points) {
+        for (const [time, key, input, output, cacheRead, cacheWrite, reasoning] of entry.points) {
+          const day = days[bucket(time)];
+          if (day) selected.add(entry, key, { input, output, cacheRead, cacheWrite, reasoning, calls: 1 }, day);
+        }
+      } else if (needsPoints(entry, window)) {
+        if (!failures.has(id) && !listingFailed) requested.add(id);
+      } else {
+        const day = days[bucket(entry.firstAt)];
+        for (const models of entry.cells.values()) {
+          for (const [key, cell] of models) selected.add(entry, key, cell, day);
+        }
+      }
+    }
+    for (const day of days) day.total = totalOf(day);
+    return { range, from, to, stepMs, ...selected.result(), days };
+  }
+
   const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
-  async function statsHandler(req, res) {
-    if (loaded === false) await loadIndex();
-    // 秒开：立即返回内存中已聚合的快照，后台异步做变更检测（mtime 比对 +
-    // 重读变更/live 会话），下一次请求即拿到新数据。仅首次安装索引为空时同步等待。
-    if (entries.size === 0) await refresh(Date.now());
-    else void refresh(Date.now());
+  async function statsHandler(url, res) {
+    await loadIndex();
+    const range = url.searchParams.get("range");
+    const hasView = WINDOWS.has(range) || range === "today" || range === "all";
+    const window = rollingWindow(range, Date.now());
+    if (window && !listingFailed) {
+      for (const [id, entry] of entries) {
+        if (needsPoints(entry, window) && !failures.has(id)) requested.add(id);
+      }
+    }
+    const scan = refresh();
+    // Preserve cold-start behavior for old clients. Range callers can render
+    // partial data after a short budget and retry while the single scan runs.
+    if (scan && !hasView && !entries.size) await scan;
+    else if (scan && hasView && (lastScanAt === -Infinity || requested.size)) {
+      let timer;
+      await Promise.race([scan, new Promise((resolve) => { timer = setTimeout(resolve, 150); })]);
+      clearTimeout(timer);
+    }
+    const snapshot = statsSnapshot();
+    if (hasView) {
+      snapshot.view = window ? rollingView(range, rollingWindow(range, snapshot.generatedAt)) : calendarView(range, snapshot);
+      if (requested.size) void refresh();
+      if (requested.size || lastScanAt === -Infinity || catalog.size > entries.size + failures.size) snapshot.view.indexing = true;
+      const affected = [...failures.values()].filter(until => range === "all" || until >= snapshot.view.from).length;
+      if (affected) snapshot.view.unreadableSessions = affected;
+      if (listingFailed || affected) snapshot.view.incomplete = true;
+    }
     res.writeHead(200, JSON_HEADERS);
-    res.end(JSON.stringify(statsSnapshot()));
+    res.end(JSON.stringify(snapshot));
   }
 
   // ── 订阅额度（手动查询，快照缓存到 quotas.json） ────────────────────────────
@@ -1472,10 +1697,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   ctx.effect(() => {
     // 装载：读快照并预热一次扫描，让首次打开页面就有数据。
-    void loadIndex().then(() => refresh(Date.now()));
-    return () => {
+    void loadIndex().then(() => refresh());
+    return async () => {
+      controller.abort();
       if (persistTimer !== null) { clearTimeout(persistTimer); persistTimer = null; }
-      if (dirty) void persistNow().catch(() => {});
+      await scanning;
+      await writing;
+      if (dirty) await persistNow().catch(() => {});
     };
   }, "dsh-usage-lite: index lifecycle");
 
@@ -1485,7 +1713,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     auth: "required",
     handler: async (req, res, peer) => {
       const url = new URL(req.url ?? "/", "http://local");
-      if (req.method === "GET" && url.pathname === `${ROUTE_PREFIX}/stats`) return statsHandler(req, res);
+      if (req.method === "GET" && url.pathname === `${ROUTE_PREFIX}/stats`) return statsHandler(url, res);
       if (req.method === "GET" && url.pathname === `${ROUTE_PREFIX}/health`) {
         res.writeHead(200, JSON_HEADERS);
         res.end(JSON.stringify({ ok: true, at: Date.now() }));

@@ -1,0 +1,182 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import vm from 'node:vm';
+import { readFile } from 'node:fs/promises';
+
+const source = (await readFile(new URL('./client.js', import.meta.url), 'utf8'))
+  .replace('exports.apply = apply;', 'Object.assign(exports, { QuotaSection, quotaInventory, reserveRows });');
+const now = Date.UTC(2026, 4, 1);
+const meter = (windowSeconds, usedPercent) => ({ windowSeconds, usedPercent, resetAt: now + 600_000 });
+function card(label, five = 21, week = 32, extra = {}) {
+  const full = five === 100 || week === 100;
+  return {
+    id: `openai-codex:${label}`, providerId: 'openai-codex', accountTag: `tag-${label}`,
+    account: { label, active: label === 'current', switchable: true }, lastSuccessAt: now - 1000,
+    status: 'ok', complete: true, plan: 'plus', allowed: !full, limitReached: full,
+    windows: [meter(18000, five), meter(604800, week)], ...extra,
+  };
+}
+const roster = (...cards) => ({ supported: true, mode: 'on', accountIds: cards.map(c => c.id) });
+
+// Only mount the inventory component. Its action components are independently covered by
+// the renewal, switch and auto-switch suites. Viewing a sheet must not dispatch requests.
+function setup(providers = [], autoSwitch) {
+  let client, time = now, state = { data: { providers, autoSwitch }, switching: null, busy: false };
+  const effects = [], timers = new Map(), requests = [];
+  const React = {
+    createElement: (type, props, ...children) => ({ type, props, children }),
+    useState: () => [state, update => { state = update(state); }],
+    useRef: current => ({ current }), useEffect: fn => effects.push(fn),
+  };
+  vm.runInNewContext(source, {
+    window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
+    Date: class extends Date { static now() { return time; } },
+    fetch: (...args) => requests.push(args),
+    setTimeout: (fn, ms) => { timers.set(ms, fn); return ms; }, clearTimeout: id => timers.delete(id),
+  });
+  return {
+    render() { effects.length = 0; return client.QuotaSection(); },
+    inventory: (cards, auto) => client.quotaInventory(client.reserveRows(cards, auto, time), auto, time),
+    tick(ms) { time += ms; timers.get(ms)(); },
+    effects, timers, requests,
+  };
+}
+function nodes(tree, match) {
+  if (tree == null || typeof tree !== 'object') return [];
+  if (Array.isArray(tree)) return tree.flatMap(v => nodes(v, match));
+  return [...(match(tree) ? [tree] : []), ...nodes(tree.children, match)];
+}
+function text(tree) {
+  if (tree == null || typeof tree === 'boolean') return '';
+  if (Array.isArray(tree)) return tree.map(text).join('');
+  return typeof tree === 'object' ? text(tree.children) : String(tree);
+}
+const rows = tree => nodes(tree, n => n.props?.['aria-haspopup'] === 'dialog');
+const details = tree => nodes(tree, n => n.props?.role === 'listitem');
+
+test('counts unique participating accounts; current has no early cooldown, weekly exhaustion takes priority', () => {
+  const { inventory } = setup();
+  const current = card('current', 90), cool = card('warm', 80), weekly = card('week', 100, 100);
+  const duplicate = card('alias', 0, 0, { accountTag: current.accountTag });
+  const cards = [card('outside'), duplicate, current, cool, cool, weekly];
+  const auto = roster(current, cool, duplicate, weekly, weekly);
+  const pool = inventory(cards, auto);
+  assert.deepEqual({ ...pool.counts }, { ready: 1, cooling: 1, weekly: 1, unknown: 0 });
+  assert.equal(pool.items[0].name, 'current');
+  assert.equal(pool.items[0].five, 10);
+  assert.equal(pool.items.find(i => i.status === 'weekly').week, 0);
+  for (const mode of [undefined, { ...auto, mode: 'off' }, roster()]) {
+    assert.equal(inventory(cards, mode).items.length, 4);
+  }
+  const empty = card('current', 0, 0, { accountTag: null, account: { label: 'placeholder', active: false, switchable: false } });
+  assert.equal(inventory([empty]).items.length, 0);
+});
+
+test('failed reads, broken credentials, invalid or expired windows never count as remaining quota', () => {
+  const { inventory } = setup();
+  const bad = [
+    { status: 'stale' }, { status: 'pending' }, { authBlocked: true }, { unauthorized: true },
+    { complete: false }, { allowed: null }, { limitReached: true }, { accountTag: null },
+    { lastSuccessAt: now + 1 }, { lastSuccessAt: now - 600_000, windows: [meter(18000, 0), { windowSeconds: 604800, usedPercent: 0 }] },
+    { windows: [meter(604800, 12)] }, { windows: [meter(18000, null), meter(604800, 0)] },
+    { windows: [meter(18000, 12), meter(604800, 0), meter(18000, 0)] },
+    { windows: [meter(18000, 12), { ...meter(604800, 0), resetAt: now }] },
+  ].map((extra, i) => card(`unknown-${i}`, 0, 0, extra));
+  const pool = inventory(bad);
+  assert.equal(pool.counts.unknown, bad.length);
+  assert.equal(pool.items[0].cached, true);
+  assert.equal(pool.items[0].five, 100);
+  assert.equal(pool.items[1].five, null);
+});
+
+test('fresh and cached balances share one green category, independently of standby checks', () => {
+  const { inventory } = setup();
+  const plus = card('plus', 0, 0, { lastSuccessAt: now - 3 * 3600_000 }), lite = card('lite', 0, 0, { plan: 'prolite', windows: [meter(604800, 0)] });
+  const auto = { ...roster(plus, lite), reserve: { [plus.id]: { status: 'unavailable' }, [lite.id]: { status: 'other-plan' } } };
+  const pool = inventory([plus, lite], auto);
+  assert.deepEqual({ ...pool.counts }, { ready: 2, cooling: 0, weekly: 0, unknown: 0 });
+  assert.equal(pool.items.find(item => item.id === plus.id).cached, true);
+  assert.equal(pool.items.find(item => item.id === lite.id).cached, false);
+  auto.reserve[plus.id] = { status: 'ready', validUntil: now };
+  assert.equal(inventory([plus], auto).counts.ready, 1);
+  plus.windows[0].resetAt = now;
+  assert.equal(inventory([plus], auto).counts.unknown, 1);
+});
+
+test('crossing the ten-minute freshness boundary changes only the detail badge', () => {
+  const spare = card('spare', 10, 10, { lastSuccessAt: now - 599_000 });
+  const app = setup([spare], roster(spare));
+  app.render();
+  const dispose = app.effects.at(-1)();
+  app.tick(1000);
+  const pool = app.inventory([spare], roster(spare));
+  assert.equal(pool.counts.ready, 1);
+  assert.equal(pool.items[0].cached, true);
+  assert.equal(pool.expires, now + 600_000);
+  dispose();
+  assert.equal(app.requests.length, 0);
+});
+
+test('a live status expires locally at its own reset without a provider query or a leaked timer', () => {
+  const current = card('current');
+  current.windows[0].resetAt = now + 3000;
+  const app = setup([current]);
+  assert.match(text(rows(app.render())), /有余量1/);
+  const dispose = app.effects.at(-1)();
+  app.tick(3000);
+  assert.match(text(rows(app.render())), /有余量0.*待确认1/);
+  dispose();
+  assert.equal(app.timers.size, 0);
+  assert.equal(app.requests.length, 0);
+});
+
+test('pool sheet filters remaining balances, keeps management separate, and handles Escape locally', () => {
+  const old = { lastSuccessAt: now - 700_000 };
+  const cards = [card('current'), card('spare', 85), card('other', 23, 100, old), card('unseen', 1, 5, { ...old, status: 'stale' })];
+  const app = setup(cards, { ...roster(), mode: 'off' });
+  const tree = app.render();
+  assert.equal(details(tree).length, 0);
+  assert.match(text(rows(tree)), /Codex 账号池当前有余量15 小时冷却1周额度耗尽1待确认1/);
+  const events = [], manage = { open: true };
+  const dialog = {
+    open: false, showModal() { events.push('open'); this.open = true; },
+    close() { events.push('close'); this.open = false; }, querySelector: () => manage,
+  };
+  rows(tree)[0].props.onClick({ currentTarget: { nextElementSibling: dialog, focus: () => events.push('focus') } });
+  const opened = app.render();
+  assert.equal(details(opened).length, 4);
+  assert.match(text(details(opened)[0]), /current当前79%68%/);
+  assert.equal(rows(tree)[0].props['data-four'], true);
+  assert.match(text(details(opened)), /other缓存77%0%unseen缓存99%95%/);
+  assert.equal(details(opened).filter(n => n.props['data-cached']).length, 2);
+  const management = nodes(opened, n => n.props?.className === 'uli-manage')[0];
+  assert.equal(management.type, 'details');
+  assert.equal(management.props.open, undefined);
+  assert.equal(nodes(management, n => n.type?.name === 'CodexAccountGroup')[0].props.cards.length, 4);
+  assert.equal(nodes(management, n => n.type?.name === 'AutoSwitchControls').length, 1);
+  nodes(opened, n => n.type === 'button' && text(n) === '5 小时冷却 1')[0].props.onClick();
+  assert.equal(text(details(app.render())), 'spare15%68%');
+  const sheet = nodes(opened, n => n.type === 'dialog')[0];
+  sheet.props.onKeyDown({ key: 'Escape', currentTarget: dialog, preventDefault: () => events.push('prevent'), stopPropagation: () => events.push('stop') });
+  sheet.props.onClose({ currentTarget: dialog });
+  assert.deepEqual(events, ['focus', 'open', 'stop', 'prevent', 'close']);
+  assert.equal(manage.open, false);
+  assert.equal(details(app.render()).length, 0);
+  assert.equal(app.requests.length, 0);
+});
+
+test('GLM and MiniMax display remaining percentages, exact reported points in details, and no fake balances', () => {
+  const glm = { id: 'zai-coding-cn', label: '智谱 GLM Coding Pro', status: 'ok', windows: [
+    { label: '5 小时窗口', usedPercent: 12.5, detail: '剩 91 / 104 积分', resetAt: now + 5400_000 },
+    { label: '周窗口', usedPercent: 100 },
+  ] };
+  const mini = { id: 'minimax-cn', label: 'MiniMax M Plan', status: 'ok', windows: [{ label: '周窗口（7 天）', usedPercent: 0 }] };
+  const tree = setup([glm, mini]).render();
+  assert.deepEqual(rows(tree).map(text), ['GLM Coding Pro5 小时剩余87.5%7 天剩余0%', 'MiniMax M Plan7 天剩余100%']);
+  assert.match(text(nodes(tree, n => n.type === 'dialog')[0]), /91 \/ 104 积分.*1\.5 小时后重置/);
+  assert.equal(nodes(tree, n => n.type?.name === 'QuotaProviderCard' && n.props.p === glm).length, 1);
+  assert.equal(text(rows(setup([{ ...glm, status: 'error' }]).render())), 'GLM Coding Pro查询失败');
+  const old = setup([{ ...glm, lastSuccessAt: now - 600_000 }]).render();
+  assert.match(text(rows(old)), /GLM Coding Pro缓存5 小时剩余87.5%/);
+  assert.match(text(nodes(old, n => n.type === 'dialog')), /缓存额度可能已过期/);
+});

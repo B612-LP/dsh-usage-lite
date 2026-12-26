@@ -17,11 +17,12 @@ window.__ModuleLoader__.load({
 
 		const STATS_URL = "/usage-lite/stats";
 		const RANGES = [
-			{ id: "all", label: "全部" },
-			{ id: "today", label: "今天" },
-			{ id: "7d", label: "近 7 天" },
-			{ id: "30d", label: "近 30 天" },
+			["5h", "最近 5 小时", "Last 5 hours"], ["24h", "最近 24 小时", "Last 24 hours"],
+			["7d", "最近 7 天", "Last 7 days"], ["30d", "最近 30 天", "Last 30 days"],
+			["today", "今天", "Today"], ["all", "全部历史", "All time"],
 		];
+		const zh = (cn) => cn;
+		const en = (_, english) => english;
 		const AUTO_SWITCH_POLL_MS = 30_000;
 		const RENEWAL_POLL_MS = 400;
 		const RENEWAL_POLL_LIMIT = 75; // at most 30 seconds of status polling at the nominal cadence
@@ -30,69 +31,10 @@ window.__ModuleLoader__.load({
 		function formatInt(value) {
 			return Math.round(value).toLocaleString("en-US");
 		}
-		function formatCompact(value) {
-			if (value >= 1e9) return `${(value / 1e9).toFixed(2)}B`;
-			if (value >= 1e6) return `${(value / 1e6).toFixed(2)}M`;
-			if (value >= 1e3) return `${(value / 1e3).toFixed(1)}k`;
-			return String(Math.round(value));
-		}
 		function dayKey(ms) {
 			const d = new Date(ms);
 			const pad = (n) => String(n).padStart(2, "0");
 			return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-		}
-		function rangeStartMs(range) {
-			const now = new Date();
-			if (range === "today") {
-				now.setHours(0, 0, 0, 0);
-				return now.getTime();
-			}
-			const days = range === "7d" ? 7 : range === "30d" ? 30 : 0;
-			if (days === 0) return null;
-			const start = new Date();
-			start.setHours(0, 0, 0, 0);
-			return start.getTime() - (days - 1) * 86400000;
-		}
-		function rate(cacheRead, input) {
-			const denom = cacheRead + input;
-			return denom > 0 ? cacheRead / denom : null;
-		}
-
-		// ── 视图裁剪：从全量响应中切出所选时间窗 ─────────────────────────────
-		function sliceByRange(data, range) {
-			const startMs = rangeStartMs(range);
-			if (startMs === null) {
-				return {
-					totals: data.totals,
-					days: data.days ?? [],
-					models: data.models ?? [],
-					workspaces: data.workspaces ?? [],
-				};
-			}
-			const startKey = dayKey(startMs);
-			const days = (data.days ?? []).filter((d) => d.date >= startKey);
-			const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, calls: 0 };
-			const byModel = new Map();
-			for (const day of days) {
-				totals.input += day.input; totals.output += day.output;
-				totals.cacheRead += day.cacheRead; totals.cacheWrite += day.cacheWrite;
-				totals.reasoning += day.reasoning; totals.calls += day.calls;
-			}
-			for (const cell of data.cells ?? []) {
-				if (cell.date < startKey) continue;
-				const key = `${cell.provider}\u0000${cell.model}`;
-				let row = byModel.get(key);
-				if (row === void 0) {
-					row = { provider: cell.provider, model: cell.model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0, calls: 0, total: 0 };
-					byModel.set(key, row);
-				}
-				row.input += cell.input; row.output += cell.output;
-				row.cacheRead += cell.cacheRead; row.cacheWrite += cell.cacheWrite;
-				row.reasoning += cell.reasoning; row.calls += cell.calls;
-				row.total += cell.input + cell.output + cell.cacheRead + cell.cacheWrite;
-			}
-			const models = [...byModel.values()].sort((a, b) => b.total - a.total);
-			return { totals, days, models, workspaces: data.workspaces ?? [] };
 		}
 
 		// ── 样式（走 dsw 设计变量，带回退值） ────────────────────────────────
@@ -102,38 +44,12 @@ window.__ModuleLoader__.load({
 			border: "1px solid var(--dsw-alias-border-subtle, var(--dsw-alias-border-l2))",
 		};
 		const css = {
-			wrap: {
-				containerType: "inline-size", width: "100%", minWidth: 0, overflowWrap: "anywhere",
-				display: "flex", flexDirection: "column", gap: 18, fontSize: 13, color: "var(--dsw-alias-label-primary, inherit)", lineHeight: 1.5,
-			},
-			headRow: { display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" },
-			title: { fontSize: 15, fontWeight: 600, margin: 0 },
-			muted: { color: "var(--dsw-alias-label-secondary, #888)", fontSize: 12 },
+			muted: { color: "var(--dsw-alias-label-secondary)", fontSize: 12 },
 			button: {
-				border: "1px solid var(--dsw-alias-border-subtle, rgba(127,127,127,.35))",
+				border: "1px solid var(--dsw-alias-border-l2)",
 				background: "var(--dsw-alias-interactive-bg, transparent)",
 				color: "inherit", borderRadius: 8, padding: "4px 12px", cursor: "pointer", fontSize: 12,
 			},
-			rangeRow: { display: "flex", gap: 6, flexWrap: "wrap" },
-			rangeBtn: (active) => ({
-				// 文字永远继承正文色（深浅主题都可读）；选中态用半透明底+加粗区分，
-				// 不用「品牌色底 + 白字」——暗色主题品牌变量偏浅，会白字白底隐身。
-				border: "1px solid " + (active ? "var(--dsw-alias-border-strong, rgba(127,127,127,.65))" : "var(--dsw-alias-border-subtle, rgba(127,127,127,.35))"),
-				background: active ? "var(--dsw-alias-interactive-bg-active, rgba(127,127,127,.28))" : "var(--dsw-alias-interactive-bg, rgba(127,127,127,.10))",
-				color: "inherit",
-				fontWeight: active ? 600 : 400,
-				borderRadius: 999, padding: "3px 12px", cursor: "pointer", fontSize: 12,
-			}),
-			card: { ...quotaSurface, minWidth: 0, padding: "10px 12px" },
-			cardLabel: { fontSize: 12, color: "var(--dsw-alias-label-secondary, #888)", marginBottom: 2 },
-			cardValue: { fontSize: 18, fontWeight: 600, fontVariantNumeric: "tabular-nums" },
-			chart: { display: "flex", alignItems: "flex-end", gap: 2, height: 96, padding: "6px 2px 0", borderRadius: 10, background: "var(--dsw-alias-bg-layer-3, rgba(127,127,127,.08))" },
-			bar: (ratio, has) => ({
-				flex: "1 1 0", minWidth: 0, height: has ? `${Math.max(3, Math.round(ratio * 100))}%` : "2px",
-				background: has ? "var(--dsw-alias-brand-primary, #4b7bec)" : "var(--dsw-alias-border-subtle, rgba(127,127,127,.25))",
-				borderRadius: 2,
-			}),
-			sectionTitle: { fontSize: 13, fontWeight: 600, margin: "4px 0 6px" },
 			error: { color: "var(--dsw-alias-state-error-primary)", fontSize: 12 },
 			quotaGrid: { display: "flex", gap: 10, flexWrap: "wrap" },
 			providerCard: { ...quotaSurface, flex: "1 1 100%", minWidth: 0, padding: "14px 16px" },
@@ -141,37 +57,96 @@ window.__ModuleLoader__.load({
 			buttonDisabled: { opacity: 0.6, cursor: "default" },
 		};
 
-		// Size to the settings pane, not the viewport. Names share the remaining space and can wrap.
 		const statsStyles = `
-			.ul-stats-cards { display: grid; gap: 10px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-			.ul-stats-table { width: 100%; table-layout: fixed; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-			.ul-stats-table tr { border-bottom: 1px solid var(--dsw-alias-border-l1); }
-			.ul-stats-table th, .ul-stats-table td { padding: 6px 4px; text-align: right; white-space: normal; overflow-wrap: anywhere; }
-			.ul-stats-table th { color: var(--dsw-alias-label-secondary); font-weight: 500; }
-			.ul-stats-table th:not(:first-child) { width: 6.5em; }
-			.ul-stats-table th:last-child { width: 8em; }
-			.ul-stats-table :is(th, td):first-child { text-align: left; padding-left: 0; }
-			.ul-stats-table :is(th, td):last-child { padding-right: 0; }
-			.ul-stats-table td:last-child { font-weight: 600; }
-			.ul-stats-name { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
-			.ul-stats-name small, .ul-stats-label { font-size: 11px; font-weight: 400; color: var(--dsw-alias-label-secondary); }
-			.ul-stats-label { display: none; }
-			@container (max-width: 529px) {
-				.ul-stats-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			.ul-overview {
+				--ul-ink:var(--dsw-alias-label-primary); --ul-muted:var(--dsw-alias-label-secondary);
+				--ul-line:var(--dsw-alias-border-l1); --ul-soft:color-mix(in srgb,var(--ul-ink) 4%,transparent);
+				--ul-track:color-mix(in srgb,var(--ul-ink) 7%,transparent);
+				--ul-accent:var(--dsw-alias-brand-primary);
+				container-type:inline-size; min-width:0; width:100%; color:var(--ul-ink); font-size:13px;
+				line-height:1.45; overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
+				display:flex; flex-direction:column; gap:21px; padding-block:3px 10px;
 			}
-			@container (max-width: 489px) {
-				.ul-stats-table, .ul-stats-table tbody { display: block; }
-				.ul-stats-table thead { display: none; }
-				.ul-stats-table tr { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; padding: 8px 0; }
-				.ul-stats-table td { padding: 0; text-align: left; }
-				.ul-stats-table td:first-child { grid-column: 1 / -1; font-weight: 500; }
-				.ul-stats-label { display: block; }
+			@supports (color: oklch(from currentColor l c h)) {
+				.ul-overview { --ul-accent:oklch(from var(--dsw-alias-brand-primary) clamp(.565,l,.78) .176 275); }
 			}
-			@container (max-width: 329px) {
-				.ul-stats-table tr { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+			.ul-overview :is(.uv-head,.uv-summary,.uv-controls,.uv-metrics,.uv-pick,.uv-more,.uv-name,.uv-details,.uv-tip div,.uv-total,.uv-retry) { display:flex; align-items:center; }
+			.ul-overview :is(.uv-head,.uv-summary,.uv-tip div,.uv-details,.uv-retry) { justify-content:space-between; }
+			.ul-overview :is(.uv-head,.uv-controls,.uv-pick,.uv-more,.uv-name,.uv-retry) { gap:8px; }
+			.ul-overview :is(.uv-head,.uv-details,.uv-summary) { flex-wrap:wrap; }
+			.ul-overview :is(.uv-btn,.uv-pick select) { border:0; background:none; cursor:pointer; font:inherit; color:inherit; padding:0; }
+			.ul-overview :is(.uv-btn,.uv-pick select,.uv-plot):focus-visible { outline:2px solid var(--ul-accent); outline-offset:2px; }
+			.ul-overview .uv-icon { flex:none; width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.65; stroke-linecap:round; stroke-linejoin:round; }
+			.ul-overview .uv-heading { font-size:19px; font-weight:650; letter-spacing:-.4px; }
+			.ul-overview .uv-pick { position:relative; white-space:nowrap; font-weight:500; font-size:13px; }
+			.ul-overview .uv-range { border:1px solid var(--dsw-alias-border-l2); border-radius:9px; padding:6px 10px; }
+			.ul-overview .uv-pick select { position:absolute; inset:0; width:100%; height:100%; opacity:0; }
+			.ul-overview .uv-pick:focus-within { outline:2px solid var(--ul-accent); outline-offset:2px; border-radius:8px; }
+			.ul-overview .uv-pick .uv-chevron, .ul-overview .uv-more .uv-chevron { width:13px; height:13px; stroke-width:2; color:var(--ul-muted); }
+			.ul-overview button.uv-refresh { display:grid; place-items:center; width:30px; height:30px; border-radius:8px; color:var(--ul-muted); }
+			.ul-overview .uv-refresh:disabled { opacity:.6; cursor:wait; }
+			.ul-overview :is(.uv-btn,.uv-range):hover { background:var(--ul-soft); color:var(--ul-ink); }
+			.ul-overview .uv-summary { align-items:flex-end; gap:14px; padding-top:5px; }
+			.ul-overview .uv-total { gap:9px; align-items:baseline; color:var(--ul-muted); font-size:15px; white-space:nowrap; }
+			.ul-overview .uv-total strong { font-size:clamp(38px,7.4cqi,46px); font-weight:620; letter-spacing:-2px; color:var(--ul-ink); line-height:1.06; font-variant-numeric:normal; }
+			.ul-overview .uv-metrics { gap:clamp(17px,5cqi,40px); align-items:flex-end; padding-bottom:2px; }
+			.ul-overview .uv-metrics div { display:grid; gap:4px; color:var(--ul-muted); text-align:right; font-size:12px; white-space:nowrap; }
+			.ul-overview .uv-metrics b { color:var(--ul-ink); font-weight:550; font-size:17px; line-height:1.2; letter-spacing:-.3px; }
+			.ul-overview .uv-metrics div:last-child b { font-weight:640; font-size:19px; line-height:1.07; }
+			.ul-overview .uv-plot { position:relative; touch-action:pan-y; cursor:crosshair; border-radius:6px; }
+			.ul-overview .uv-plot svg { width:100%; height:140px; display:block; overflow:visible; }
+			.ul-overview .uv-plot text { font-size:11px; fill:var(--ul-muted); }
+			.ul-overview .uv-tip { position:absolute; z-index:2; top:1px; pointer-events:none; padding:11px 13px; width:min(184px,92%); box-sizing:border-box; font-size:12px;
+				border-radius:12px; background:var(--dsw-alias-bg-overlay); border:1px solid var(--ul-line); box-shadow:0 6px 25px var(--ul-track); color:var(--ul-muted); }
+			.ul-overview .uv-tip time { display:block; font-size:11px; margin-bottom:6px; }
+			.ul-overview .uv-tip div { gap:4px; margin-top:3px; }
+			.ul-overview .uv-tip b { color:var(--ul-ink); font-weight:560; }
+			.ul-overview .uv-grid { display:grid; grid-template-columns:minmax(110px,1.05fr) minmax(38px,1.5fr) 75px 80px; gap:clamp(10px,3cqi,20px); align-items:center; text-align:right; }
+			.ul-overview .uv-columns { color:var(--ul-muted); font-size:12px; margin-bottom:7px; min-height:26px; }
+			.ul-overview .uv-group { grid-column:1/3; display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; }
+			.ul-overview .uv-columns .uv-pick { color:var(--ul-ink); justify-self:start; font-size:15px; font-weight:620; gap:5px; }
+			.ul-overview .uv-project { width:100%; border-radius:8px; min-height:38px; font-size:13px; }
+			.ul-overview .uv-name { min-width:0; text-align:left; font-weight:470; }
+			.ul-overview .uv-name > span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+			.ul-overview .uv-name .uv-icon { width:17px; height:17px; color:color-mix(in srgb,var(--ul-muted) 74%,var(--ul-accent)); fill:var(--ul-soft); }
+			.ul-overview .uv-bar { height:6px; border-radius:4px; background:var(--ul-track); overflow:hidden; }
+			.ul-overview .uv-bar i { display:block; height:100%; border-radius:inherit; background:var(--ul-accent); opacity:.63; }
+			.ul-overview .uv-project:is(:hover,[aria-expanded=true]) i { opacity:1; }
+			.ul-overview .uv-project b { font-weight:550; }
+			.ul-overview .uv-project[aria-expanded=true] { background:var(--ul-soft); border-radius:8px 8px 0 0; }
+			.ul-overview .uv-details { background:var(--ul-soft); border-radius:0 0 8px 8px; color:var(--ul-muted); font-size:12px; margin-bottom:3px; padding:5px 12px 12px 25px; gap:8px; }
+			.ul-overview .uv-details b { font-weight:550; color:var(--ul-ink); }
+			.ul-overview .uv-project .uv-name .uv-chevron { width:12px; height:12px; fill:none; stroke-width:2; transform:rotate(-90deg); color:var(--ul-muted); }
+			.ul-overview .uv-project[aria-expanded=true] .uv-chevron { transform:none; }
+			.ul-overview .uv-more { gap:3px; padding:4px 5px; font-size:12px; border-radius:8px; color:var(--ul-muted); }
+			.ul-overview .uv-more[aria-expanded=true] .uv-icon { transform:rotate(180deg); }
+			.ul-overview .uv-note { color:var(--ul-muted); font-size:12px; }
+			.ul-overview .uv-retry button { padding:4px 8px; border-radius:6px; flex:none; }
+			.ul-overview .uv-loading { display:grid; gap:10px; min-height:160px; place-content:center; color:var(--ul-muted); }
+			.ul-overview progress { height:5px; max-width:100%; accent-color:var(--ul-accent); }
+			@container (max-width:540px) {
+				.ul-overview .uv-metrics { gap:18px; }
+				.ul-overview .uv-metrics b { font-size:15px; }
+				.ul-overview .uv-metrics div:last-child b { font-size:17px; }
+				.ul-overview .uv-grid { grid-template-columns:minmax(100px,1.25fr) minmax(32px,1fr) 65px 68px; gap:10px; }
 			}
-			@container (max-width: 249px) {
-				.ul-stats-cards { grid-template-columns: minmax(0, 1fr); }
+			@container (max-width:480px) {
+				.ul-overview .uv-summary { padding:0; }
+				.ul-overview .uv-metrics { width:100%; justify-content:space-between; gap:8px; flex-wrap:wrap; padding:0; }
+				.ul-overview .uv-metrics div { text-align:left; }
+				.ul-overview .uv-heading { font-size:17px; }
+				.ul-overview .uv-range { font-size:12px; padding:6px 8px; gap:6px; }
+				.ul-overview .uv-range .uv-icon:first-child { display:none; }
+				.ul-overview .uv-tip { top:-67px; }
+				.ul-overview .uv-details { padding:4px 10px 10px; }
+				.ul-overview .uv-columns { font-size:11px; }
+			}
+			@container (max-width:360px) {
+				.ul-overview .uv-grid { grid-template-columns:minmax(0,1fr) 60px 63px; gap:6px; }
+				.ul-overview .uv-group { grid-column:auto; gap:2px 5px; }
+				.ul-overview .uv-columns .uv-pick { font-size:14px; }
+				.ul-overview .uv-bar { display:none; }
+				.ul-overview .uv-project { font-size:12px; }
 			}
 		`;
 
@@ -361,57 +336,173 @@ window.__ModuleLoader__.load({
 		`;
 
 		// ── 组件 ─────────────────────────────────────────────────────────────
-		function usageDetails({ input = 0, cacheRead = 0, cacheWrite = 0, output = 0, reasoning = 0 }) {
+		function usageDetails({ input = 0, cacheRead = 0, cacheWrite = 0, output = 0, reasoning = 0 }, t = zh) {
+			if (t === en) return `Uncached ${formatInt(input)} · Cache read ${formatInt(cacheRead)} · Cache write ${formatInt(cacheWrite)} · Output ${formatInt(output)}` + (reasoning > 0 ? ` (incl. reasoning ${formatInt(reasoning)})` : "");
 			return `未缓存输入 ${formatInt(input)} · 缓存读 ${formatInt(cacheRead)} · 缓存写 ${formatInt(cacheWrite)} · 输出 ${formatInt(output)}`
 				+ (reasoning > 0 ? `（含推理 ${formatInt(reasoning)}）` : "");
 		}
 
-		function SummaryCard(label, value, title) {
-			return e("div", { key: label, style: css.card, title },
-				e("div", { style: css.cardLabel }, label),
-				e("div", { style: css.cardValue }, value));
+		function compact(value) {
+			const [unit, suffix] = value >= 1e9 ? [1e9, "B"] : value >= 1e6 ? [1e6, "M"] : value >= 1e3 ? [1e3, "K"] : [1, ""];
+			const n = value / unit;
+			return Number(n.toFixed(n >= 10 ? 1 : 2)) + suffix;
 		}
-
-		function SummaryCards({ totals }) {
-			const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0 } = totals;
+		function hitRate({ cacheRead = 0, input = 0 }) {
+			return cacheRead + input ? `${(cacheRead / (cacheRead + input) * 100).toFixed(1)}%` : "—";
+		}
+		function usageIcon(name) {
+			const paths = {
+				chevron: "m6 9 6 6 6-6", clock: "M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0M12 7v5l3.5 2",
+				refresh: "M20 10a8 8 0 0 0-13.5-3L4 10m0-5v5h5m-5 4a8 8 0 0 0 13.5 3l2.5-3m0 5v-5h-5",
+				folder: "M2.5 6q0-2 2-2h5l3 3h7q2 0 2 2v9q0 2-2 2h-15q-2 0-2-2ZM3 9h18",
+				model: "m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5m-9 5v10",
+			};
+			return e("svg", { className: `uv-icon uv-${name}`, viewBox: "0 0 24 24", "aria-hidden": true }, e("path", { d: paths[name] }));
+		}
+		function picker(options, value, onChange, label, t, range = false) {
+			const [, cn, english] = options.find(([key]) => key === value);
+			return e("label", { className: `uv-pick${range ? " uv-range" : ""}` }, range && usageIcon("clock"),
+				t(cn, english), usageIcon("chevron"),
+				e("select", { value, "aria-label": label, onChange: event => onChange(event.target.value) },
+					options.map(([key, zhName, enName]) => e("option", { value: key, key }, t(zhName, enName)))));
+		}
+		function Summary({ totals, t = zh }) {
+			const { input = 0, output = 0, cacheRead = 0, cacheWrite = 0, calls = 0 } = totals;
 			const grand = input + output + cacheRead + cacheWrite;
-			const hit = rate(cacheRead, input);
-			return e("div", { className: "ul-stats-cards" },
-				SummaryCard("合计（含缓存）", formatCompact(grand), `合计 ${formatInt(grand)}\n${usageDetails(totals)}`),
-				SummaryCard("未缓存输入", formatCompact(input), formatInt(input)),
-				SummaryCard("输出", formatCompact(output), formatInt(output)),
-				SummaryCard("缓存命中率", hit === null ? "—" : `${(hit * 100).toFixed(1)}%`, `缓存读 ${formatInt(cacheRead)} · 缓存写 ${formatInt(cacheWrite)}`));
+			const metric = (label, value, title) => e("div", { title }, e("span", null, label), e("b", null, value));
+			return e("div", { className: "uv-summary" },
+				e("div", { className: "uv-total", title: `${formatInt(grand)} Tokens · ${formatInt(calls)} ${t("次调用", "calls")}\n${usageDetails(totals, t)}` },
+					e("strong", null, compact(grand)), "Tokens"),
+				e("div", { className: "uv-metrics" }, metric(t("未缓存输入", "Uncached"), compact(input), formatInt(input)),
+					metric(t("输出", "Output"), compact(output), formatInt(output)),
+					metric(t("缓存命中率", "Cache hit rate"), hitRate(totals), `${t("缓存读", "Cache read")} ${formatInt(cacheRead)} · ${t("缓存写", "Cache write")} ${formatInt(cacheWrite)}`)));
 		}
 
-		function UsageTable({ rows, byModel }) {
-			if (!rows.length) return byModel ? e("div", { style: css.muted }, "所选时间范围内没有模型调用记录。") : null;
-			const headers = [byModel ? "模型" : "工作区", byModel ? "调用" : "会话", "未缓存输入", "输出", "合计（含缓存）"];
-			const metric = (index, value, title) => e("td", { title }, e("span", { className: "ul-stats-label" }, headers[index]), value);
-			return e("table", { className: "ul-stats-table", "aria-label": `按${headers[0]}统计用量` },
-				e("thead", null, e("tr", null, headers.map((label) => e("th", { key: label, scope: "col" }, label)))),
-				e("tbody", null, rows.slice(0, 40).map((row, i) => {
-					const count = byModel ? row.calls : row.sessions;
-					const name = byModel ? row.model : row.label;
-					return e("tr", { key: `${name}\u0000${i}` },
-						e("td", { title: byModel ? `${row.provider} / ${name}` : row.cwd },
-							e("div", { className: "ul-stats-name" }, e("span", null, name), byModel ? e("small", null, row.provider) : null)),
-						metric(1, count >= 1e6 ? formatCompact(count) : formatInt(count), formatInt(count)),
-						metric(2, formatCompact(row.input), formatInt(row.input)),
-						metric(3, formatCompact(row.output), formatInt(row.output)),
-						metric(4, formatCompact(row.total), `合计 ${formatInt(row.total)}\n${usageDetails(row)}`));
-				})));
+		// Keep peaks at the sampled values. In particular, a zero-usage interval must never dip below the axis.
+		function trendCurve(points) {
+			const slopes = points.slice(1).map((p, i) => p.y - points[i].y);
+			const tangent = i => {
+				if (!i) return slopes[0];
+				if (i === slopes.length) return slopes[i - 1];
+				const a = slopes[i - 1], b = slopes[i];
+				return a * b > 0 ? 2 * a * b / (a + b) : 0;
+			};
+			return points.reduce((path, p, i) => {
+				if (!i) return `M${p.x},${p.y}`;
+				const prev = points[i - 1], dx = (p.x - prev.x) / 3;
+				return path + `C${prev.x + dx},${prev.y + tangent(i - 1) / 3} ${p.x - dx},${p.y - tangent(i) / 3} ${p.x},${p.y}`;
+			}, "");
+		}
+		const hhmm = ms => {
+			const d = new Date(ms);
+			return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+		};
+		const monthDay = ms => `${new Date(ms).getMonth() + 1}/${new Date(ms).getDate()}`;
+		function periodLabel(bucket, daily) {
+			if (daily && bucket.date) return bucket.date;
+			const endDay = dayKey(bucket.from) === dayKey(bucket.to) ? "" : `${monthDay(bucket.to)} `;
+			return `${monthDay(bucket.from)} ${hhmm(bucket.from)} – ${endDay}${hhmm(bucket.to)}`;
+		}
+		function UsageTrend({ view, t }) {
+			const { range, days, stepMs, from, to } = view;
+			const [width, setWidth] = React.useState(550);
+			const [selected, select] = React.useState(null);
+			const plot = React.useRef(null);
+			const gradient = React.useId();
+			React.useEffect(() => {
+				const node = plot.current;
+				if (!node) return;
+				const measure = () => setWidth(Math.max(120, node.clientWidth));
+				measure();
+				const observer = new ResizeObserver(measure);
+				observer.observe(node);
+				return () => observer.disconnect();
+			}, []);
+			const n = days.length, daily = range === "all" || range === "today";
+			const small = width < 400, end = width - 44, base = 114;
+			const max = Math.max(1, ...days.map(d => d.total));
+			const scale = 10 ** Math.floor(Math.log10(max)) / 2;
+			const ceiling = Math.ceil(max * 1.06 / scale) * scale;
+			const x = i => 1 + (end - 1) * (n === 1 ? .5 : i / (n - 1));
+			const points = days.map((d, i) => ({ x: x(i), y: base - 104 * d.total / ceiling }));
+			const path = trendCurve(points), last = points[n - 1];
+			const index = Math.min(n - 1, selected ?? n - 1), point = points[index], sample = days[index];
+			const step = stepMs / 60000;
+			const duration = daily ? t("每天", "Daily") : step < 60 ? t(`每 ${step} 分钟`, `Per ${step} min`) : t(`每 ${step / 60} 小时`, `Per ${step / 60} h`);
+			const marks = Math.min(n - 1, small ? 3 : 4);
+			const labels = Array.from({ length: marks + 1 }, (_, i) => {
+				const frac = marks ? i / marks : .5;
+				const ms = from + frac * (to - from);
+				const text = daily ? monthDay(days[Math.round(frac * (n - 1))].from)
+					: i === marks ? t("现在", "Now") : step >= 240 ? monthDay(ms)
+					: (range === "24h" && !i && !small ? t("昨天 ", "Yesterday ") : "") + hhmm(ms);
+				return e("text", { key: i, x: x(frac * (n - 1)), y: 138, textAnchor: !marks ? "middle" : !i ? "start" : i === marks ? "end" : "middle" }, text);
+			});
+			const pointer = event => {
+				const position = event.clientX - event.currentTarget.getBoundingClientRect().left;
+				select(Math.max(0, Math.min(n - 1, Math.round((position - 1) / (end - 1) * (n - 1)))));
+			};
+			const keyDown = event => {
+				if (event.key === "Escape" && selected !== null) { event.stopPropagation(); select(null); return; }
+				const next = { Home: 0, End: n - 1, ArrowLeft: index - 1, ArrowRight: index + 1, ArrowDown: index - 1, ArrowUp: index + 1 }[event.key];
+				if (typeof next === "number") { event.preventDefault(); select(Math.max(0, Math.min(n - 1, next))); }
+			};
+			const dot = (p, r) => e("circle", { cx: p.x, cy: p.y, r, fill: "var(--ul-accent)", stroke: "var(--dsw-alias-bg-layer-1)", strokeWidth: 2 });
+			const tipRow = (label, value) => e("div", null, label, e("b", null, value));
+			return e("div", { className: "uv-plot", ref: plot, tabIndex: 0, role: "slider", "aria-label": t("分时用量，方向键查看", "Usage by time, use arrow keys"),
+				"aria-valuemin": 1, "aria-valuemax": n, "aria-valuenow": index + 1,
+				"aria-valuetext": `${periodLabel(sample, daily)} · ${compact(sample.total)} Tokens · ${t("缓存命中率", "Cache hit rate")} ${hitRate(sample)}`,
+				onPointerMove: pointer, onPointerDown: pointer, onPointerLeave: event => { if (event.pointerType !== "touch") select(null); },
+				onPointerCancel: () => select(null), onBlur: () => select(null), onKeyDown: keyDown },
+				e("svg", { viewBox: `0 0 ${width} 140`, "aria-hidden": true },
+					e("defs", null, e("linearGradient", { id: gradient, x1: 0, x2: 0, y1: 0, y2: 1 },
+						e("stop", { offset: "0%", stopColor: "var(--ul-accent)", stopOpacity: .25 }),
+						e("stop", { offset: "100%", stopColor: "var(--ul-accent)", stopOpacity: .015 }))),
+					e("text", { x: 1, y: 12 }, duration),
+					[0, .5, 1].map(f => e("g", { key: f },
+						e("line", { x1: f === 1 ? 70 : 1, x2: end + 4, y1: base - 104 * f, y2: base - 104 * f, stroke: "var(--ul-line)", strokeDasharray: "3 4" }),
+						e("text", { x: width, y: base - 104 * f + 3, textAnchor: "end" }, compact(ceiling * f)))),
+					n > 1 && e("path", { d: `${path}L${end},${base}L1,${base}Z`, fill: `url(#${gradient})` }),
+					e("path", { d: path, fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinejoin: "round", strokeLinecap: "round" }),
+					e("circle", { cx: last.x, cy: last.y, r: 7, fill: "var(--ul-accent)", opacity: .13 }), dot(last, 4.4), labels,
+					selected !== null && e("g", null, e("line", { x1: point.x, x2: point.x, y1: 10, y2: base, stroke: "var(--ul-accent)", strokeDasharray: "3 3", opacity: .55 }), dot(point, 5))),
+				selected !== null && e("div", { className: "uv-tip", role: "tooltip", style: { left: Math.max(0, Math.min(width - 184, point.x + (point.x < width / 2 ? 13 : -197))) } },
+					e("time", null, periodLabel(sample, daily)), tipRow("Tokens", compact(sample.total)),
+					tipRow(t("未缓存输入", "Uncached"), compact(sample.input)), tipRow(t("缓存命中率", "Cache hit rate"), hitRate(sample))));
 		}
 
-		function DailyChart({ days }) {
-			const window = days.slice(-30);
-			if (window.length === 0) return null;
-			const max = Math.max(0, ...window.map((d) => d.total));
-			return e("div", { style: css.chart },
-				window.map((d) => e("div", {
-					key: d.date,
-					title: `${d.date} · 合计 ${formatInt(d.total)}\n${usageDetails(d)}`,
-					style: css.bar(max > 0 ? d.total / max : 0, d.total > 0),
-				})));
+		function UsageRanking({ view, t, by, setBy }) {
+			const [all, setAll] = React.useState(false);
+			const [expanded, setExpanded] = React.useState(null);
+			const byModel = by === "model";
+			const rows = (byModel ? view.models : view.workspaces).filter(row => row.total > 0);
+			const categories = [["workspace", "工作区", "Workspaces"], ["model", "模型", "Models"]];
+			const detail = (name, value) => e("span", null, name, " ", e("b", null, value));
+			return e("section", { className: "uv-ranking", "aria-label": t("用量排行", "Usage ranking") },
+				e("div", { className: "uv-columns uv-grid" },
+					e("div", { className: "uv-group" },
+						picker(categories, by, key => { setBy(key); setAll(false); setExpanded(null); }, t("按工作区或模型统计", "Group by workspace or model"), t),
+						rows.length > 4 && e("button", { type: "button", className: "uv-more uv-btn", "aria-expanded": all, onClick: () => setAll(!all) },
+							all ? t("收起", "Show less") : t(`查看全部 ${rows.length} 项`, `Show all ${rows.length}`), usageIcon("chevron"))),
+					e("span", null, t("Token 用量", "Tokens")), e("span", null, t("缓存命中率", "Cache hits"))),
+				!rows.length && e("div", { className: "uv-note" }, t("该时段没有用量记录。", "No recorded usage in this period.")),
+				rows.slice(0, all ? rows.length : 4).map(row => {
+					const label = byModel ? row.model : row.label;
+					const key = byModel ? JSON.stringify([row.provider, row.model]) : row.cwd ?? "";
+					const open = expanded === key;
+					const full = byModel ? `${row.provider} / ${row.model}` : row.cwd || label;
+					return e("div", { key },
+						e("button", { type: "button", className: "uv-project uv-grid uv-btn", "aria-expanded": open, title: `${full}\n${usageDetails(row, t)}`,
+							onClick: () => setExpanded(open ? null : key) },
+							e("span", { className: "uv-name" }, usageIcon(byModel ? "model" : "folder"), e("span", null, label), usageIcon("chevron")),
+							e("span", { className: "uv-bar", "aria-hidden": true }, e("i", { style: { width: `${row.total / rows[0].total * 100}%` } })),
+							e("b", { title: formatInt(row.total) }, compact(row.total)), e("span", null, hitRate(row))),
+						open && e("div", { className: "uv-details" },
+							detail(t("用量占比", "Share"), `${(row.total / view.totals.total * 100).toFixed(1)}%`),
+							detail(t("未缓存输入", "Uncached"), compact(row.input)), detail(t("输出", "Output"), compact(row.output)),
+							byModel ? detail(t("调用", "Calls"), formatInt(row.calls)) : detail(t("会话", "Sessions"), formatInt(row.sessions)),
+							e("span", { style: { flexBasis: "100%" } }, full)));
+				}));
 		}
 
 		// ── 订阅额度（手动查询，展示宿主缓存的快照） ──────────────────────────
@@ -960,6 +1051,194 @@ window.__ModuleLoader__.load({
 					codex ? e("div", { style: { marginTop: 24 } }, line("45%")) : null)));
 		}
 
+		// The pool is a view of quota observations, never permission to switch accounts.
+		const poolLabels = { ready: "有余量", cooling: "5 小时冷却", weekly: "周额度耗尽", unknown: "待确认" };
+		const quotaFreshMs = 10 * 60_000;
+		const quotaLeft = (w) => Number.isFinite(w?.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100
+			? Math.round((100 - w.usedPercent) * 100) / 100 : null;
+
+		function poolStatus(p, now) {
+			const observed = p.lastSuccessAt;
+			const unknown = { status: "unknown" };
+			if (typeof p.accountTag !== "string" || !p.accountTag || (p.account.active !== true && p.account.switchable !== true)
+				|| authIssue(p) || p.unauthorized || p.status !== "ok"
+				|| p.complete !== true || !["plus", "prolite"].includes(p.plan) || !Array.isArray(p.windows)
+				|| !Number.isSafeInteger(observed) || observed <= 0 || observed > now
+				|| !(p.allowed === true && p.limitReached === false || p.allowed === false && p.limitReached === true)) return unknown;
+			const windows = new Map();
+			for (const w of p.windows) {
+				const seconds = w?.windowSeconds;
+				if (![18000, 604800].includes(seconds) || windows.has(seconds) || quotaLeft(w) == null) return unknown;
+				if (w.resetAt == null && w.resetAfterSeconds != null && !Number.isFinite(w.resetAfterSeconds)) return unknown;
+				const reset = w.resetAt ?? (w.resetAfterSeconds == null ? null : observed + Math.ceil(w.resetAfterSeconds * 1000));
+				if (reset != null && (!Number.isSafeInteger(reset) || reset <= observed || reset - observed > seconds * 1000 + 300000)) return unknown;
+				windows.set(seconds, { used: w.usedPercent, reset });
+			}
+			const five = windows.get(18000), week = windows.get(604800);
+			if (!week || (!five && p.plan === "plus")) return unknown;
+			// The active account does not enter reserve cooldown at 80%. A weekly limit outlasts a short one.
+			const ttl = observed + quotaFreshMs;
+			let status, until;
+			if (week.used === 100) { status = "weekly"; until = week.reset ?? ttl; }
+			else if (five?.used >= (p.account.active ? 100 : 80)) { status = "cooling"; until = five.reset ?? ttl; }
+			else if (p.allowed) {
+				// Quotas are bound to the current account tag by the host. A standby
+				// check expiring does not change a balance within its observed windows.
+				status = "ready";
+				until = Math.min(week.reset ?? ttl, five ? five.reset ?? ttl : Infinity);
+			} else return unknown;
+			return until > now ? { status, until } : unknown;
+		}
+
+		function quotaInventory(rows, auto, now) {
+			const roster = auto?.supported && auto.mode === "on" && auto.accountIds.length ? new Set(auto.accountIds) : null;
+			const ids = new Set(), tags = new Set(), items = [];
+			const counts = { ready: 0, cooling: 0, weekly: 0, unknown: 0 };
+			let expires = Infinity;
+			for (const { p, name } of rows) {
+				if (!p.account || !p.id || ids.has(p.id) || (roster && !roster.has(p.id)) || (p.accountTag && tags.has(p.accountTag))
+					|| (!p.accountTag && p.id === "openai-codex:current" && !p.account.active && !p.account.switchable)) continue;
+				ids.add(p.id);
+				if (p.accountTag) tags.add(p.accountTag);
+				const { status, until } = poolStatus(p, now);
+				const windows = (p.status === "ok" || hasCachedQuota(p)) && Array.isArray(p.windows) ? p.windows : null;
+				const left = (seconds) => quotaLeft(windows?.find((w) => w?.windowSeconds === seconds));
+				const at = p.lastSuccessAt ?? p.staleAt;
+				const five = left(18000), week = left(604800);
+				const cached = (five != null || week != null) && (status === "unknown" || at + quotaFreshMs <= now);
+				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached });
+				counts[status]++;
+				expires = Math.min(expires, until ?? Infinity, status !== "unknown" && !cached ? at + quotaFreshMs : Infinity);
+			}
+			return { items, counts, expires, roster: !!roster, keys: Object.keys(counts).filter(k => k !== "unknown" || counts[k]) };
+		}
+
+		const inventoryStyles = `
+.ul-inventory{--uli-green:var(--dsw-alias-state-success-primary);--uli-gold:var(--dsw-alias-state-warn-primary);--uli-off:color-mix(in srgb,var(--ul-muted) 48%,var(--ul-track));--uli-bg:var(--dsw-alias-bg-base);padding:8px 0;border-block:1px solid var(--ul-line);font-variant-numeric:tabular-nums;color:var(--ul-ink)}
+.ul-inventory :where(.uli-row,.uli-close,.uli-filter button){border:0;background:none;cursor:pointer;font:inherit;color:inherit;padding:0;margin:0;box-sizing:border-box}
+.ul-inventory :is(.uli-row,.uli-close,.uli-filter button,summary):focus-visible{outline:2px solid var(--ul-accent);outline-offset:1px}
+.ul-inventory .uli-row{display:grid;align-items:center;width:calc(100% + 18px);margin-inline:-9px;padding:0 9px;grid-template-columns:151px minmax(0,1fr) auto 14px;gap:16px;min-height:40px;text-align:left;font-size:13px;border-radius:9px}
+.ul-inventory :is(.uli-row,.uli-close,.uli-filter button):hover{background:var(--ul-soft)}
+.ul-inventory :is(.uli-brand,.uli-stats,.uli-stat,.uli-head,.uli-bar,.uli-name,.uli-balance){display:flex;align-items:center;min-width:0}
+.ul-inventory .uli-brand{gap:9px;font-weight:560;font-size:13.5px;white-space:nowrap}
+.ul-inventory .uli-brand small{font-size:11px;font-weight:400;color:var(--ul-muted);margin-left:-3px}
+.ul-inventory .uli-brand svg{flex:none}
+.ul-inventory .uli-arrow{color:var(--ul-muted)}
+.ul-inventory .uli-row:hover .uli-arrow{color:var(--ul-ink);transform:translateX(2px)}
+.ul-inventory .uli-segments{display:flex;gap:clamp(1px,0.4cqi,3px);height:14px;min-width:0;overflow:hidden}
+.ul-inventory .uli-segments i{flex:1;border-radius:2px}
+.ul-inventory .uli-stats{gap:15px;justify-content:flex-end;color:var(--ul-muted);font-size:12px;flex-wrap:wrap;row-gap:4px}
+.ul-inventory .uli-stat{gap:4px;white-space:nowrap}
+.ul-inventory .uli-stat b{font-size:13px;font-weight:570;color:var(--ul-ink)}
+.ul-inventory .uli-dot{display:inline-block;flex:none;width:6px;height:6px;border-radius:50%;margin-right:2px}
+.ul-inventory [data-pool=ready]{background:var(--uli-green)}
+.ul-inventory [data-pool=cooling]{background:var(--uli-gold)}
+.ul-inventory [data-pool=weekly]{background:var(--uli-off)}
+.ul-inventory [data-pool=unknown]{background:var(--ul-track);box-shadow:inset 0 0 0 1px var(--ul-muted)}
+.ul-inventory .uli-vendor .uli-stats{grid-column:2/4;gap:4px 22px}
+.ul-inventory .uli-track{display:block;overflow:hidden;border-radius:4px;background:var(--ul-track);height:5px;min-width:0}
+.ul-inventory .uli-track i{display:block;height:100%;border-radius:inherit;background:var(--uli-green)}
+.ul-inventory .uli-vendor .uli-track{width:56px;height:4px;margin:0 3px}
+.ul-inventory .uli-vendor .uli-track i{background:var(--uli-off)}
+.ul-inventory .uli-dialog{margin:auto;color:var(--ul-ink);background:var(--uli-bg);padding:0;border:1px solid var(--ul-line);border-radius:20px;width:min(540px,calc(100vw - 32px));max-height:calc(100svh - 42px);box-shadow:0 12px 44px color-mix(in srgb,var(--ul-ink) 12%,transparent);overflow:hidden;font-size:13px;line-height:1.5}
+.ul-inventory .uli-dialog:not([open]){display:none}
+.ul-inventory .uli-dialog[open]{display:flex;flex-direction:column}
+.ul-inventory .uli-dialog::backdrop{background:color-mix(in srgb,var(--ul-ink) 20%,transparent);backdrop-filter:blur(3px)}
+.ul-inventory .uli-head{padding:20px 22px 15px;gap:12px;justify-content:space-between;flex:none}
+.ul-inventory .uli-head .uli-brand{font-size:17px;font-weight:620}
+.ul-inventory .uli-close{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;color:var(--ul-muted)}
+.ul-inventory .uli-body,.ul-inventory .uli-list{overflow-y:auto;overscroll-behavior:contain;min-height:0}
+.ul-inventory .uli-filter{display:flex;gap:2px;padding:3px;background:var(--ul-soft);margin:0 22px 14px;border-radius:10px;flex-wrap:wrap}
+.ul-inventory .uli-filter button{flex:1;white-space:nowrap;border-radius:7px;line-height:30px;font-size:12px;color:var(--ul-muted);padding-inline:4px}
+.ul-inventory .uli-filter button[aria-pressed=true]{background:var(--uli-bg);color:var(--ul-ink);font-weight:550;box-shadow:0 1px 4px var(--ul-line)}
+.ul-inventory .uli-list{max-height:min(48vh,410px);padding:0 22px}
+.ul-inventory .uli-item{display:grid;grid-template-columns:minmax(0,1.1fr) repeat(2,minmax(0,1fr));align-items:center;gap:16px;text-align:right;min-height:46px;border-bottom:1px solid var(--ul-line)}
+.ul-inventory .uli-top{margin:0 22px;min-height:33px;font-size:12px;color:var(--ul-muted)}
+.ul-inventory .uli-top span:first-child{text-align:left}
+.ul-inventory .uli-item:last-child{border:none}
+.ul-inventory .uli-name{text-align:left;gap:5px;white-space:nowrap}
+.ul-inventory .uli-name span{overflow:hidden;text-overflow:ellipsis}
+.ul-inventory .uli-name small{font-size:10px;color:var(--ul-accent);background:var(--ul-soft);border-radius:4px;padding:1px 4px}
+.ul-inventory .uli-bar{justify-content:flex-end;gap:8px}
+.ul-inventory .uli-bar b{min-width:36px;font-weight:520}
+.ul-inventory .uli-bar .uli-track{flex:1}
+.ul-inventory .uli-low .uli-track i{background:var(--uli-gold)}
+.ul-inventory :is(.uli-item,.uli-window)[data-cached=true] .uli-track i{background:var(--uli-off)}
+.ul-inventory .uli-item[data-cached=true] :is(.uli-bar,.uli-cache){color:var(--ul-muted)}
+.ul-inventory :is(.uli-caption,.uli-notice){font-size:12px;color:var(--ul-muted);overflow-wrap:anywhere}
+.ul-inventory .uli-caption{padding:14px 22px;border-top:1px solid var(--ul-line)}
+.ul-inventory .uli-notice{padding:4px 0}
+.ul-inventory .uli-dialog .uli-notice{padding:0 22px 10px}
+.ul-inventory .uli-manage{padding:0 22px 14px}
+.ul-inventory .uli-manage>summary{font-size:13px;color:var(--ul-accent);cursor:pointer;padding:7px 0}
+.ul-inventory .uli-manage[open]>summary{margin-bottom:8px}
+.ul-inventory .uli-body:has(.uli-manage[open]) .uli-view{display:none}
+.ul-inventory .uli-window{padding:8px 22px 18px}
+.ul-inventory .uli-balance{justify-content:space-between;gap:6px;flex-wrap:wrap}
+.ul-inventory .uli-window .uli-track{margin:10px 0 6px;height:7px}
+.ul-inventory .uli-window small{color:var(--ul-muted);font-size:12px}
+.ul-inventory .uli-provider{padding:0 22px 18px}
+.ul-inventory .uli-provider .uq-pair,.ul-inventory .uli-dialog:has(.uli-manage[open]) .uli-switch-report{display:none}
+.ul-inventory .ul-preview{display:block!important}
+.ul-inventory .ul-preview .ul-quota{display:flex;align-items:center;justify-content:space-between;min-height:40px;padding:0!important;border:none!important}
+.ul-inventory .ul-preview .ul-quota>div:not(.uq-head,.uq-pair),.ul-inventory .ul-preview .uq-pair>div>div:not(.uq-data){display:none}
+.ul-inventory .ul-preview .uq-pair{margin:0;font-size:11px;gap:8px}
+.ul-inventory .ul-preview .uq-data strong{font-size:12px}
+@container (max-width:650px){.ul-inventory .uli-row:where([data-four=true]){grid-template-columns:auto minmax(0,1fr) auto 14px;gap:9px}.ul-inventory .uli-row:where([data-four=true]) .uli-stats{gap:4px 9px;font-size:11px}.ul-inventory .uli-row:where([data-four=true]) .uli-stat{gap:3px}.ul-inventory .uli-row:where([data-four=true]) b{font-size:12px}.ul-inventory .uli-row:where([data-four=true]) .uli-segments{gap:1.5px}.ul-inventory .uli-vendor .uli-track{width:38px}.ul-inventory .uli-vendor .uli-stats{gap:4px 10px}}
+@container (max-width:570px){.ul-inventory .uli-row{grid-template-columns:auto minmax(0,1fr) auto 14px;gap:10px}.ul-inventory .uli-row .uli-stats{gap:4px 9px}.ul-inventory .uli-brand small{font-size:10px}.ul-inventory .uli-segments{gap:1.5px;height:11px}}
+@container (max-width:530px){.ul-inventory .uli-row{grid-template-columns:1fr auto 12px}.ul-inventory .uli-segments,.ul-inventory .uli-vendor .uli-track{display:none}.ul-inventory .uli-vendor .uli-stats{grid-column:auto}}
+@container (max-width:475px){.ul-inventory .uli-row .uli-brand{font-size:13px;gap:7px}.ul-inventory .uli-row .uli-brand svg{width:16px;height:16px}.ul-inventory .uli-stat b{font-size:12px}}
+@container (max-width:470px){.ul-inventory .uli-row:where([data-four=true]){grid-template-columns:minmax(0,1fr) 14px;gap:0 8px;padding-block:7px}.ul-inventory .uli-row:where([data-four=true]) .uli-stats{grid-area:2/1;justify-content:flex-start;margin:5px 0 0 23px}.ul-inventory .uli-row:where([data-four=true]) .uli-arrow{grid-area:1/2/3/3}}
+@container (max-width:420px){.ul-inventory .uli-row{grid-template-columns:minmax(0,1fr) 14px;gap:0 8px;padding-block:7px}.ul-inventory .uli-row .uli-stats{grid-area:2/1;justify-content:flex-start;margin:5px 0 0 23px;gap:4px 15px}.ul-inventory .uli-arrow{grid-area:1/2/3/3}.ul-inventory .uli-stat{font-size:11px;gap:3px}}
+@container (max-width:320px){.ul-inventory .uli-row .uli-stats{margin-left:0;gap:4px 8px}}
+@media(max-width:480px){.ul-inventory .uli-item{gap:10px;font-size:12px;min-height:40px;grid-template-columns:minmax(0,1fr) auto auto}.ul-inventory .uli-top{font-size:11px}.ul-inventory .uli-bar .uli-track{display:none}.ul-inventory .uli-bar{min-width:62px}.ul-inventory .uli-filter button{font-size:11px}.ul-inventory :is(.uli-list,.uli-head,.uli-caption,.uli-manage,.uli-provider,.uli-window){padding-inline:16px}.ul-inventory :is(.uli-top,.uli-filter){margin-inline:16px}}
+`;
+
+		function inventoryIcon(icon, size = 19) {
+			const d = {
+				pool: "m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5",
+				glm: "M4 4.5h16v4L4 15.7v3.8h16M4 8.4h8.4M11.6 15.6H20",
+				other: "M3 19V5l9 9 9-9v14", right: "m9 5 7 7-7 7", close: "m5 5 14 14M5 19 19 5",
+			}[icon];
+			return e("svg", { className: icon === "right" ? "uli-arrow" : undefined, width: size, height: size, viewBox: "0 0 24 24",
+				stroke: "currentColor", fill: "none", strokeWidth: 1.7, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, e("path", { d }));
+		}
+
+		const leftText = (left) => left == null ? "—" : `${left}%`;
+		const leftBar = (left) => e("span", { className: "uli-track", "aria-hidden": true }, e("i", { style: { width: `${left ?? 0}%` } }));
+		const poolDot = (key) => e("i", { className: "uli-dot", "data-pool": key, "aria-hidden": true });
+
+		function poolDetails(pool, filter, select) {
+			const { counts, items, keys } = pool;
+			const active = keys.includes(filter) ? filter : "all";
+			const visible = items.filter(item => active === "all" || item.status === active);
+			const balance = (left) => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
+				leftBar(left), e("b", null, leftText(left)));
+			return e("div", { className: "uli-view" },
+				e("div", { className: "uli-filter", role: "group", "aria-label": "按账号状态筛选" },
+					["all", ...keys].map(k => e("button", { key: k, type: "button", "aria-pressed": active === k, onClick: () => select(k) },
+						k === "all" ? `全部 ${items.length}` : `${poolLabels[k]} ${counts[k]}`))),
+				e("div", { className: "uli-item uli-top" }, e("span", null, "账号"), e("span", null, "5 小时剩余"), e("span", null, "7 天剩余")),
+				e("div", { key: active, className: "uli-list", role: "list", "aria-label": "账号剩余额度" },
+					visible.length ? visible.map(item => e("div", { key: item.id, className: "uli-item", role: "listitem", "data-cached": item.cached,
+						title: `${item.name} · ${poolLabels[item.status]} · 额度缓存：${cacheTime(item.at)}`,
+						"aria-label": `${item.name}${item.active ? "，当前" : ""}，${poolLabels[item.status]}${item.cached ? "，缓存" : ""}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
+						e("span", { className: "uli-name" }, poolDot(item.status), e("span", null, item.name),
+							item.active ? e("small", null, "当前") : null, item.cached ? e("small", { className: "uli-cache" }, "缓存") : null),
+						balance(item.five), balance(item.week))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
+				e("div", { className: "uli-caption" }, pool.roster ? "仅统计参与名单。" : "统计全部账号。",
+					"有余量按最近一次成功查询计算，不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
+					counts.unknown ? "待确认的账号可在管理中刷新额度。" : null));
+		}
+
+		function vendorWindows(p) {
+			if (p.status !== "ok" && !hasCachedQuota(p)) return [];
+			return (p.windows ?? []).map(w => ({
+				label: ({ "5 小时窗口": "5 小时", "周窗口（7 天）": "7 天", "周窗口": "7 天" })[w.label] ?? w.label,
+				left: quotaLeft(w), detail: w.detail, reset: humanizeReset(w.resetAfterSeconds, w.resetAt) ?? (w.resetAt != null ? "已到重置时间，请刷新额度" : null),
+			}));
+		}
+
 		function QuotaSection(props) {
 			const cache = props?.cache;
 			const [state, setState] = React.useState({ data: null, busy: false, renewing: false, error: null, switching: null, notice: null });
@@ -1285,14 +1564,7 @@ window.__ModuleLoader__.load({
 					clear();
 				};
 			}, [pollAutoSwitch]);
-			// Expire the badge locally even if a slow refresh or a failed snapshot GET blocks status updates.
 			const now = Date.now();
-			const standbyUntil = auto?.mode === "on" && auto.standby?.validUntil > now ? auto.standby.validUntil : null;
-			React.useEffect(() => {
-				if (!Number.isFinite(standbyUntil)) return;
-				const timer = setTimeout(() => setState((prev) => ({ ...prev })), Math.max(0, standbyUntil - Date.now()));
-				return () => clearTimeout(timer);
-			}, [standbyUntil]);
 			const writing = state.busy || state.switching !== null || state.autoOperation != null;
 			const disabled = writing || Object.keys(state.querying ?? {}).length > 0;
 			const canSwitch = state.data?.canSwitch !== false;
@@ -1316,80 +1588,178 @@ window.__ModuleLoader__.load({
 			const codexCards = (state.data?.providers ?? []).filter((p) => p.providerId === "openai-codex");
 			const rows = reserveRows(codexCards, auto, now);
 			const pending = state.querying?.["openai-codex"];
-			return e("div", null,
-				e("style", null, quotaStyles),
-				e("div", { style: css.sectionTitle }, "订阅额度"),
-				!state.data && !state.error ? e(QuotaPreview, { preview: cache?.preview }) : null,
-				state.renewing ? e("div", { role: "status", style: css.muted }, "正在续期当前账号…") : null,
-				state.notice === null ? null : e("div", { role: "status", style: css.muted }, state.notice),
-				state.error === null || codexCards.some((p) => p.id === state.switchErrorTarget) ? null : e("div", { role: "alert", style: css.error },
-					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error),
-				e("div", { style: css.quotaGrid },
-					auto || codexCards.length ? e("div", { className: "ul-quota", style: css.providerCard },
-						state.data?.networkUnavailable === true ? e("div", { className: "uq-network", role: "status" }, "网络暂不可用，额度显示上次成功记录。") : null,
+			const pool = quotaInventory(rows, auto, now);
+			const vendors = (state.data?.providers ?? []).filter(p => p.providerId !== "openai-codex");
+			const vendorExpires = (p) => p.status === "ok" && Number.isFinite(p.lastSuccessAt)
+				? Math.min(p.lastSuccessAt + quotaFreshMs, ...(p.windows ?? []).map(w => w.resetAt ?? Infinity)) : Infinity;
+			// Expire inventory and standby badges locally even if the next GET is slow or fails.
+			const standbyUntil = auto?.mode === "on" && auto.standby?.validUntil > now ? auto.standby.validUntil : Infinity;
+			const expires = Math.min(pool.expires, Number.isFinite(standbyUntil) ? standbyUntil : Infinity,
+				...vendors.map(vendorExpires).filter(at => at > now));
+			React.useEffect(() => {
+				if (!Number.isFinite(expires)) return;
+				const timer = setTimeout(() => setState(prev => ({ ...prev })), Math.max(0, expires - Date.now()));
+				return () => clearTimeout(timer);
+			}, [expires]);
+			const showPool = !!(auto || codexCards.length);
+			const sheet = (state.sheet === "pool" ? showPool : vendors.some(p => p.id === state.sheet)) ? state.sheet : null;
+			const targeted = codexCards.some(p => p.id === state.switchErrorTarget);
+			const feedback = (state.renewing || state.notice || state.error || state.data?.networkUnavailable) ? e("div", { className: "uli-notice" },
+				state.data?.networkUnavailable ? e("div", { className: "uq-network", role: "status" }, "网络暂不可用，额度显示上次成功记录。") : null,
+				state.renewing ? e("div", { role: "status" }, "正在续期当前账号…") : null,
+				state.notice ? e("div", { role: "status" }, state.notice) : null,
+				state.error ? e("div", { role: targeted ? "status" : "alert", className: targeted ? "uli-switch-report" : undefined, style: css.error },
+					state.switchErrorTarget ? `切换到 ${state.switchErrorTargetName}：${state.error}` : state.error) : null) : null;
+
+			// Native dialogs keep focus inside the sheet and restore it to the opener when closed.
+			// Keep the existing control trees mounted: closing a sheet must not cancel or repeat a write.
+			function inventoryRow(id, title, icon, summary, content) {
+				const codex = id === "pool";
+				return e("div", { key: id },
+					e("button", { type: "button", className: codex ? "uli-row" : "uli-row uli-vendor", "aria-haspopup": "dialog",
+						"data-four": codex && pool.keys.length === 4,
+						disabled: writing && sheet !== id, onClick: (event) => {
+							if (writing) return;
+							const dialog = event.currentTarget.nextElementSibling;
+							if (dialog.open) return;
+							// Safari doesn't always focus pointer-activated buttons before showModal().
+							event.currentTarget.focus({ preventScroll: true });
+							setState(prev => ({ ...prev, sheet: id, poolFilter: "all" }));
+							dialog.showModal();
+						} },
+						e("span", { className: "uli-brand" }, inventoryIcon(icon), title, codex ? e("small", null, "当前") : null),
+						codex ? e("span", { className: "uli-segments", "aria-hidden": true }, pool.keys.flatMap(k =>
+							Array.from({ length: pool.counts[k] }, (_, i) => e("i", { key: `${k}:${i}`, "data-pool": k })))) : null,
+						e("span", { className: "uli-stats" }, summary), inventoryIcon("right", 14)),
+					e("dialog", { className: "uli-dialog", "aria-label": title,
+						onKeyDown: (event) => {
+							if (event.key !== "Escape") return;
+							event.stopPropagation();
+							event.preventDefault();
+							event.currentTarget.close();
+						},
+						onClick: (event) => {
+							const dialog = event.currentTarget;
+							if (dialog !== event.target) return;
+							const { left, right, top, bottom } = dialog.getBoundingClientRect();
+							if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dialog.close();
+						},
+						onClose: (event) => {
+							const dialog = event.currentTarget;
+							if (dialog.open) return;
+							const manage = dialog.querySelector(".uli-manage");
+							if (manage) manage.open = false;
+							setState(prev => prev.sheet === id ? { ...prev, sheet: null, poolFilter: "all" } : prev);
+						} },
+						e("div", { className: "uli-head" }, e("div", { className: "uli-brand" }, title),
+							e("button", { type: "button", className: "uli-close", "aria-label": "关闭详情",
+								onClick: (event) => event.currentTarget.closest("dialog").close() }, inventoryIcon("close", 18))),
+						sheet === id ? feedback : null,
+						e("div", { className: "uli-body" }, content)));
+			}
+
+			const poolRow = showPool ? inventoryRow("pool", "Codex 账号池", "pool",
+				pool.items.length ? pool.keys.map(k => e("span", { key: k, className: "uli-stat" }, poolDot(k), poolLabels[k], e("b", null, pool.counts[k]))) : "暂无账号",
+				[e("div", { key: "view", className: "uli-view" }, sheet === "pool"
+					? poolDetails(pool, state.poolFilter, k => setState(prev => ({ ...prev, poolFilter: k }))) : null),
+				e("details", { key: "manage", className: "uli-manage" },
+					e("summary", null, auto ? "管理账号、权益与续期、自动换号" : "管理账号、权益与续期"),
+					e("div", { className: "ul-quota", style: css.providerCard },
 						e(CodexAccountGroup, { cards: codexCards, rows, switching: state.switching, switchError: state.error,
 							switchErrorTarget: state.switchErrorTarget, disabled: writing, canSwitch, auto, renderCard,
 							queryAll: () => query("openai-codex", { id: "codex-all", scope: "quota" }),
 							queryDisabled: writing || !!pending, queryingAll: pending?.id === "codex-all" }),
 						auto ? e(AutoSwitchControls, { auto, offline: state.data.networkUnavailable, cards: codexCards, rows, activeId: active?.id, disabled,
 							operation: state.autoOperation, onChange: configureAutoSwitch, checkingId: pending?.scope === "quota" ? pending.id : null,
-							onRecheck: (p) => query("openai-codex", { id: p.id, accountTag: p.accountTag, scope: "quota" }) }) : null) : null,
-					(state.data?.providers ?? []).filter((p) => p.providerId !== "openai-codex").map((p) => renderCard(p))));
+							onRecheck: (p) => query("openai-codex", { id: p.id, accountTag: p.accountTag, scope: "quota" }) }) : null))]) : null;
+
+			return e("section", { className: "ul-inventory", "aria-label": "当前订阅状态，不受时间筛选影响" },
+				e("style", null, quotaStyles + inventoryStyles),
+				!state.data && !state.error ? e(QuotaPreview, { preview: cache?.preview }) : null,
+				!sheet ? feedback : null, poolRow,
+				vendors.map(p => {
+					const glm = p.id === "zai-coding-cn";
+					const windows = vendorWindows(p);
+					const cached = p.status === "stale" || vendorExpires(p) <= now;
+					const status = cached ? "缓存" : ({ error: "查询失败", pending: "尚未查询", unconfigured: "未配置" })[p.status];
+					return inventoryRow(p.id, glm ? "GLM Coding Pro" : p.label ?? p.id, glm ? "glm" : "other",
+						windows.length ? [status, ...windows.map(({ label, left }, i) => e("span", { key: i, className: "uli-stat" },
+							`${label}剩余`, leftBar(left), e("b", null, leftText(left))))] : status ?? "暂无数据",
+						e("div", null, cached ? e("div", { className: "uli-notice" }, "缓存额度可能已过期，请刷新后确认。") : null,
+							windows.map(({ label, left, detail, reset }, i) => e("div", { key: i, className: "uli-window", "data-cached": cached },
+							e("div", { className: "uli-balance" }, e("span", null, `${label}剩余`), e("b", null, detail ?? leftText(left))),
+							leftBar(left), reset ? e("small", null, reset) : null)),
+							e("div", { className: "uli-provider" }, renderCard(p))));
+				}));
 		}
 
-		function StatsPage({ cache }) {
-			// Mount both readers on the first commit, even when statistics fail or are still loading.
+		function StatsPage({ cache, t = zh }) {
+			// Keep the quota tree mounted even while switching ranges or recovering from a failed stats request.
 			const quota = React.useMemo(() => e(QuotaSection, { cache }), [cache]);
-			const [state, setState] = React.useState({ status: "loading", data: null, error: null, range: "all" });
-			const load = React.useCallback(async () => {
-				setState((prev) => ({ ...prev, status: prev.data === null ? "loading" : "refreshing", error: null }));
+			const [state, setState] = React.useState({ status: "loading", view: null, error: null, range: "24h", by: "workspace" });
+			const request = React.useRef(null);
+			const range = state.range;
+			const load = React.useCallback(async (manual = false) => {
+				if (request.current && !manual) return;
+				request.current?.abort();
+				const controller = new AbortController();
+				request.current = controller;
+				setState(prev => ({ ...prev, status: prev.view ? "refreshing" : "loading", error: null }));
 				try {
-					const response = await fetch(`${STATS_URL}?t=${Date.now()}`, { headers: { accept: "application/json" } });
+					const response = await fetch(`${STATS_URL}?range=${range}&t=${Date.now()}`, { headers: { accept: "application/json" }, signal: controller.signal });
 					if (!response.ok) throw new Error(`HTTP ${response.status}`);
 					const data = await response.json();
-					if (data?.ok !== true) throw new Error("unexpected payload");
-					setState((prev) => ({ ...prev, status: "ok", data }));
+					const view = data?.view;
+					if (!data?.ok || view?.range !== range || !view.totals || !Array.isArray(view.days) || !Array.isArray(view.workspaces) || !Array.isArray(view.models)) {
+						throw new Error(t("统计服务尚未提供所选时间范围，请刷新后重试。", "The service did not return this range. Reload and try again."));
+					}
+					if (controller.signal.aborted) return;
+					setState(prev => prev.range === range ? { ...prev, status: "ok", view, updated: data.generatedAt, error: null } : prev);
 				} catch (error) {
-					setState((prev) => ({ ...prev, status: prev.data === null ? "error" : "ok", error: String(error?.message ?? error) }));
+					if (!controller.signal.aborted) setState(prev => prev.range === range ? { ...prev, status: "error", error: String(error?.message ?? error) } : prev);
+				} finally {
+					if (request.current === controller) request.current = null;
 				}
-			}, []);
-			React.useEffect(() => { void load(); }, [load]);
+			}, [range, t]);
 			React.useEffect(() => {
-				const timer = setInterval(() => { void load(); }, 60000);
-				return () => clearInterval(timer);
+				void load();
+				return () => { request.current?.abort(); request.current = null; };
 			}, [load]);
-
-			const view = state.data && sliceByRange(state.data, state.range);
-			const t = view?.totals;
-			const updated = state.data && new Date(state.data.generatedAt).toLocaleTimeString("zh-CN", { hour12: false });
-			const loading = state.status === "loading" || state.status === "refreshing";
-			const offline = typeof location !== "undefined" && !/^https?:$/.test(location.protocol);
-
-			return e("div", { style: css.wrap },
+			const { view, updated, status, error } = state;
+			const indexing = view?.indexing === true;
+			React.useEffect(() => {
+				const timer = setInterval(() => { if (typeof document === "undefined" || document.visibilityState !== "hidden") void load(); }, indexing ? 5000 : 60000);
+				return () => clearInterval(timer);
+			}, [load, indexing]);
+			const changeRange = next => {
+				if (next === range) return;
+				request.current?.abort();
+				setState(prev => ({ by: prev.by, range: next, view: null, status: "loading", error: null }));
+			};
+			const loading = status === "loading" || status === "refreshing";
+			const refresh = t("刷新用量", "Refresh usage");
+			const asOf = updated ? t(`更新于 ${hhmm(updated)}`, `Updated at ${hhmm(updated)}`) : "";
+			const pending = indexing && !view.totals.calls;
+			return e("div", { className: "ul-overview" },
 				e("style", null, statsStyles),
-				e("div", { style: css.headRow },
-					e("div", { style: { flex: 1 } },
-						e("div", { style: css.title }, "Token 用量总览"),
-						state.error ? e("div", { style: css.error, role: "alert" }, offline ? "请在浏览器版 Web GUI 打开本页。" : `读取用量数据失败：${state.error}`)
-							: e("div", { style: css.muted }, !view ? "正在读取用量数据…" :
-								`共 ${formatInt(state.data.sessions)} 个会话，其中 ${formatInt(state.data.sessionsWithUsage)} 个有模型调用；`
-								+ `累计 ${formatInt(t.calls ?? 0)} 次计费调用 · 更新于 ${updated}`)),
-					e("button", { style: css.button, disabled: loading, onClick: () => { void load(); } },
-						state.error ? "重试" : state.status === "refreshing" ? "刷新中…" : "刷新")),
+				e("div", { className: "uv-head" }, e("div", { className: "uv-heading", role: "heading", "aria-level": 2 }, t("用量统计", "Usage")),
+					e("div", { className: "uv-controls" },
+						e("button", { type: "button", className: "uv-btn uv-refresh", disabled: loading, onClick: () => load(true), "aria-label": refresh,
+							title: [refresh, asOf].filter(Boolean).join(" · ") }, usageIcon("refresh")),
+						picker(RANGES, range, changeRange, t("统计时间范围", "Time range"), t, true))),
+				error && e("div", { className: "uv-retry", style: css.error, role: "alert" },
+					e("span", null, t("用量读取失败：", "Could not read usage: "), error, view && ` · ${asOf}`),
+					e("button", { className: "uv-btn", type: "button", onClick: () => load(true) }, t("重试", "Retry"))),
+				(status === "loading" || pending) && e("div", { className: "uv-loading", role: "status" },
+					indexing ? t("正在汇总分时用量…", "Indexing usage…") : t("正在读取用量…", "Loading usage…"), e("progress")),
+				view && !pending && e(Summary, { totals: view.totals, t }),
+				view && !pending && (indexing || view.incomplete) && e("div", { className: "uv-note", role: "status" },
+					indexing ? t("分时用量仍在汇总，当前显示部分数据。", "Indexing usage. Showing partial results.") : view.unreadableSessions
+						? t(`${view.unreadableSessions} 个会话暂时无法读取，统计可能不完整。`, `Could not read ${view.unreadableSessions} session(s). Totals may be incomplete.`)
+						: t("部分会话暂时无法读取，统计可能不完整。", "Some sessions could not be read. Totals may be incomplete.")),
+				view && !pending && view.days.length > 0 && view.totals.total > 0 && e(UsageTrend, { key: range, view, t }),
 				quota,
-				view && e("div", { style: css.rangeRow },
-					RANGES.map((r) => e("button", {
-						key: r.id, style: css.rangeBtn(state.range === r.id),
-						onClick: () => setState((prev) => ({ ...prev, range: r.id })),
-					}, r.label))),
-				view && e(SummaryCards, { totals: t }),
-				view && e(DailyChart, { days: view.days }),
-				view && e("div", null,
-					e("div", { style: css.sectionTitle }, "按模型"),
-					e(UsageTable, { rows: view.models, byModel: true })),
-				view && e("div", null,
-					e("div", { style: css.sectionTitle }, "按工作区（全部时间）"),
-					e(UsageTable, { rows: view.workspaces.filter((w) => w.total > 0), byModel: false })));
+				view && !pending && e(UsageRanking, { key: `rank-${range}`, view, t, by: state.by, setBy: by => setState(prev => ({ ...prev, by })) }));
 		}
 
 		// ── 注册 ─────────────────────────────────────────────────────────────
@@ -1397,9 +1767,10 @@ window.__ModuleLoader__.load({
 			try {
 				ctx.slots?.inject?.("settings.section", () => {
 					const cache = { preview: null };
+					const translate = () => ctx.get?.("locale")?.getLocale?.().active?.startsWith("en") ? en : zh;
 					return ctx.slots.register({
-						name: "settings.section", id: "usage-lite", order: -20, label: "用量统计",
-					}, () => e(StatsPage, { cache }));
+						name: "settings.section", id: "usage-lite", order: -20, label: () => translate()("用量统计", "Usage"),
+					}, () => e(StatsPage, { cache, t: translate() }));
 				});
 			} catch (error) {
 				console.error("[dsh-usage-lite] failed to register settings section", error);
