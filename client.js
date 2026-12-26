@@ -1082,11 +1082,14 @@ window.__ModuleLoader__.load({
 		const quotaLeft = (w) => Number.isFinite(w?.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100
 			? Math.round((100 - w.usedPercent) * 100) / 100 : null;
 
-		function poolStatus(p, now) {
-			const observed = p.lastSuccessAt;
+		function poolStatus(card, now) {
+			const observed = card.lastSuccessAt;
 			const unknown = { status: "unknown" };
-			if (typeof p.accountTag !== "string" || !p.accountTag || (p.account.active !== true && p.account.switchable !== true)
-				|| authIssue(p) || p.unauthorized || p.status !== "ok"
+			// A network failure can leave a complete, identity-bound observation. Use it only for display.
+			const p = card.status === "stale" && ["network", "timeout"].includes(card.failureKind)
+				&& card.lastGood?.lastSuccessAt === observed ? card.lastGood : card;
+			if (typeof card.accountTag !== "string" || !card.accountTag || (card.account.active !== true && card.account.switchable !== true)
+				|| authIssue(card) || card.unauthorized || p?.status !== "ok"
 				|| p.complete !== true || !["plus", "prolite"].includes(p.plan) || !Array.isArray(p.windows)
 				|| !Number.isSafeInteger(observed) || observed <= 0 || observed > now
 				|| !(p.allowed === true && p.limitReached === false || p.allowed === false && p.limitReached === true)) return unknown;
@@ -1097,23 +1100,25 @@ window.__ModuleLoader__.load({
 				if (w.resetAt == null && w.resetAfterSeconds != null && !Number.isFinite(w.resetAfterSeconds)) return unknown;
 				const reset = w.resetAt ?? (w.resetAfterSeconds == null ? null : observed + Math.ceil(w.resetAfterSeconds * 1000));
 				if (reset != null && (!Number.isSafeInteger(reset) || reset <= observed || reset - observed > seconds * 1000 + 300000)) return unknown;
-				windows.set(seconds, { used: w.usedPercent, reset });
+				const projected = reset != null && reset <= now;
+				windows.set(seconds, { used: w.usedPercent, left: projected ? 100 : quotaLeft(w), reset, projected });
 			}
 			const five = windows.get(18000), week = windows.get(604800);
 			if (!week || (!five && p.plan === "plus")) return unknown;
-			// The active account does not enter reserve cooldown at 80%. A weekly limit outlasts a short one.
-			const ttl = observed + quotaFreshMs;
-			let status, until;
-			if (week.used === 100) { status = "weekly"; until = week.reset ?? ttl; }
-			else if (five?.used >= (p.account.active ? 100 : 80)) { status = "cooling"; until = five.reset ?? ttl; }
-			else if (p.allowed) {
-				// Quotas are bound to the current account tag by the host. A standby
-				// check expiring does not change a balance within its observed windows.
-				status = "ready";
-				until = Math.min(week.reset ?? ttl, five ? five.reset ?? ttl : Infinity);
-			} else return unknown;
-			// A freshness TTL is not a quota reset. Never use it to draw a countdown.
-			return until > now ? { status, until, resetAt: status === "cooling" ? five.reset : null } : unknown;
+			// Only a known reset can lift a limit. Never clear an unexplained provider denial.
+			const weekly = week.used === 100 && !week.projected;
+			const cooling = five && five.used >= (card.account.active ? 100 : 80) && !five.projected;
+			const status = weekly ? "weekly" : cooling ? "cooling" : "ready";
+			if (status === "ready" && !p.allowed && week.used !== 100 && five?.used !== 100) return unknown;
+			// Refresh both columns independently, even while the other window still blocks use.
+			const limit = weekly ? week : cooling ? five : null;
+			let until = Infinity;
+			if (limit && limit.reset == null) {
+				until = observed + quotaFreshMs;
+				if (until <= now) return unknown;
+			}
+			for (const { reset } of windows.values()) if (reset > now) until = Math.min(until, reset);
+			return { status, until, resetAt: status === "cooling" ? five.reset : null, five, week };
 		}
 
 		function quotaInventory(rows, auto, now) {
@@ -1126,13 +1131,16 @@ window.__ModuleLoader__.load({
 					|| (!p.accountTag && p.id === "openai-codex:current" && !p.account.active && !p.account.switchable)) continue;
 				ids.add(p.id);
 				if (p.accountTag) tags.add(p.accountTag);
-				const { status, until, resetAt } = poolStatus(p, now);
+				const view = poolStatus(p, now);
+				const { status, until, resetAt } = view;
 				const windows = (p.status === "ok" || hasCachedQuota(p)) && Array.isArray(p.windows) ? p.windows : null;
 				const left = (seconds) => quotaLeft(windows?.find((w) => w?.windowSeconds === seconds));
 				const at = p.lastSuccessAt ?? p.staleAt;
-				const five = left(18000), week = left(604800);
-				const cached = (five != null || week != null) && (status === "unknown" || at + quotaFreshMs <= now);
-				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached, resetAt });
+				const five = view.five?.left ?? left(18000), week = view.week?.left ?? left(604800);
+				const fiveReset = view.five?.projected ? view.five.reset : null;
+				const weekReset = view.week?.projected ? view.week.reset : null;
+				const cached = (five != null || week != null) && (status === "unknown" || p.status === "stale" || at + quotaFreshMs <= now);
+				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached, resetAt, fiveReset, weekReset });
 				counts[status]++;
 				expires = Math.min(expires, until ?? Infinity, status !== "unknown" && !cached ? at + quotaFreshMs : Infinity);
 			}
@@ -1251,8 +1259,11 @@ window.__ModuleLoader__.load({
 				return e("span", { className: "uli-recovery", role: "img", "aria-label": label, title: label },
 					leftBar(progress * 100), usageIcon("clock"));
 			};
-			const balance = (left) => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
-				leftBar(left), e("b", null, leftText(left)));
+			const balance = (left, reset) => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
+				leftBar(left), e("b", null, reset ? `≈${leftText(left)}` : leftText(left)));
+			const description = item => [item.name, item.active && "当前", poolLabels[item.status], `额度缓存：${cacheTime(item.at)}`,
+				item.fiveReset && `5 小时按 ${cacheTime(item.fiveReset)} 重置推算`,
+				item.weekReset && `7 天按 ${cacheTime(item.weekReset)} 重置推算`].filter(Boolean).join(" · ");
 			return e("div", { className: "uli-view" },
 				e("div", { className: "uli-filter", role: "group", "aria-label": "按账号状态筛选" },
 					["all", ...keys].map(k => e("button", { key: k, type: "button", "aria-pressed": active === k, onClick: () => select(k) },
@@ -1260,16 +1271,17 @@ window.__ModuleLoader__.load({
 				e("div", { className: "uli-item uli-top" }, e("span", null, "账号"), e("span", null, active === "cooling" ? "5 小时冷却" : active === "all" ? "5 小时" : "5 小时剩余"), e("span", null, "7 天剩余")),
 				e("div", { key: active, className: "uli-list", role: "list", "aria-label": "账号剩余额度" },
 					visible.length ? visible.map(item => e("div", { key: item.id, className: "uli-item", role: "listitem", "data-cached": item.cached,
-						title: `${item.name} · ${poolLabels[item.status]} · 额度缓存：${cacheTime(item.at)}`,
-						"aria-label": `${item.name}${item.active ? "，当前" : ""}，${poolLabels[item.status]}${item.cached ? "，缓存" : ""}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
+						title: description(item),
+						"aria-label": `${description(item)}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
 						e("span", { className: "uli-name" }, poolDot(item.status), e("span", null, item.name),
 							item.active ? e("small", null, "当前") : null, item.cached ? e("small", { className: "uli-cache" }, "缓存") : null),
-						item.status === "cooling" ? recovery(item) : balance(item.five), balance(item.week))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
+						item.status === "cooling" ? recovery(item) : balance(item.five, item.fiveReset), balance(item.week, item.weekReset))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
 				e("div", { className: "uli-caption" }, active === "cooling"
 					? "橙条越长，越接近重置。最先恢复的账号排在前面。"
 					: active === "all" && counts.cooling ? "带时钟的橙条越长，越接近重置。" : null,
 					pool.roster ? "仅统计参与名单。" : "统计全部账号。",
-					active === "cooling" ? null : "有余量按最近一次成功查询计算，不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
+					visible.some(item => item.fiveReset || item.weekReset) ? "≈ 表示按重置时间推算的余量。" : null,
+					active === "cooling" ? null : "有余量不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
 					counts.unknown ? "待确认的账号可在管理中刷新额度。" : null));
 		}
 
@@ -1648,7 +1660,7 @@ window.__ModuleLoader__.load({
 			const sheet = (state.sheet === "pool" ? showPool : vendors.some(p => p.id === state.sheet)) ? state.sheet : null;
 			const targeted = codexCards.some(p => p.id === state.switchErrorTarget);
 			const feedback = (state.renewing || state.notice || state.error || state.data?.networkUnavailable) ? e("div", { className: "uli-notice" },
-				state.data?.networkUnavailable ? e("div", { className: "uq-network", role: "status" }, "网络暂不可用，额度显示上次成功记录。") : null,
+				state.data?.networkUnavailable ? e("div", { className: "uq-network", role: "status" }, "网络暂不可用，额度基于上次成功查询。") : null,
 				state.renewing ? e("div", { role: "status" }, "正在续期当前账号…") : null,
 				state.notice ? e("div", { role: "status" }, state.notice) : null,
 				state.error ? e("div", { role: targeted ? "status" : "alert", className: targeted ? "uli-switch-report" : undefined, style: css.error },

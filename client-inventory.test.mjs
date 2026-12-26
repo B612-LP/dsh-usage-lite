@@ -72,15 +72,16 @@ test('counts unique participating accounts; current has no early cooldown, weekl
   assert.equal(inventory([empty]).items.length, 0);
 });
 
-test('failed reads, broken credentials, invalid or expired windows never count as remaining quota', () => {
+test('unverified reads, broken credentials, invalid windows and unexplained denials remain unknown', () => {
   const { inventory } = setup();
   const bad = [
     { status: 'stale' }, { status: 'pending' }, { authBlocked: true }, { unauthorized: true },
     { complete: false }, { allowed: null }, { limitReached: true }, { accountTag: null },
-    { lastSuccessAt: now + 1 }, { lastSuccessAt: now - 600_000, windows: [meter(18000, 0), { windowSeconds: 604800, usedPercent: 0 }] },
+    { lastSuccessAt: now + 1 }, { allowed: false, limitReached: true, windows: [{ ...meter(18000, 8), resetAt: now }, meter(604800, 0)] },
+    { lastSuccessAt: now - 600_000, windows: [{ windowSeconds: 18000, usedPercent: 90 }, meter(604800, 0)] },
     { windows: [meter(604800, 12)] }, { windows: [meter(18000, null), meter(604800, 0)] },
     { windows: [meter(18000, 12), meter(604800, 0), meter(18000, 0)] },
-    { windows: [meter(18000, 12), { ...meter(604800, 0), resetAt: now }] },
+    { windows: [meter(18000, 12), { ...meter(604800, 0), resetAt: now - 1000 }] },
   ].map((extra, i) => card(`unknown-${i}`, 0, 0, extra));
   const pool = inventory(bad);
   assert.equal(pool.counts.unknown, bad.length);
@@ -100,7 +101,46 @@ test('fresh and cached balances share one green category, independently of stand
   auto.reserve[plus.id] = { status: 'ready', validUntil: now };
   assert.equal(inventory([plus], auto).counts.ready, 1);
   plus.windows[0].resetAt = now;
-  assert.equal(inventory([plus], auto).counts.unknown, 1);
+  assert.equal(inventory([plus], auto).counts.ready, 1);
+  delete plus.windows[0].resetAt;
+  assert.equal(inventory([plus], auto).counts.ready, 1);
+});
+
+test('project only elapsed windows, keeping the other limit and the original observation intact', () => {
+  const { inventory } = setup();
+  for (const [used, elapsed, status, left] of [
+    [[0, 0], [true, true], 'ready', [100, 100]],
+    [[85, 16], [true, false], 'ready', [100, 84]],
+    [[100, 100], [true, false], 'weekly', [100, 0]],
+    [[100, 100], [false, true], 'cooling', [0, 100]],
+    [[100, 100], [true, true], 'ready', [100, 100]],
+    [[20, 100], [false, true], 'ready', [80, 100]],
+  ]) {
+    const p = card('reserve', ...used, { lastSuccessAt: now - 700_000 });
+    p.windows.forEach((w, i) => { if (elapsed[i]) w.resetAt = now; });
+    const original = structuredClone(p);
+    const pool = inventory([p]);
+    const item = pool.items[0];
+    assert.equal(item.status, status);
+    assert.deepEqual([item.five, item.week], left);
+    assert.equal(pool.expires, elapsed.every(Boolean) ? Infinity : now + 600_000);
+    assert.deepEqual(p, original);
+  }
+  const lite = card('lite', 0, 100, { plan: 'prolite', windows: [{ windowSeconds: 604800, usedPercent: 100, resetAfterSeconds: 1 }] });
+  const item = inventory([lite]).items[0];
+  assert.deepEqual([item.status, item.five, item.week], ['ready', null, 100]);
+});
+
+test('only a matching good observation can bridge a network error; authentication always wins', () => {
+  const { inventory } = setup();
+  const lastGood = card('offline', 100, 15);
+  lastGood.windows[0].resetAt = now;
+  const offline = { ...lastGood, status: 'stale', failureKind: 'network', lastGood };
+  const item = inventory([offline]).items[0];
+  assert.deepEqual([item.status, item.cached, item.five, item.week], ['ready', true, 100, 85]);
+  for (const extra of [{ authBlocked: true }, { failureKind: 'auth' }, { lastSuccessAt: now - 5000 }, { lastGood: null }]) {
+    assert.equal(inventory([{ ...offline, ...extra }]).counts.unknown, 1);
+  }
 });
 
 test('crossing the ten-minute freshness boundary changes only the detail badge', () => {
@@ -117,14 +157,23 @@ test('crossing the ten-minute freshness boundary changes only the detail badge',
   assert.equal(app.requests.length, 0);
 });
 
-test('a live status expires locally at its own reset without a provider query or a leaked timer', () => {
-  const current = card('current');
+test('a live cooldown recovers locally, marking only the estimated balance without a request or leaked timer', () => {
+  const current = card('current', 100);
   current.windows[0].resetAt = now + 3000;
   const app = setup([current]);
-  assert.match(text(rows(app.render())), /有余量1/);
+  assert.match(text(rows(app.render())), /有余量0.*5 小时冷却1/);
   const dispose = app.effects.at(-1)();
   app.tick(3000);
-  assert.match(text(rows(app.render())), /有余量0.*待确认1/);
+  const overview = rows(app.render());
+  assert.match(text(overview), /有余量1.*5 小时冷却0/);
+  assert.doesNotMatch(text(overview), /待确认|推算|≈/);
+  overview[0].props.onClick({ currentTarget: { nextElementSibling: { showModal() {} }, focus() {} } });
+  const sheet = app.render();
+  const row = details(sheet)[0];
+  assert.match(text(row), /≈100%68%/);
+  assert.match(row.props.title, /额度缓存：.*5 小时按 .*重置推算/);
+  assert.doesNotMatch(row.props['aria-label'], /7 天按/);
+  assert.match(text(sheet), /≈ 表示按重置时间推算/);
   dispose();
   assert.equal(app.timers.size, 0);
   assert.equal(app.requests.length, 0);
