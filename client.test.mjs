@@ -148,6 +148,18 @@ test('trend is safe on a single point and supports keyboard inspection of zero-u
   view.range = 'today';
   assert.doesNotMatch(JSON.stringify(render()), /NaN|Infinity/);
   assert.equal(client.trendCurve([{x:1,y:3}]), 'M1,3');
+  const start = new Date(now).setHours(0,0,0,0);
+  Object.assign(view, { from: start, to: now, dayEnd: start + 86400000,
+    days: days.slice(0,24).map(d => ({...d, from:d.from-43200000, to:d.to-43200000})) });
+  const hover = clientX => render().props.onPointerMove({clientX, currentTarget:{getBoundingClientRect:()=>({left:0})}});
+  hover(400);
+  assert.equal(inspect, null);
+  const today = render();
+  assert.match(text(today), /每 30 分钟.*00:00.*24:00/);
+  assert.equal(today.children[0].children.find(n=>n?.props?.className==='uv-halo').props.cx, 253.5);
+  hover(251);
+  assert.equal(inspect, 23);
+  assert.match(text(render()), /11:30 – 12:00/);
 });
 
 test('paired quota meters show exact usage, resets and the 80% warning boundary', () => {

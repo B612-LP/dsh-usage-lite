@@ -45,10 +45,12 @@ const WINDOWS = new Map([
 ]);
 
 function rollingWindow(range, to) {
-  const spec = WINDOWS.get(range);
+  const today = range === "today";
+  const spec = WINDOWS.get(today ? "24h" : range);
   if (!spec) return null;
-  const { stepMs, count } = spec;
-  const from = to - stepMs * count;
+  const { stepMs } = spec;
+  const from = today ? new Date(to).setHours(0, 0, 0, 0) : to - stepMs * spec.count;
+  const count = today ? Math.max(1, Math.ceil((to - from) / stepMs)) : spec.count;
   // Include both endpoints of the requested range; only the last bucket includes its upper bound.
   const bucket = (time) => time < from || time > to ? -1 : Math.min(count - 1, Math.floor((time - from) / stepMs));
   return { from, to, stepMs, count, bucket };
@@ -638,31 +640,19 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
 
   function calendarView(range, snapshot) {
     const { generatedAt: to, totals, models, workspaces } = snapshot;
-    let rows = snapshot.days;
-    let result = { totals, models, workspaces };
-    if (range === "today") {
-      const date = dayKeyOf(to);
-      const today = rollup();
-      const day = { date, ...emptyTotals() };
-      for (const entry of entries.values()) {
-        for (const [key, cell] of entry.cells.get(date) ?? []) today.add(entry, key, cell, day);
-      }
-      rows = [{ ...day, total: totalOf(day) }];
-      result = today.result();
-    }
-    const days = rows.map((day) => {
+    const days = snapshot.days.map((day) => {
       const midnight = new Date(`${day.date}T00:00:00`);
       const from = midnight.getTime();
       const next = midnight.setDate(midnight.getDate() + 1); // local days may be 23 or 25 hours
       return { ...day, from, to: Math.min(next, to) };
     });
-    return { range, from: days[0]?.from ?? to, to, stepMs: DAY_MS, ...result, days };
+    return { range, from: days[0]?.from ?? to, to, stepMs: DAY_MS, totals, models, workspaces, days };
   }
 
   function rollingView(range, window) {
     const { from, to, stepMs, count, bucket } = window;
     const days = Array.from({ length: count }, (_, i) => ({
-      from: from + i * stepMs, to: from + (i + 1) * stepMs, ...emptyTotals(),
+      from: from + i * stepMs, to: Math.min(to, from + (i + 1) * stepMs), ...emptyTotals(),
     }));
     const selected = rollup();
     for (const [id, entry] of entries) {
@@ -682,7 +672,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       }
     }
     for (const day of days) day.total = totalOf(day);
-    return { range, from, to, stepMs, ...selected.result(), days };
+    const view = { range, from, to, stepMs, ...selected.result(), days };
+    // Leave the rest of the local day blank, including on 23/25-hour days.
+    if (range === "today") view.dayEnd = new Date(to).setHours(24, 0, 0, 0);
+    return view;
   }
 
   const JSON_HEADERS = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };

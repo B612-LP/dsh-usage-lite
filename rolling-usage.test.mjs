@@ -137,7 +137,12 @@ test("today and all use local dates, preserve workspace counts and support empty
   const h = await setup(t, { logs: [record("old", [sample(midnight - 1)]), record("current", [sample(midnight), sample(now)])] });
   const { view: today } = await h.get("today");
   const { view: all, ...snapshot } = await h.get("all");
-  assert.deepEqual([today.from, today.to, today.days.length, today.totals.calls, today.workspaces[0].sessions], [midnight, now, 1, 2, 1]);
+  assert.deepEqual([today.from, today.to, today.days.length, today.totals.calls, today.workspaces[0].sessions], [midnight, now, 3, 2, 1]);
+  assert.equal(today.stepMs, hour / 2);
+  assert.equal(today.dayEnd, new Date(now).setHours(24, 0, 0, 0));
+  assert.deepEqual(today.days.map(d => [d.from, d.to, d.calls]), [
+    [midnight, midnight + hour / 2, 1], [midnight + hour / 2, midnight + hour, 0], [midnight + hour, now, 1],
+  ]);
   assert.deepEqual([all.days[0].to, all.days[1].from, all.days[1].to], [midnight, midnight, now]);
   assert.deepEqual(all.totals, snapshot.totals);
   assert.deepEqual(all.models, snapshot.models);
@@ -148,7 +153,21 @@ test("today and all use local dates, preserve workspace counts and support empty
   for (const range of ["today", "all", "24h"]) {
     const { view } = await empty.get(range);
     assert.equal(view.totals.calls, 0);
-    assert.equal(view.days.length, range === "today" ? 1 : range === "24h" ? 48 : 0);
+    assert.equal(view.days.length, range === "today" ? 3 : range === "24h" ? 48 : 0);
+    reconcile(view);
+  }
+});
+
+test("today clips at now, respects midnight and never adds a future bucket at the half hour", async (t) => {
+  const start = new Date(now).setHours(0, 0, 0, 0);
+  let time = start;
+  t.mock.method(Date, "now", () => time);
+  const h = await setup(t, { logs: [record("a", [start - 1, start, start + hour / 2, now, now + 1].map(ms => sample(ms)))] });
+  for (const [at, calls] of [[start, [1]], [start + hour / 2, [2]], [now, [1, 1, 1]]]) {
+    time = at;
+    const { view } = await h.get("today");
+    assert.equal(view.days.at(-1).to, time);
+    assert.deepEqual(view.days.map(day => day.calls), calls);
     reconcile(view);
   }
 });

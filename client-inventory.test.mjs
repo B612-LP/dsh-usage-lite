@@ -155,7 +155,7 @@ test('pool sheet filters remaining balances, keeps management separate, and hand
   assert.equal(nodes(management, n => n.type?.name === 'CodexAccountGroup')[0].props.cards.length, 4);
   assert.equal(nodes(management, n => n.type?.name === 'AutoSwitchControls').length, 1);
   nodes(opened, n => n.type === 'button' && text(n) === '5 小时冷却 1')[0].props.onClick();
-  assert.equal(text(details(app.render())), 'spare15%68%');
+  assert.equal(text(details(app.render())), 'spare68%');
   const sheet = nodes(opened, n => n.type === 'dialog')[0];
   sheet.props.onKeyDown({ key: 'Escape', currentTarget: dialog, preventDefault: () => events.push('prevent'), stopPropagation: () => events.push('stop') });
   sheet.props.onClose({ currentTarget: dialog });
@@ -179,4 +179,25 @@ test('GLM and MiniMax display remaining percentages, exact reported points in de
   const old = setup([{ ...glm, lastSuccessAt: now - 600_000 }]).render();
   assert.match(text(rows(old)), /GLM Coding Pro缓存5 小时剩余87.5%/);
   assert.match(text(nodes(old, n => n.type === 'dialog')), /缓存额度可能已过期/);
+});
+
+test('cooldown uses the actual reset, not quota left or cache expiry, with nearest reset first', () => {
+  const later = card('later', 85), soon = card('soon', 100), missing = card('missing', 90);
+  later.windows[0].resetAt = now + 9_000_000;
+  delete soon.windows[0].resetAt;
+  soon.windows[0].resetAfterSeconds = 3601;
+  delete missing.windows[0].resetAt;
+  const app = setup([later, missing, soon]);
+  rows(app.render())[0].props.onClick({ currentTarget: { nextElementSibling: { showModal() {} }, focus() {} } });
+  nodes(app.render(), n => n.type === 'button' && text(n) === '5 小时冷却 3')[0].props.onClick();
+  const list = details(app.render());
+  assert.deepEqual(list.map(text), ['soon68%', 'later68%', 'missing—68%']);
+  const bars = nodes(list, n => n.props?.className === 'uli-recovery');
+  assert.deepEqual(bars.map(b => b.children[0].children[0].props.style.width), ['80%', '50%']);
+  assert.equal(nodes(bars, n => n.type === 'svg').length, 2);
+  const dispose = app.effects.at(-1)();
+  app.tick(60_000);
+  assert.notEqual(nodes(app.render(), n => n.props?.className === 'uli-recovery')[0].children[0].children[0].props.style.width, '80%');
+  dispose();
+  assert.equal(app.requests.length, 0);
 });

@@ -96,6 +96,11 @@ window.__ModuleLoader__.load({
 			.ul-overview .uv-plot { position:relative; touch-action:pan-y; cursor:crosshair; border-radius:6px; }
 			.ul-overview .uv-plot svg { width:100%; height:140px; display:block; overflow:visible; }
 			.ul-overview .uv-plot text { font-size:11px; fill:var(--ul-muted); }
+			.ul-overview .uv-plot .uv-now { fill:var(--ul-accent); font-weight:600; }
+			@media (prefers-reduced-motion:no-preference) {
+				.ul-overview .uv-halo { transform-box:fill-box; transform-origin:center; animation:uv-breathe 4.2s ease-in-out infinite; }
+				@keyframes uv-breathe { 0%,100% { transform:scale(.83); opacity:.10 } 50% { transform:scale(1.32); opacity:.19 } }
+			}
 			.ul-overview .uv-tip { position:absolute; z-index:2; top:1px; pointer-events:none; padding:11px 13px; width:min(184px,92%); box-sizing:border-box; font-size:12px;
 				border-radius:12px; background:var(--dsw-alias-bg-overlay); border:1px solid var(--ul-line); box-shadow:0 6px 25px var(--ul-track); color:var(--ul-muted); }
 			.ul-overview .uv-tip time { display:block; font-size:11px; margin-bottom:6px; }
@@ -418,19 +423,26 @@ window.__ModuleLoader__.load({
 				observer.observe(node);
 				return () => observer.disconnect();
 			}, []);
-			const n = days.length, daily = range === "all" || range === "today";
+			const n = days.length, daily = range === "all", today = range === "today";
 			const small = width < 400, end = width - 44, base = 114;
 			const max = Math.max(1, ...days.map(d => d.total));
 			const scale = 10 ** Math.floor(Math.log10(max)) / 2;
 			const ceiling = Math.ceil(max * 1.06 / scale) * scale;
 			const x = i => 1 + (end - 1) * (n === 1 ? .5 : i / (n - 1));
-			const points = days.map((d, i) => ({ x: x(i), y: base - 104 * d.total / ceiling }));
-			const path = trendCurve(points), last = points[n - 1];
+			const dayLength = today ? (view.dayEnd ?? new Date(from).setHours(24, 0, 0, 0)) - from : 0;
+			const dayX = ms => 1 + (end - 1) * (ms - from) / dayLength;
+			const points = days.map((d, i) => ({
+				x: today ? dayX(i === n - 1 ? to : (d.from + d.to) / 2) : x(i), y: base - 104 * d.total / ceiling,
+			}));
+			const curve = trendCurve(points), last = points[n - 1];
+			const path = today ? `M1,${points[0].y}L${curve.slice(1)}` : curve;
+			const split = today && n > 1 && to - days[n - 1].from < stepMs ? path.lastIndexOf("C") : -1;
 			const index = Math.min(n - 1, selected ?? n - 1), point = points[index], sample = days[index];
+			const period = today ? `${hhmm(sample.from)} – ${hhmm(sample.to)}${sample.to - sample.from < stepMs ? t(" · 进行中", " · In progress") : ""}` : periodLabel(sample, daily);
 			const step = stepMs / 60000;
 			const duration = daily ? t("每天", "Daily") : step < 60 ? t(`每 ${step} 分钟`, `Per ${step} min`) : t(`每 ${step / 60} 小时`, `Per ${step / 60} h`);
 			const marks = Math.min(n - 1, small ? 3 : 4);
-			const labels = Array.from({ length: marks + 1 }, (_, i) => {
+			const labels = today ? [] : Array.from({ length: marks + 1 }, (_, i) => {
 				const frac = marks ? i / marks : .5;
 				const ms = from + frac * (to - from);
 				const text = daily ? monthDay(days[Math.round(frac * (n - 1))].from)
@@ -438,9 +450,20 @@ window.__ModuleLoader__.load({
 					: (range === "24h" && !i && !small ? t("昨天 ", "Yesterday ") : "") + hhmm(ms);
 				return e("text", { key: i, x: x(frac * (n - 1)), y: 138, textAnchor: !marks ? "middle" : !i ? "start" : i === marks ? "end" : "middle" }, text);
 			});
+			if (today) {
+				for (let hour = 0; hour <= 24; hour += small ? 8 : 6) {
+					const pos = dayX(new Date(from).setHours(hour, 0, 0, 0));
+					if (Math.abs(pos - last.x) < (hour === 0 || hour === 24 ? 56 : 44)) continue;
+					labels.push(e("text", { key: hour, x: pos, y: 138, textAnchor: !hour ? "start" : hour === 24 ? "end" : "middle" }, `${String(hour).padStart(2, "0")}:00`));
+				}
+				labels.push(e("text", { key: "now", className: "uv-now", x: Math.max(17, Math.min(end - 17, last.x)), y: 138, textAnchor: "middle" }, hhmm(to)));
+			}
 			const pointer = event => {
 				const position = event.clientX - event.currentTarget.getBoundingClientRect().left;
-				select(Math.max(0, Math.min(n - 1, Math.round((position - 1) / (end - 1) * (n - 1)))));
+				if (today && position > last.x + 4) return select(null);
+				const fraction = (position - 1) / (end - 1);
+				const bucket = today ? Math.floor(fraction * dayLength / stepMs) : Math.round(fraction * (n - 1));
+				select(Math.max(0, Math.min(n - 1, bucket)));
 			};
 			const keyDown = event => {
 				if (event.key === "Escape" && selected !== null) { event.stopPropagation(); select(null); return; }
@@ -451,7 +474,7 @@ window.__ModuleLoader__.load({
 			const tipRow = (label, value) => e("div", null, label, e("b", null, value));
 			return e("div", { className: "uv-plot", ref: plot, tabIndex: 0, role: "slider", "aria-label": t("分时用量，方向键查看", "Usage by time, use arrow keys"),
 				"aria-valuemin": 1, "aria-valuemax": n, "aria-valuenow": index + 1,
-				"aria-valuetext": `${periodLabel(sample, daily)} · ${compact(sample.total)} Tokens · ${t("缓存命中率", "Cache hit rate")} ${hitRate(sample)}`,
+				"aria-valuetext": `${period} · ${compact(sample.total)} Tokens · ${t("缓存命中率", "Cache hit rate")} ${hitRate(sample)}`,
 				onPointerMove: pointer, onPointerDown: pointer, onPointerLeave: event => { if (event.pointerType !== "touch") select(null); },
 				onPointerCancel: () => select(null), onBlur: () => select(null), onKeyDown: keyDown },
 				e("svg", { viewBox: `0 0 ${width} 140`, "aria-hidden": true },
@@ -462,12 +485,14 @@ window.__ModuleLoader__.load({
 					[0, .5, 1].map(f => e("g", { key: f },
 						e("line", { x1: f === 1 ? 70 : 1, x2: end + 4, y1: base - 104 * f, y2: base - 104 * f, stroke: "var(--ul-line)", strokeDasharray: "3 4" }),
 						e("text", { x: width, y: base - 104 * f + 3, textAnchor: "end" }, compact(ceiling * f)))),
-					n > 1 && e("path", { d: `${path}L${end},${base}L1,${base}Z`, fill: `url(#${gradient})` }),
-					e("path", { d: path, fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinejoin: "round", strokeLinecap: "round" }),
-					e("circle", { cx: last.x, cy: last.y, r: 7, fill: "var(--ul-accent)", opacity: .13 }), dot(last, 4.4), labels,
+					(today || n > 1) && e("path", { d: `${path}L${last.x},${base}L1,${base}Z`, fill: `url(#${gradient})` }),
+					e("path", { d: split < 0 ? path : path.slice(0, split), fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinejoin: "round", strokeLinecap: "round" }),
+					split >= 0 && e("path", { d: `M${points[n-2].x},${points[n-2].y}${path.slice(split)}`, fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinecap: "round", strokeDasharray: "3 4" }),
+					today && e("line", { x1: last.x, x2: last.x, y1: last.y + 4, y2: base + 5, stroke: "var(--ul-accent)", strokeDasharray: "2 3", opacity: .34 }),
+					e("circle", { className: today ? "uv-halo" : undefined, cx: last.x, cy: last.y, r: today ? 8.5 : 7, fill: "var(--ul-accent)", opacity: .13 }), dot(last, 4.4), labels,
 					selected !== null && e("g", null, e("line", { x1: point.x, x2: point.x, y1: 10, y2: base, stroke: "var(--ul-accent)", strokeDasharray: "3 3", opacity: .55 }), dot(point, 5))),
 				selected !== null && e("div", { className: "uv-tip", role: "tooltip", style: { left: Math.max(0, Math.min(width - 184, point.x + (point.x < width / 2 ? 13 : -197))) } },
-					e("time", null, periodLabel(sample, daily)), tipRow("Tokens", compact(sample.total)),
+					e("time", null, period), tipRow("Tokens", compact(sample.total)),
 					tipRow(t("未缓存输入", "Uncached"), compact(sample.input)), tipRow(t("缓存命中率", "Cache hit rate"), hitRate(sample))));
 		}
 
@@ -1087,7 +1112,8 @@ window.__ModuleLoader__.load({
 				status = "ready";
 				until = Math.min(week.reset ?? ttl, five ? five.reset ?? ttl : Infinity);
 			} else return unknown;
-			return until > now ? { status, until } : unknown;
+			// A freshness TTL is not a quota reset. Never use it to draw a countdown.
+			return until > now ? { status, until, resetAt: status === "cooling" ? five.reset : null } : unknown;
 		}
 
 		function quotaInventory(rows, auto, now) {
@@ -1100,17 +1126,17 @@ window.__ModuleLoader__.load({
 					|| (!p.accountTag && p.id === "openai-codex:current" && !p.account.active && !p.account.switchable)) continue;
 				ids.add(p.id);
 				if (p.accountTag) tags.add(p.accountTag);
-				const { status, until } = poolStatus(p, now);
+				const { status, until, resetAt } = poolStatus(p, now);
 				const windows = (p.status === "ok" || hasCachedQuota(p)) && Array.isArray(p.windows) ? p.windows : null;
 				const left = (seconds) => quotaLeft(windows?.find((w) => w?.windowSeconds === seconds));
 				const at = p.lastSuccessAt ?? p.staleAt;
 				const five = left(18000), week = left(604800);
 				const cached = (five != null || week != null) && (status === "unknown" || at + quotaFreshMs <= now);
-				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached });
+				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached, resetAt });
 				counts[status]++;
 				expires = Math.min(expires, until ?? Infinity, status !== "unknown" && !cached ? at + quotaFreshMs : Infinity);
 			}
-			return { items, counts, expires, roster: !!roster, keys: Object.keys(counts).filter(k => k !== "unknown" || counts[k]) };
+			return { items, counts, expires, now, roster: !!roster, keys: Object.keys(counts).filter(k => k !== "unknown" || counts[k]) };
 		}
 
 		const inventoryStyles = `
@@ -1165,6 +1191,11 @@ window.__ModuleLoader__.load({
 .ul-inventory .uli-low .uli-track i{background:var(--uli-gold)}
 .ul-inventory :is(.uli-item,.uli-window)[data-cached=true] .uli-track i{background:var(--uli-off)}
 .ul-inventory .uli-item[data-cached=true] :is(.uli-bar,.uli-cache){color:var(--ul-muted)}
+.ul-inventory .uli-item .uli-bar:last-child .uli-track i{background:var(--uli-off)}
+.ul-inventory .uli-recovery{display:flex;align-items:center;gap:12px;color:color-mix(in srgb,var(--uli-gold) 75%,var(--ul-muted))}
+.ul-inventory .uli-recovery .uli-track{flex:1}
+.ul-inventory .uli-item .uli-recovery .uli-track i{background:color-mix(in srgb,var(--uli-gold) 75%,var(--ul-track))}
+.ul-inventory .uli-recovery .uv-clock{width:15px;height:15px;stroke-width:1.85}
 .ul-inventory :is(.uli-caption,.uli-notice){font-size:12px;color:var(--ul-muted);overflow-wrap:anywhere}
 .ul-inventory .uli-caption{padding:14px 22px;border-top:1px solid var(--ul-line)}
 .ul-inventory .uli-notice{padding:4px 0}
@@ -1191,7 +1222,7 @@ window.__ModuleLoader__.load({
 @container (max-width:470px){.ul-inventory .uli-row:where([data-four=true]){grid-template-columns:minmax(0,1fr) 14px;gap:0 8px;padding-block:7px}.ul-inventory .uli-row:where([data-four=true]) .uli-stats{grid-area:2/1;justify-content:flex-start;margin:5px 0 0 23px}.ul-inventory .uli-row:where([data-four=true]) .uli-arrow{grid-area:1/2/3/3}}
 @container (max-width:420px){.ul-inventory .uli-row{grid-template-columns:minmax(0,1fr) 14px;gap:0 8px;padding-block:7px}.ul-inventory .uli-row .uli-stats{grid-area:2/1;justify-content:flex-start;margin:5px 0 0 23px;gap:4px 15px}.ul-inventory .uli-arrow{grid-area:1/2/3/3}.ul-inventory .uli-stat{font-size:11px;gap:3px}}
 @container (max-width:320px){.ul-inventory .uli-row .uli-stats{margin-left:0;gap:4px 8px}}
-@media(max-width:480px){.ul-inventory .uli-item{gap:10px;font-size:12px;min-height:40px;grid-template-columns:minmax(0,1fr) auto auto}.ul-inventory .uli-top{font-size:11px}.ul-inventory .uli-bar .uli-track{display:none}.ul-inventory .uli-bar{min-width:62px}.ul-inventory .uli-filter button{font-size:11px}.ul-inventory :is(.uli-list,.uli-head,.uli-caption,.uli-manage,.uli-provider,.uli-window){padding-inline:16px}.ul-inventory :is(.uli-top,.uli-filter){margin-inline:16px}}
+@media(max-width:480px){.ul-inventory .uli-item{gap:10px;font-size:12px;min-height:40px;grid-template-columns:minmax(0,1fr) minmax(72px,1fr) auto}.ul-inventory .uli-top{font-size:11px}.ul-inventory .uli-bar .uli-track{display:none}.ul-inventory .uli-bar{min-width:62px}.ul-inventory .uli-filter button{font-size:11px}.ul-inventory :is(.uli-list,.uli-head,.uli-caption,.uli-manage,.uli-provider,.uli-window){padding-inline:16px}.ul-inventory :is(.uli-top,.uli-filter){margin-inline:16px}}
 `;
 
 		function inventoryIcon(icon, size = 19) {
@@ -1212,22 +1243,33 @@ window.__ModuleLoader__.load({
 			const { counts, items, keys } = pool;
 			const active = keys.includes(filter) ? filter : "all";
 			const visible = items.filter(item => active === "all" || item.status === active);
+			if (active === "cooling") visible.sort((a, b) => (a.resetAt ?? Infinity) - (b.resetAt ?? Infinity));
+			const recovery = item => {
+				if (item.resetAt == null) return e("span", { title: "暂无重置时间" }, "—");
+				const progress = Math.max(0, 1 - (item.resetAt - pool.now) / 18_000_000);
+				const label = progress >= .9 ? "即将重置" : progress >= .5 ? "恢复进度已过半" : "冷却中";
+				return e("span", { className: "uli-recovery", role: "img", "aria-label": label, title: label },
+					leftBar(progress * 100), usageIcon("clock"));
+			};
 			const balance = (left) => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
 				leftBar(left), e("b", null, leftText(left)));
 			return e("div", { className: "uli-view" },
 				e("div", { className: "uli-filter", role: "group", "aria-label": "按账号状态筛选" },
 					["all", ...keys].map(k => e("button", { key: k, type: "button", "aria-pressed": active === k, onClick: () => select(k) },
 						k === "all" ? `全部 ${items.length}` : `${poolLabels[k]} ${counts[k]}`))),
-				e("div", { className: "uli-item uli-top" }, e("span", null, "账号"), e("span", null, "5 小时剩余"), e("span", null, "7 天剩余")),
+				e("div", { className: "uli-item uli-top" }, e("span", null, "账号"), e("span", null, active === "cooling" ? "5 小时冷却" : active === "all" ? "5 小时" : "5 小时剩余"), e("span", null, "7 天剩余")),
 				e("div", { key: active, className: "uli-list", role: "list", "aria-label": "账号剩余额度" },
 					visible.length ? visible.map(item => e("div", { key: item.id, className: "uli-item", role: "listitem", "data-cached": item.cached,
 						title: `${item.name} · ${poolLabels[item.status]} · 额度缓存：${cacheTime(item.at)}`,
 						"aria-label": `${item.name}${item.active ? "，当前" : ""}，${poolLabels[item.status]}${item.cached ? "，缓存" : ""}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
 						e("span", { className: "uli-name" }, poolDot(item.status), e("span", null, item.name),
 							item.active ? e("small", null, "当前") : null, item.cached ? e("small", { className: "uli-cache" }, "缓存") : null),
-						balance(item.five), balance(item.week))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
-				e("div", { className: "uli-caption" }, pool.roster ? "仅统计参与名单。" : "统计全部账号。",
-					"有余量按最近一次成功查询计算，不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
+						item.status === "cooling" ? recovery(item) : balance(item.five), balance(item.week))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
+				e("div", { className: "uli-caption" }, active === "cooling"
+					? "橙条越长，越接近重置。最先恢复的账号排在前面。"
+					: active === "all" && counts.cooling ? "带时钟的橙条越长，越接近重置。" : null,
+					pool.roster ? "仅统计参与名单。" : "统计全部账号。",
+					active === "cooling" ? null : "有余量按最近一次成功查询计算，不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
 					counts.unknown ? "待确认的账号可在管理中刷新额度。" : null));
 		}
 
@@ -1594,7 +1636,8 @@ window.__ModuleLoader__.load({
 				? Math.min(p.lastSuccessAt + quotaFreshMs, ...(p.windows ?? []).map(w => w.resetAt ?? Infinity)) : Infinity;
 			// Expire inventory and standby badges locally even if the next GET is slow or fails.
 			const standbyUntil = auto?.mode === "on" && auto.standby?.validUntil > now ? auto.standby.validUntil : Infinity;
-			const expires = Math.min(pool.expires, Number.isFinite(standbyUntil) ? standbyUntil : Infinity,
+			const progressTick = state.sheet === "pool" && pool.counts.cooling ? now + 60_000 : Infinity;
+			const expires = Math.min(progressTick, pool.expires, Number.isFinite(standbyUntil) ? standbyUntil : Infinity,
 				...vendors.map(vendorExpires).filter(at => at > now));
 			React.useEffect(() => {
 				if (!Number.isFinite(expires)) return;
