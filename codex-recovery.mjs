@@ -1,4 +1,8 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { CODEX_KEY, accountTag, oauthPayload } from "./codex-renewal.mjs";
+
+const MAX_WAIT = 15 * 60_000;
+const timeoutCode = "CODEX_EGRESS_TIMEOUT";
 
 // pi-ai turns *all* HTTP 429s into the same friendly text. That text
 // warrants checking the source window, but is not proof of exhaustion.
@@ -28,27 +32,61 @@ function classify(failure) {
   return failure.status === 401 ? { reason: "auth", confirmed: false } : null;
 }
 
-export function registerCodexRecovery(ctx, auto) {
+export function registerCodexRecovery(ctx, auto, { egress, now = () => Date.now(), maxWait = MAX_WAIT,
+  sleep = (ms, signal) => delay(ms, undefined, { signal }) } = {}) {
   if (typeof ctx.on !== "function") return;
   // DSH snapshots each chunk before dispatching its failure. The turn signal
   // survives that copy; match the session and failure as well. Never infer the
   // source account from the active grant *after* a slow failure.
-  const failed = new WeakMap(), attempts = new WeakMap();
-  let disposed = false;
+  const failed = new WeakMap(), attempts = new WeakMap(), deadlines = new WeakMap();
+  const lifetime = new AbortController();
+  // DSH keeps its turn signal across retries. Only start the clock when we
+  // actually wait, and release it on a completed step, not on each retry.
+  async function gate(signal) {
+    if (!egress) return "ready";
+    const deadline = deadlines.get(signal) ?? now() + maxWait;
+    let waited = false;
+    const result = await egress.wait({ signal, deadline, onWait() {
+      waited = true;
+      deadlines.set(signal, deadline);
+    } });
+    return result === "ready" && waited ? "resumed" : result;
+  }
+  // This callback is owned by a shared recovery. No individual session's
+  // signal/deadline may abort other sessions that are still waiting.
+  async function pause(ms, signal) {
+    let waited = false;
+    if (egress && await egress.wait({ signal, onWait() { waited = true; } }) !== "ready") return false;
+    if (waited) return true;
+    await sleep(ms, signal);
+    return !signal.aborted && (!egress || await egress.wait({ signal }) === "ready");
+  }
   const stream = ctx.on("llm/stream", (options, next) => {
-    if (options.provider !== "openai-codex" || !options.sessionId || !options.signal) return next();
+    if (options.provider !== "openai-codex" || options.purpose != null || !options.sessionId || !options.signal) return next();
     const { signal, sessionId, model } = options;
     const request = { sessionId, model };
     failed.set(signal, request);
-    const iterable = next();
     return (async function* () {
+      const state = await gate(signal);
+      if (state === "timeout" || state === "aborted") {
+        const aborted = state === "aborted";
+        const failure = aborted ? { code: "ABORTED", message: "Codex 请求已取消" }
+          : { code: timeoutCode, message: "等待 Codex 出口恢复超时，未发送请求" };
+        yield { type: "finish", reason: { kind: aborted ? "aborted" : "error", failure } };
+        return;
+      }
       let sourceTag;
       try {
         const grant = oauthPayload(await ctx.get("credentials").readRecord(CODEX_KEY));
         request.sourceFingerprint = auto.fingerprint(grant);
         sourceTag = accountTag(grant?.accountId);
       } catch { /* Never obstruct a model request for an unavailable observer. */ }
-      for await (const chunk of iterable) {
+      if (egress && (signal.aborted || lifetime.signal.aborted)) {
+        yield { type: "finish", reason: { kind: "aborted", failure: { code: "ABORTED", message: "Codex 请求已取消" } } };
+        return;
+      }
+      for await (const chunk of next()) {
+        if (chunk.type === "finish" && chunk.reason?.kind !== "error") deadlines.delete(signal);
         // Only the failing model request may be retried. Never replay a
         // partially emitted tool call or duplicate already-visible output.
         if (chunk.type === "tool-call-delta" || chunk.blockType === "tool-call" || chunk.block?.type === "tool-call"
@@ -63,21 +101,40 @@ export function registerCodexRecovery(ctx, auto) {
   }, { prepend: true });
   const error = ctx.on("agent/request-error", async ({ agent, signal, turn, step, provider, failure }, next) => {
     const request = failed.get(signal);
-    if (!request?.sourceTag || disposed || provider !== "openai-codex" || signal.aborted
+    if (provider === "openai-codex" && failure?.code === timeoutCode) return;
+    if (!request?.sourceTag || lifetime.signal.aborted || provider !== "openai-codex" || signal.aborted
         || (agent?.session?.id ?? agent?.id) !== request.sessionId || request.code !== failure?.code
         || request.status !== failure?.status || request.requestId !== failure?.requestId) return next();
     failed.delete(signal);
     const evidence = classify(failure);
+    if (!evidence) {
+      if (!["TRANSPORT", "NETWORK", "TIMEOUT"].includes(failure.code)) return next();
+      const state = await gate(signal);
+      if (state === "ready") return next();
+      if (state === "resumed" && !signal.aborted && !lifetime.signal.aborted) return { kind: "retry" };
+      return;
+    }
     const previous = attempts.get(agent);
-    if (!evidence || request.evidence?.reason !== evidence.reason || request.evidence.confirmed !== evidence.confirmed
+    if (request.evidence?.reason !== evidence.reason || request.evidence.confirmed !== evidence.confirmed
         || (previous?.turn === turn && previous.step >= step)) return next();
     attempts.set(agent, { turn, step });
+    const state = await gate(signal);
+    if (state === "timeout" || state === "aborted") return;
+    const deadline = deadlines.get(signal) ?? now() + maxWait;
+    const timeout = new AbortController();
+    const cancel = AbortSignal.any([signal, lifetime.signal, timeout.signal]);
+    const timer = setTimeout(() => timeout.abort(), Math.max(0, deadline - now()));
     try {
       const { sourceTag, sourceFingerprint, model } = request;
-      const ok = await auto.recover({ sourceTag, sourceFingerprint, model, ...evidence, signal });
-      if (ok && !disposed && !signal.aborted) return { kind: "retry" };
-    } catch { /* Preserve the original error and normal retry policy. */ }
+      const result = await auto.recoverRequest({ sourceTag, sourceFingerprint, model, ...evidence, signal: cancel, deadline }, pause);
+      if (cancel.aborted || result === "stop" || now() >= deadline) return;
+      if (result === "retry") {
+        deadlines.set(signal, deadline);
+        return { kind: "retry" };
+      }
+    } catch { if (cancel.aborted) return; }
+    finally { clearTimeout(timer); }
     return next();
   }, { prepend: true });
-  return () => { disposed = true; error?.(); stream?.(); };
+  return () => { lifetime.abort(); egress?.dispose(); error?.(); stream?.(); };
 }

@@ -20,6 +20,8 @@ import { lstat, mkdir, open, readFile, readdir, rename, stat, unlink, writeFile 
 import { AccountSwitchError, codexRecord, renewBackup, switchCodexAccount } from "./account-switch.mjs";
 import { codexModelsForHost, createCodexAuto } from "./codex-auto.mjs";
 import { registerCodexRecovery } from "./codex-recovery.mjs";
+import { createCodexEgress } from "./codex-egress.mjs";
+import { registerTimelineBudget } from "./timeline-budget.mjs";
 import { MAX_ROSTER } from "./codex-auto-state.mjs";
 import { registerCodexAutoTool } from "./codex-auto-tool.mjs";
 import { createCodexAutoLogger } from "./codex-auto-log.mjs";
@@ -296,7 +298,7 @@ function scheduleCodexAuto(callback) {
 }
 
 export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshTokens = createTokenRefresher(quotaRequest),
-  renewalEnabled, diagnosticLogger, scheduleCodexAutoTick = scheduleCodexAuto } = {}) {
+  renewalEnabled, diagnosticLogger, recoverySleep, scheduleCodexAutoTick = scheduleCodexAuto } = {}) {
   const log = (level, message, error) => {
     const line = `[dsh-usage-lite] ${message}${error === void 0 ? "" : `: ${String(error?.stack ?? error)}`}`;
     try {
@@ -636,10 +638,13 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     const claimed = tokenAccountId(payload.access);
     if (claimed !== undefined && claimed !== payload.accountId) return null;
     const url = `https://chatgpt.com/backend-api/codex/models?client_version=${CODEX_CATALOG_CLIENT_VERSION}`;
+    const { status, text, timedOut, retryAfterMs } = await quotaRequest(url, { proxy: codexProxy(),
+      headers: codexAuthHeaders(payload, CODEX_CATALOG_CLIENT_VERSION), responseMetadata: true });
+    if (!status) return { errorKind: timedOut ? "timeout" : "network" };
+    if (status === 429) return { errorKind: "rate_limit", retryAfterMs };
+    if (status >= 500 && status < 600) return { errorKind: "server" };
+    if (status !== 200) return null;
     try {
-      const { status, text } = await quotaRequest(url, { proxy: codexProxy(), headers: codexAuthHeaders(payload, CODEX_CATALOG_CLIENT_VERSION) });
-      if (!status) return { errorKind: "network" };
-      if (status !== 200) return null;
       const json = JSON.parse(text);
       if (!Array.isArray(json?.models)) return null;
       return json.models.filter((model) => model?.visibility === "list" && typeof model.slug === "string").map(({ slug }) => slug);
@@ -1278,7 +1283,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
     finally { maintaining = false; repairing = null; }
   }
 
-  ctx.effect(() => registerCodexRecovery(ctx, auto), "dsh-usage-lite: Codex recovery");
+  const egress = createCodexEgress({ home: dshHome, sleep: recoverySleep });
+  ctx.effect(() => registerTimelineBudget(ctx), "dsh-usage-lite: Timeline input budget");
+  ctx.effect(() => registerCodexRecovery(ctx, auto, { egress, sleep: recoverySleep }),
+    "dsh-usage-lite: Codex recovery");
   ctx.effect(() => registerCodexAutoTool(ctx, {
     getView: async () => { await ensureQuotas(); return currentQuotaSnapshot(); },
     configure: async (body) => { await ensureQuotas(); await auto.configure(body); return currentQuotaSnapshot(); },
@@ -1447,6 +1455,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   ctx.effect(() => {
     const tick = async () => {
       await ensureQuotas();
+      if (await egress.blocked() || quotasClosed) return;
       await auto.tick();
       await maintainBackups();
     };

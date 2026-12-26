@@ -5,7 +5,7 @@ import { accountTag, CODEX_KEY } from "./codex-renewal.mjs";
 
 const explicit = { message: "Codex error: usage_limit_reached", code: "QUOTA" };
 const friendly = { status: 429, message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~10 min.", code: "RATE_LIMIT" };
-function setup(recover = async () => true) {
+function setup(recover = async () => true, hooks = {}) {
   const handlers = new Map(), calls = [];
   let id = "source", reads = 0;
   const dispose = registerCodexRecovery({
@@ -23,7 +23,8 @@ function setup(recover = async () => true) {
         return { kind: "grant", payload: { type: "oauth", accountId: id } };
       } };
     },
-  }, { fingerprint: (grant) => `fixture:${grant.accountId}`, recover(args) { calls.push(args); return recover(args); } });
+  }, { fingerprint: (grant) => `fixture:${grant.accountId}`,
+    async recoverRequest(args) { calls.push(args); return await recover(args) ? 'retry' : 'pass'; } }, hooks);
   const stream = handlers.get("llm/stream"), error = handlers.get("agent/request-error");
   async function fail(failure = explicit, { provider = "openai-codex", signal = new AbortController().signal,
     agent = { session: { id: "session" } }, kind = "error", step = 1, turn = 1, prefix = [] } = {}) {
@@ -69,6 +70,47 @@ test("generic rate limits, network failures, other providers and aborts pass thr
   h.change(null);
   assert.equal(await (await h.fail())(), "default");
   assert.equal(h.calls.length, 0);
+});
+
+test("guard waits before reading the grant; a guarded transport failure does not consume ordinary retries", async () => {
+  let now = 1000, readsAtGate, count = 0;
+  const deadlines = [];
+  const h = setup(undefined, { now: () => now, maxWait: 500, egress: {
+    dispose() {}, async wait({ deadline, onWait }) {
+      deadlines.push(deadline);
+      if (!count++) readsAtGate = h.reads;
+      onWait();
+      now += 100;
+      return now < deadline ? 'ready' : 'timeout';
+    },
+  } });
+  const signal = new AbortController().signal;
+  const network = { code: 'TRANSPORT', message: 'connection closed' };
+  assert.deepEqual(await (await h.fail(network, { signal }))(), { kind: 'retry' });
+  assert.equal(readsAtGate, 0);
+  assert.equal(h.calls.length, 0);
+  const send = h.handlers.get('llm/stream');
+  let sent = 0;
+  const dispatch = async purpose => Array.fromAsync(send({ sessionId: 'session', provider: 'openai-codex', signal, purpose },
+    () => { sent++; return [{ type: 'finish', reason: { kind: 'stop' } }]; }));
+  await dispatch('timeline-report');
+  assert.equal(count, 2);
+  await dispatch();
+  now += 500;
+  await dispatch();
+  assert.deepEqual(deadlines, [1500, 1500, 1500, 2300]);
+  assert.equal(sent, 3);
+  h.dispose();
+});
+
+test('timeout terminates locally before credential lookup and bypasses even an always-retry policy', async () => {
+  const h = setup(undefined, { egress: { wait: async () => 'timeout', dispose() {} } });
+  const signal = new AbortController().signal, provider = 'openai-codex';
+  const [finish] = await Array.fromAsync(h.handlers.get('llm/stream')({ sessionId: 's', provider, signal }, () => assert.fail('forwarded')));
+  assert.equal(finish.reason.failure.code, 'CODEX_EGRESS_TIMEOUT');
+  assert.equal(h.reads, 0);
+  assert.equal(await h.handlers.get('agent/request-error')({ provider, signal, failure: finish.reason.failure }, () => assert.fail('ordinary retry')), undefined);
+  h.dispose();
 });
 
 test("one recovery per agent step, preserving downstream error handling on rejection", async () => {

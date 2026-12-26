@@ -152,6 +152,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
   let nextCheck = 0;
   let previous = null;
   let emergencyAt = 0;
+  let incompleteCheck = false;
   const failures = new Map();
   const catalogs = new Map();
   const manualVersions = new Map();
@@ -165,6 +166,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     standby = previous = note = null;
     nextCheck = 0;
     emergencyAt = 0;
+    incompleteCheck = false;
+    // A roster change serialized *after* the credential write must not
+    // turn a committed handoff into a failure while its receipt is pending.
+    for (const job of recoveries.values()) if (!job.committing) job.cancel.abort();
     failures.clear();
     catalogs.clear();
     schedule.invalidate();
@@ -515,7 +520,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (version !== manualVersions.get(tag)) continue;
       const offline = networkFailure(quota);
       const stop = offline && (isOffline() || (offlineTag && offlineTag !== tag));
-      if (offline) incomplete = true;
+      if (transientFailure(quota)) incomplete = true;
       offlineTag = offline ? tag : null;
       schedule.record(tag, quota);
       if (!codexAutoTargetEligible(quota, plan)) {
@@ -545,7 +550,10 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       else {
         catalogs.delete(tag);
         try { catalog = await queryCatalog(grant); }
-        catch { emit({ type: "error", phase: "catalog", category: "catalog-query", account }); }
+        catch {
+          catalog = { errorKind: "network" };
+          emit({ type: "error", phase: "catalog", category: "catalog-query", account });
+        }
       }
       assertOn(state);
       if (version !== manualVersions.get(tag)) continue;
@@ -553,14 +561,16 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (!Array.isArray(catalog) || !selected?.length || modelKey(selected) !== key || !selected.every((model) => catalog.includes(model))) {
         catalogs.delete(tag);
         if (standby?.tag === tag) standby = null;
-        if (networkFailure(catalog)) {
+        const reason = Array.isArray(catalog) ? "model-unavailable"
+          : transientFailure(catalog) || catalog?.errorKind === "rate_limit" ? catalog.errorKind : "catalog-unavailable";
+        emit({ type: "candidate-excluded", account, phase: "catalog", reason });
+        if (transientFailure(catalog)) {
           incomplete = true;
           break;
-        } else {
-          schedule.defer(tag);
-          failures.set(tag, checkedAt);
         }
-        emit({ type: "candidate-excluded", account, phase: "catalog", reason: Array.isArray(catalog) ? "model-unavailable" : "catalog-unavailable" });
+        schedule.recordThrottle(tag, catalog);
+        schedule.defer(tag);
+        failures.set(tag, checkedAt);
         continue;
       }
       const latest = await accounts();
@@ -582,6 +592,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       return "ready";
     }
     standby = null;
+    incompleteCheck = incomplete;
     setNote(state, incomplete ? WAIT : NO_TARGET);
     return "no-target";
   }
@@ -651,6 +662,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     if (!state || (nextCheck > now && nextCheck - now <= KEEPALIVE
         && (!standby || standby.revision === state.revision))) return;
     nextCheck = now + KEEPALIVE;
+    incompleteCheck = false;
     emit({ type: "check-start" });
     const task = { generation };
     flight = task;
@@ -710,6 +722,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
             emit({ type: "candidate-excluded", account, phase: "commit", reason: "commit-precondition" });
             fail(CHECK_FAILED);
           }
+          job.committing = true;
         },
       });
       if (!result) { emit({ type: "switch-result", account, outcome: "deferred" }); return false; }
@@ -772,13 +785,28 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
         && previous.targetFingerprint === fingerprint(active.payload);
     }
     if (job.sourceFingerprint && job.sourceFingerprint !== fingerprint(active.payload)) return false;
-    if (!job.direct()) {
+    // An earlier quota probe in this job already proved exhaustion. Keep that
+    // proof only within this grant, roster revision and reset window.
+    if (job.until && Date.now() >= job.until) {
+      // A reset during the outage invalidates the old proof. If the source
+      // has replenished, resume on that grant instead of rotating it.
+      job.reason = job.verified = job.until = null;
+      job.recheck = true;
+    }
+    if (job.recheck || (!job.direct() && !job.verified)) {
       if (schedule.throttled(source.tag)) return false;
       // A later explicit failure from the same grant need not wait behind
       // another session's inconclusive 401/429 probe.
       const quota = await Promise.race([fresh(active, "active"), new Promise((resolve) => { job.wake = resolve; })]);
       assertOn(state);
       job.queried = !!quota;
+      if (transientFailure(quota) && (job.recheck || !job.direct())) { job.transient = true; return false; }
+      if (job.recheck) {
+        if (!job.live() || !codexAutoQuotaValid(quota, source.plan)) return false;
+        if (quota.allowed && quota.windows.every(w => w.usedPercent < 100)) return true;
+        if (!codexAutoExhausted(quota, source.plan)) return false;
+        job.recheck = false;
+      }
       if (quota?.status === "error" && (quota.unauthorized === true || (quota.expired === true && accessExpired(active.payload)))) {
         job.verified = "auth";
       } else if (codexAutoExhausted(quota, source.plan)) {
@@ -788,7 +816,7 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     }
     job.reason = job.evidence();
     if (!job.reason || !job.live()) return false;
-    let hot = currentStandby(state, active, entries);
+    let hot = isOffline() ? null : currentStandby(state, active, entries);
     let latest = entries;
     if (!hot) {
       // Join the existing warm-up if possible. An expired or invalid standby
@@ -796,13 +824,21 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
       if (standby) { standby = null; nextCheck = 0; }
       // A background batch may have failed with untouched candidates left.
       // Allow one additional bounded batch per minute for a real exhaustion.
-      if (flight?.generation !== generation && nextCheck > Date.now() && Date.now() >= emergencyAt) {
-        emergencyAt = Date.now() + 60_000;
-        nextCheck = 0;
+      if (flight?.generation !== generation && nextCheck > Date.now()) {
+        // Only a failed network preflight may bypass the emergency batch
+        // interval. Candidate cooldowns and Retry-After still apply.
+        if (job.pause && (incompleteCheck || isOffline())) nextCheck = 0;
+        else if (Date.now() >= emergencyAt) {
+          emergencyAt = Date.now() + 60_000;
+          nextCheck = 0;
+        }
       }
       await tickStandby();
       assertOn(state);
-      if (!standby || !job.live()) return false;
+      if (!standby || !job.live()) {
+        job.transient = incompleteCheck || isOffline();
+        return false;
+      }
       latest = await accounts();
       assertOn(state);
       const current = latest.find((entry) => entry.account.active);
@@ -820,34 +856,67 @@ export function createCodexAuto({ statePath, accounts, credentials, supported, m
     return commit(state, active, source, hot, target, job);
   }
 
-  function recover({ sourceTag, sourceFingerprint, confirmed, reason = "exhausted", signal, model } = {}) {
-    if (isOffline()) return Promise.resolve(false);
+  async function runRecovery(job) {
+    const initial = snapshot();
+    if (!initial) return false;
+    let delay = 5_000;
+    while (job.live()) {
+      assertOn(initial);
+      job.transient = false;
+      if (await attempt(job)) return true;
+      if (!job.live() || !job.transient || !job.pause) break;
+      emit({ type: "schedule", intent: "recovery", nextAt: Date.now() + delay });
+      if (!await job.pause(delay, job.cancel.signal)) break;
+      delay = Math.min(delay * 2, 30_000);
+    }
+    return false;
+  }
+
+  // The request path can wait; one-shot callers retain the boolean API. A
+  // shared job belongs to the failing grant, not to its first waiting session.
+  async function recoverRequest({ sourceTag, sourceFingerprint, confirmed, reason = "exhausted", signal, model, deadline } = {}, pause) {
+    if (!pause && isOffline()) return "pass";
     if (signal?.aborted || typeof sourceTag !== "string" || !/^[0-9a-f]{64}$/.test(sourceTag) || typeof confirmed !== "boolean"
         || !["auth", "exhausted"].includes(reason)
         || (sourceFingerprint !== undefined && (typeof sourceFingerprint !== "string" || !/^[0-9a-f]{64}$/.test(sourceFingerprint)))
-        || (model !== undefined && (typeof model !== "string" || !model.trim()))) return Promise.resolve(false);
+        || (model !== undefined && (typeof model !== "string" || !model.trim()))) return "pass";
     const key = `${sourceTag}:${sourceFingerprint ?? ""}`;
-    const caller = { signal, model, confirmed, reason };
+    const caller = { signal, model, confirmed, reason, deadline };
     let job = recoveries.get(key);
-    if (!job) {
+    if (!job || job.cancel.signal.aborted) {
       const callers = [caller];
-      const live = (c) => !c.signal?.aborted;
+      const live = (c) => !job.cancel.signal.aborted && !c.signal?.aborted && (c.deadline == null || Date.now() < c.deadline);
       const proven = (c) => live(c) && (c.confirmed || c.reason === job.verified);
-      job = { sourceTag, sourceFingerprint, callers,
+      job = { sourceTag, sourceFingerprint, callers, pause, cancel: new AbortController(),
         direct: () => callers.some((c) => live(c) && c.confirmed),
         evidence: () => ["auth", "exhausted"].find((kind) => callers.some((c) => c.reason === kind && proven(c))),
         live: () => callers.some((c) => job.reason ? c.reason === job.reason && proven(c) : live(c)),
         covers: (catalog) => callers.every((c) => !live(c) || !c.model || catalog.includes(c.model)) };
       recoveries.set(key, job);
-      job.promise = attempt(job).catch(() => false).finally(() => recoveries.delete(key));
+      job.promise = runRecovery(job).catch(() => false).finally(() => {
+        if (recoveries.get(key) === job) recoveries.delete(key);
+      });
     } else {
       job.callers.push(caller);
       if (confirmed) job.wake?.();
     }
-    return job.promise.then((ok) => ok && !signal?.aborted && (!model || !job.catalog || job.catalog.includes(model)));
+    const stopped = AbortSignal.any(signal ? [signal, job.cancel.signal] : [job.cancel.signal]);
+    const cancelled = Promise.withResolvers();
+    const abort = () => {
+      if (!job.live()) job.cancel.abort();
+      cancelled.resolve(false);
+    };
+    stopped.addEventListener("abort", abort, { once: true });
+    try {
+      const ok = await Promise.race([job.promise, cancelled.promise]);
+      if (ok && !signal?.aborted && (!model || !job.catalog || job.catalog.includes(model))) return "retry";
+      // Never spend normal provider retries on the confirmed exhausted grant.
+      return job.reason === "exhausted" || stopped.aborted ? "stop" : "pass";
+    } finally { stopped.removeEventListener("abort", abort); }
   }
+  const recover = async (options) => (await recoverRequest(options)) === "retry";
 
-  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover, fingerprint,
+  return { view, configure, prepareManual, invalidateSchedule, recordSwitchQuota, observeManualQuota, tick, recover, recoverRequest, fingerprint,
     renewalGuard(entries) {
       const state = snapshot();
       const active = entries.find(e => e.account.active);

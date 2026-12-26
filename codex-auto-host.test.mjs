@@ -3,7 +3,7 @@ import test from "node:test";
 import { accountTag } from "./codex-renewal.mjs";
 import { createCodexAutoStore } from "./codex-auto-state.mjs";
 import { join } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { codexRecord } from "./account-switch.mjs";
 import { deferred, fixture, grant, host, jwt } from "./host-fixture.test-helpers.mjs";
 
@@ -397,6 +397,129 @@ test("a failed Plus check falls back to Pro Lite, which stays active until a new
   assert.equal(f.store.writes, 2);
 });
 
+const ambiguousLimit = { code: "RATE_LIMIT", status: 429, message: "You have hit your ChatGPT usage limit (plus plan). Try again in ~10 min." };
+const timeout = { status: 0, text: "", timedOut: true };
+
+test("a single 429 survives four catalog outages without probing the exhausted source again", async t => {
+  const { f, quota, models, open } = await accounts(t);
+  const waits = [];
+  const h = open({ recoverySleep: async ms => {
+    h.advance(ms);
+    waits.push(ms);
+    if (waits.length === 4) models.b = catalog(model);
+  } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(100, 55, { allowed: false, limit_reached: true });
+  h.requests.length = 0;
+  let ordinary = 0;
+  assert.equal(await h.exhaust("a", { failure: ambiguousLimit, onDefault() { ordinary++; } }), true);
+  assert.deepEqual(waits, [5000, 10000, 20000, 30000]);
+  assert.equal(ordinary, 0);
+  assert.equal(quotaAccounts(h).filter(id => id === "a").length, 1);
+  assert.equal(catalogAccounts(h).length, 5);
+  assert.equal(f.store.writes, 1);
+  assert.equal(activeId(await h.get()), ids.beta);
+});
+
+test("a source reset during a catalog outage requires fresh proof and avoids a needless switch", async t => {
+  const { f, quota, models, open } = await accounts(t);
+  const h = open({ recoverySleep: async ms => {
+    h.advance(ms);
+    models.b = catalog(model);
+    quota.a = plus(0, 55);
+  } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(100, 55, { allowed: false, limit_reached: true,
+    primary_window: { ...window(100, 18000), reset_after_seconds: 3 } });
+  h.requests.length = 0;
+  assert.equal(await h.exhaust("a", { failure: ambiguousLimit }), true);
+  assert.deepEqual(quotaAccounts(h), ["a", "b", "a"]);
+  assert.equal(f.store.writes, 0);
+});
+
+test("ten minutes offline during catalog validation only polls local state, then revalidates and hands off", async t => {
+  const { f, quota, models, open, intercept } = await accounts(t);
+  const path = join(f.home, "state", "ai-egress.json");
+  await mkdir(join(f.home, "state"), { recursive: true });
+  const save = status => writeFile(path, JSON.stringify({ version: 4, status, node: status === "healthy" ? "test" : "REJECT",
+    checked_at: Date.now() / 1000, success_at: 0 }));
+  let elapsed = 0, atOutage, leaked = false;
+  const h = open({ recoverySleep: async ms => {
+    if (h.requests.length !== atOutage) leaked = true;
+    h.advance(ms);
+    elapsed += ms;
+    if (elapsed >= 600_000) { models.b = catalog(model); await save("healthy"); }
+    else if (elapsed % 30000 === 0) {
+      await save(elapsed < 540_000 ? "local_offline" : "scanning");
+      await h.tick({ advance: 0 }); // The background maintenance timer still fires.
+    }
+  } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  quota.a = plus(100, 55, { allowed: false, limit_reached: true });
+  h.requests.length = 0;
+  intercept(async url => {
+    if (url.startsWith(modelsUrl) && !atOutage) { atOutage = h.requests.length; await save("local_offline"); }
+  });
+  assert.equal(await h.exhaust("a", { failure: ambiguousLimit }), true);
+  assert.equal(elapsed, 600_000);
+  assert.equal(leaked, false);
+  assert.deepEqual(catalogAccounts(h), ["b", "b"]);
+  assert.equal(f.store.writes, 1);
+});
+
+test("confirmed exhaustion with a persistent outage stops at the shared deadline, not the ordinary retry policy", async t => {
+  const { f, models, open } = await accounts(t);
+  let elapsed = 0, ordinary = 0;
+  const h = open({ recoverySleep: async ms => { elapsed += ms; h.advance(ms); } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  assert.equal(await h.exhaust("a", { onDefault() { ordinary++; } }), false);
+  assert.equal(ordinary, 0);
+  assert.ok(elapsed >= 900_000 && elapsed < 930_000);
+  assert.equal(f.store.writes, 0);
+});
+
+test("three sessions can share a failed preflight and a single commit even when one stops", async t => {
+  const { f, quota, models, open } = await accounts(t);
+  const waiting = deferred(), dispatched = deferred(), release = deferred(), stopped = new AbortController();
+  let pauses = 0, calls = 0;
+  const h = open({ recoverySleep: async () => { pauses++; waiting.resolve(); await release.promise; } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  h.requests.length = 0;
+  quota.a = plus(100, 55, { allowed: false, limit_reached: true });
+  const start = (id, signal) => h.exhaust("a", { agent: { session: { id } }, signal, failure: ambiguousLimit,
+    onDispatch() { if (++calls === 3) dispatched.resolve(); } });
+  const first = start("one"), second = start("two"), third = start("three", stopped.signal);
+  await Promise.all([dispatched.promise, waiting.promise]);
+  stopped.abort();
+  models.b = catalog(model);
+  release.resolve();
+  assert.deepEqual(await Promise.all([first, second, third]), [true, true, false]);
+  assert.equal(pauses, 1);
+  assert.equal(quotaAccounts(h).filter(id => id === "a").length, 1);
+  assert.equal(f.store.writes, 1);
+});
+
+test("cancelling during recovery prevents a late switch even if the catalog subsequently recovers", async t => {
+  const { f, models, open } = await accounts(t);
+  const waiting = deferred(), release = deferred(), stopped = new AbortController();
+  const h = open({ recoverySleep: async () => { waiting.resolve(); await release.promise; } });
+  models.b = timeout;
+  await enable(h, ["alpha", "beta"]);
+  const result = h.exhaust("a", { signal: stopped.signal });
+  await waiting.promise;
+  stopped.abort();
+  assert.equal(await result, false);
+  models.b = catalog(model);
+  release.resolve();
+  await h.tick();
+  assert.equal(f.store.writes, 0);
+});
+
 test("a generic limit message needs an unambiguous fresh source quota, not the cached card", async (t) => {
   const { f, quota, open } = await accounts(t);
   const h = open();
@@ -431,7 +554,7 @@ test("invalid or exhausted fresh quotas cannot qualify a previously ready target
     ["failed query", json({}, 503)],
   ]) await t.test(name, async (t) => {
     const { f, quota, open } = await accounts(t);
-    const h = open();
+    const h = open({ recoverySleep: async ms => h.advance(ms) });
     await enable(h, ["alpha", "beta"]);
     const before = await f.live();
     quota.b = reply;

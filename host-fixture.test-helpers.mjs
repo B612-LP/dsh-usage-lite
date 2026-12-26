@@ -120,7 +120,7 @@ export function host(t, f, {
   subscriptionRequest = async () => ({ status: 200, text: '{"active_until":null}' }),
   refreshTokens = async () => assert.fail("unexpected token refresh"),
   renewalEnabled = false, credentials = f.store, peer = owner,
-  scheduleCodexAutoTick, agentDefaultModel, agents, tools,
+  scheduleCodexAutoTick, agentDefaultModel, agents, tools, recoverySleep,
 } = {}) {
   let route;
   const cleanups = [];
@@ -155,6 +155,7 @@ export function host(t, f, {
     refreshTokens(...args) { refreshes.push(args); return refreshTokens(...args); },
     renewalEnabled,
     diagnosticLogger,
+    recoverySleep,
     scheduleCodexAutoTick,
   });
   let cleanup;
@@ -165,15 +166,15 @@ export function host(t, f, {
     async exhaust(id, {
       failure = { code: "QUOTA", message: "Codex error: usage_limit_reached" },
       agent = { session: { id: "fixture" } }, signal = new AbortController().signal,
-      model = "gpt-test", turn = 1, step = 1, provider = "openai-codex",
+      model = "gpt-test", turn = 1, step = 1, provider = "openai-codex", onDispatch, onDefault,
     } = {}) {
       const stream = hooks.get("llm/stream"), error = hooks.get("agent/request-error");
       if (!stream || !error) return false;
       assert.equal((await f.store.read())?.payload.accountId, id);
       const options = { sessionId: agent.session.id, provider, model, signal };
       const finish = { type: "finish", reason: { kind: "error", failure } };
-      for await (const chunk of stream(options, () => [finish])) assert.equal(chunk, finish);
-      const result = await error({ agent, signal, provider, turn, step, failure: structuredClone(failure) }, async () => undefined);
+      for await (const chunk of stream(options, () => { onDispatch?.(); return [finish]; })) assert.equal(chunk, finish);
+      const result = await error({ agent, signal, provider, turn, step, failure: structuredClone(failure) }, async () => onDefault?.());
       return result?.kind === "retry";
     },
     get auth() { return route.auth; },
