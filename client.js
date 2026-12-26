@@ -1749,7 +1749,7 @@ window.__ModuleLoader__.load({
 				request.current = controller;
 				setState(prev => ({ ...prev, status: prev.view ? "refreshing" : "loading", error: null }));
 				try {
-					const response = await fetch(`${STATS_URL}?range=${range}&t=${Date.now()}`, { headers: { accept: "application/json" }, signal: controller.signal });
+					const response = await fetch(`${STATS_URL}?range=${range}&viewOnly=1&t=${Date.now()}`, { headers: { accept: "application/json" }, signal: controller.signal });
 					if (!response.ok) throw new Error(`HTTP ${response.status}`);
 					const data = await response.json();
 					const view = data?.view;

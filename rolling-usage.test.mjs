@@ -75,8 +75,11 @@ async function setup(t, { logs = [], live = [], index, writtenAt = now, beforeRe
   sandbox.disposers.push(dispose);
   return {
     sandbox, file, opened, closed, dispose, get lists() { return lists; },
-    async get(range) {
-      const url = "/usage-lite/stats" + (range === undefined ? "" : `?range=${range}`);
+    async get(range, viewOnly = false) {
+      const params = new URLSearchParams();
+      if (range !== undefined) params.set("range", range);
+      if (viewOnly) params.set("viewOnly", "1");
+      const url = "/usage-lite/stats" + (params.size ? `?${params}` : "");
       let body, status;
       await handler({ method: "GET", url }, {
         writeHead(code) { status = code; }, end(text) { body = JSON.parse(text); },
@@ -172,6 +175,24 @@ test("today clips at now, respects midnight and never adds a future bucket at th
   }
 });
 
+test("viewOnly returns exactly the same view without legacy fields for all six ranges", async (t) => {
+  t.mock.method(Date, "now", () => now);
+  const h = await setup(t, { logs: [
+    record("archive", [sample(now - 45 * 24 * hour, 100, "archive-model")], "/archive"),
+    record("recent", [sample(now - 6 * hour), sample(now)]),
+  ] });
+  for (const range of ["24h", "5h", "today", "7d", "30d", "all"]) {
+    const compact = await h.get(range, true);
+    const full = await h.get(range);
+    assert.ok(full.cells.length && full.totals.calls === 3);
+    assert.deepEqual(compact, { ok: true, generatedAt: now, view: full.view });
+    if (range !== "all") assert.doesNotMatch(JSON.stringify(compact), /archive/);
+    reconcile(compact.view);
+  }
+  assert.deepEqual(await h.get(undefined, true), await h.get());
+  assert.deepEqual(await h.get("unknown", true), await h.get());
+});
+
 function legacy(date, firstAt, lastAt, calls = 1) {
   return {
     firstAt, lastAt, mtimeMs: null, cwd: "/one/code", createdAt: firstAt,
@@ -232,7 +253,7 @@ test("slow cold start is bounded and shared; failure closes handle, marks incomp
     await gate.promise;
   } });
   try {
-    const batches = await Promise.all([h.get("24h"), h.get("7d")]);
+    const batches = await Promise.all([h.get("24h"), h.get("7d", true)]);
     for (const { view } of batches) assert.equal(view.indexing, true);
   } finally {
     gate.resolve();
@@ -241,6 +262,7 @@ test("slow cold start is bounded and shared; failure closes handle, marks incomp
   assert.equal(view.totals.calls, 1);
   assert.equal(view.indexing, undefined);
   assert.equal(view.incomplete, true);
+  assert.deepEqual((await h.get("24h", true)).view, view);
   assert.deepEqual(h.opened, ["one", "error"]);
   assert.deepEqual(h.closed, h.opened);
   assert.equal(h.lists, 1);

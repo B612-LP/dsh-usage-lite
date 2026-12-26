@@ -37,10 +37,10 @@ dsh plugin add github:ChrisLou-bioinfo/dsh-usage-lite
 
 ## 数据流
 
-1. 打开设置页，浏览器请求 `GET /usage-lite/stats?range=24h`。时间可选 `5h`、`24h`、`7d`、`30d`、`today`、`all`。切换时间会取消旧请求，不用旧数据填充新视图。
+1. 打开设置页，浏览器请求 `GET /usage-lite/stats?range=24h&viewOnly=1`。时间可选 `5h`、`24h`、`7d`、`30d`、`today`、`all`。切换时间会取消旧请求，不用旧数据填充新视图。
 2. 索引保留按天、模型的累计值，并为近期调用记录精确时间和计数。旧索引中能确定属于单个时间桶的会话直接复用；跨时间边界的会话按需后台补读，不按比例猜测分布。补读时面板提示数据未齐。
 3. 增量索引快照落盘 `~/.dsh/usage-lite/index.json`（节流，原子写，版本化，坏文件从空开始）。
-4. 原有无参数接口的全量快照保持不变。有效时间范围额外返回 `view`，其 `totals`、`days`（分时或按天）、`models`、`workspaces` 同口径，时间边界为毫秒时间戳。服务端只返回聚合数据。
+4. 面板对有效时间范围指定 `viewOnly=1`，仅返回 `ok`、`generatedAt` 和 `view`，非全历史范围跳过全量汇总。不指定此参数仍返回原全量快照，有效范围额外返回 `view`。其 `totals`、`days`（分时或按天）、`models`、`workspaces` 同口径，时间边界为毫秒时间戳。服务端只返回聚合数据。
 
 ## 文件
 

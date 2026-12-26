@@ -601,10 +601,10 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
   }
 
   /** Full v1 snapshot; keep the route's original shape without a range. */
-  function statsSnapshot() {
+  function statsSnapshot(viewOnly) {
     const all = rollup();
     const byDay = new Map();
-    const mergedCells = new Map();
+    const mergedCells = viewOnly ? null : new Map();
     let sessionsWithUsage = 0;
     let firstAt, lastAt;
     for (const entry of entries.values()) {
@@ -616,6 +616,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
         if (!byDay.has(date)) byDay.set(date, emptyTotals());
         for (const [key, cell] of byModel) {
           all.add(entry, key, cell, byDay.get(date));
+          if (!mergedCells) continue;
           const cellKey = `${date}\u0000${key}`;
           if (!mergedCells.has(cellKey)) mergedCells.set(cellKey, emptyTotals());
           sumInto(mergedCells.get(cellKey), cell);
@@ -631,7 +632,7 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       firstAt: firstAt ?? null,
       lastAt: lastAt ?? null,
       days: [...byDay.keys()].sort().map((date) => ({ date, ...byDay.get(date), total: totalOf(byDay.get(date)) })),
-      cells: [...mergedCells.entries()].map(([cellKey, cell]) => {
+      cells: mergedCells && [...mergedCells.entries()].map(([cellKey, cell]) => {
         const [date, provider, model] = cellKey.split("\u0000");
         return { date, provider, model, ...cell };
       }),
@@ -699,17 +700,21 @@ export function apply(ctx, { quotaRequest = createQuotaTransport(), refreshToken
       await Promise.race([scan, new Promise((resolve) => { timer = setTimeout(resolve, 150); })]);
       clearTimeout(timer);
     }
-    const snapshot = statsSnapshot();
+    // Only legacy clients and the all-time view need a whole-history rollup.
+    const viewOnly = hasView && url.searchParams.get("viewOnly") === "1";
+    const snapshot = viewOnly && window ? null : statsSnapshot(viewOnly);
+    const response = viewOnly ? { ok: true, generatedAt: snapshot?.generatedAt ?? Date.now() } : snapshot;
     if (hasView) {
-      snapshot.view = window ? rollingView(range, rollingWindow(range, snapshot.generatedAt)) : calendarView(range, snapshot);
+      const view = window ? rollingView(range, rollingWindow(range, response.generatedAt)) : calendarView(range, snapshot);
+      response.view = view;
       if (requested.size) void refresh();
-      if (requested.size || lastScanAt === -Infinity || catalog.size > entries.size + failures.size) snapshot.view.indexing = true;
-      const affected = [...failures.values()].filter(until => range === "all" || until >= snapshot.view.from).length;
-      if (affected) snapshot.view.unreadableSessions = affected;
-      if (listingFailed || affected) snapshot.view.incomplete = true;
+      if (requested.size || lastScanAt === -Infinity || catalog.size > entries.size + failures.size) view.indexing = true;
+      const affected = [...failures.values()].filter(until => range === "all" || until >= view.from).length;
+      if (affected) view.unreadableSessions = affected;
+      if (listingFailed || affected) view.incomplete = true;
     }
     res.writeHead(200, JSON_HEADERS);
-    res.end(JSON.stringify(snapshot));
+    res.end(JSON.stringify(response));
   }
 
   // ── 订阅额度（手动查询，快照缓存到 quotas.json） ────────────────────────────

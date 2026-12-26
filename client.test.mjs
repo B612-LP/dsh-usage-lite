@@ -39,7 +39,7 @@ test('the registered page mounts quota and stats together and keeps quota on sta
     AbortController, setInterval: () => 0, clearInterval() {},
     fetch: url => new Promise((_, reject) => {
       requests.push(url.split('?')[0]);
-      if (url.includes('/stats')) assert.match(url, /range=24h&/);
+      if (url.includes('/stats')) assert.match(url, /range=24h&viewOnly=1&/);
       if (url.includes('/stats')) failStats = reject;
     }),
   });
@@ -71,7 +71,7 @@ test('changing the range cancels late responses and never shows all-time values 
       inject: (_, mount) => mount(), register: (_, render) => { page = render; },
     } }) } },
     AbortController, fetch: (url, { signal }) => new Promise(resolve => requests.push({ url, signal,
-      respond: view => resolve({ ok: true, json: async () => ({ ok: true, totals: { total: 999 }, view }) }),
+      respond: view => resolve({ ok: true, json: async () => ({ ok: true, generatedAt: now, view }) }),
     })),
   });
   const render = () => { effects = []; const root = page(); return root.type(root.props); };
@@ -82,7 +82,7 @@ test('changing the range cancels late responses and never shows all-time values 
   assert.ok(requests[0].signal.aborted);
   cleanup();
   render(); effects[0]();
-  assert.match(requests[1].url, /range=5h&/);
+  assert.match(requests[1].url, /range=5h&viewOnly=1&/);
   requests[1].respond({ range: '5h', totals: { total: 42 }, days: [], models: [], workspaces: [] });
   await new Promise(resolve => setImmediate(resolve));
   requests[0].respond({ range: '24h', totals: { total: 500 }, days: [], models: [], workspaces: [] });
