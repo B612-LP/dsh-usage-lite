@@ -330,6 +330,28 @@ test('fallback Pro Lite stays active until exhaustion; no forced return on a Plu
   assert.equal(h.calls[3], 'commit:c');
 });
 
+test('full week challenges a 25-point standby but must still win after fresh verification', async (t) => {
+  const h = await setup(t);
+  h.replies.b = quota(10, 50);
+  h.cache('b', h.replies.b);
+  await h.auto.tick();
+  assert.equal(h.hot(), 'openai-codex:b');
+  const full = quota(0, 0);
+  full.windows[1].resetAt = Date.now() + 7 * day;
+  h.cache('c', full);
+  h.replies.c = quota(0, 0);
+  h.replies.c.windows[1].resetAt = Date.now() + 5 * day;
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls.slice(-2), ['quota:c', 'quota:b']);
+  assert.equal(h.hot(), 'openai-codex:b');
+  h.cache('c', full);
+  h.replies.c = full;
+  h.advance(5 * minute); await h.auto.tick();
+  assert.deepEqual(h.calls.slice(-2), ['quota:c', 'models:c']);
+  assert.equal(h.hot(), 'openai-codex:c');
+  assert.equal(h.store.read().lastSwitch, null);
+});
+
 test('local score ties never preempt; a failed challenger revalidates the incumbent', async (t) => {
   const h = await setup(t);
   h.cache('b', quota(10, 80)); h.cache('c', quota(10, 20));

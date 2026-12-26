@@ -78,6 +78,39 @@ test('rank by full weekly remainder divided by fractional days, clamped to at le
   }
 });
 
+test('full Plus weeks get a fixed 2x score based on the successful query, not cache age', () => {
+  const q = plus(0, 0);
+  const week = q.windows[1];
+  week.resetAt = now + 7 * day;
+  for (const age of [0, day / 2, 6 * day]) {
+    assert.deepEqual(codexAutoWeeklyRanking(q, now + age), {
+      weeklyRemaining: 100, resetInSeconds: (7 * day - age) / 1000, score: 200 / 7, fallbackReason: null });
+    assert.equal(standbyPriority('plus', q, now + age), 200 / 7);
+  }
+  assert.equal(standbyPriority('plus', q, now + 7 * day), 100 / 7);
+  week.resetAt = null;
+  week.resetAfterSeconds = 604800;
+  assert.equal(standbyPriority('plus', q, now + day), 200 / 7);
+});
+
+test('boost requires exactly full quota and a trustworthy observation strictly above 6.9 days', () => {
+  const q = plus(0, 0);
+  const week = q.windows[1];
+  week.resetAt = now + 596_160_000;
+  assert.equal(standbyPriority('plus', q, now), 100 / 6.9);
+  week.resetAt++;
+  assert.equal(standbyPriority('plus', q, now), 200 / 7);
+  week.resetAt = now + 7 * day;
+  week.usedPercent = 0.01;
+  assert.equal(standbyPriority('plus', q, now + day), 99.99 / 6);
+  week.usedPercent = 0;
+  for (const lastSuccessAt of [undefined, now + 1, now - day]) {
+    assert.equal(codexAutoWeeklyRanking({ ...q, lastSuccessAt }, now).score, 100 / 7);
+  }
+  q.lastSuccessAt = now + day;
+  assert.equal(standbyPriority('plus', q, now + 2 * day), 100 / 5);
+});
+
 test('cooling respects the last blocking window and validates reset bounds', () => {
   assert.equal(coolingUntil(plus(79.99, 99), now), null);
   assert.equal(coolingUntil(plus(80, 99), now), now + 300_000);

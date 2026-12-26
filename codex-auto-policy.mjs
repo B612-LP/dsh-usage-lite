@@ -2,6 +2,8 @@
 const FIVE = 18_000;
 const WEEK = 604_800;
 const DAY_MS = 86_400_000;
+const FULL_WEEK_SCORE = 100 / 7;
+const UNSTARTED_THRESHOLD_MS = 6.9 * DAY_MS;
 const validTime = (value) => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 
 function windowsOf(quota, plan) {
@@ -77,7 +79,12 @@ export function codexAutoWeeklyRanking(quota, now = Date.now()) {
   const ms = resetAt - now;
   if (ms <= 0) return result(remaining, 'reset-not-future');
   if (ms > WEEK * 1000 + 300_000) return result(remaining, 'reset-too-far');
-  return result(remaining, null, ms / 1000, remaining / Math.max(1, ms / DAY_MS));
+  // An unused window can move with each query. Freeze its score, not the diagnostic countdown.
+  const observedAt = quota.lastSuccessAt;
+  const likelyUnstarted = week.usedPercent === 0 && validTime(observedAt) && observedAt <= now
+    && resetTime(week, observedAt) !== null && resetAt - observedAt > UNSTARTED_THRESHOLD_MS;
+  const score = likelyUnstarted ? FULL_WEEK_SCORE * 2 : remaining / Math.max(1, ms / DAY_MS);
+  return result(remaining, null, ms / 1000, score);
 }
 
 // Local ordering only. A completed reset is an opportunity to verify, never a
@@ -86,6 +93,6 @@ export function standbyPriority(plan, card, now) {
   if (plan !== 'plus') return -2;
   if (card?.plan !== plan || !validTime(card.lastSuccessAt) || card.lastSuccessAt > now) return -1;
   const { score, fallbackReason } = codexAutoWeeklyRanking(card, now);
-  if (fallbackReason === 'reset-not-future') return 100 / 7;
+  if (fallbackReason === 'reset-not-future') return FULL_WEEK_SCORE;
   return score ?? -1;
 }
