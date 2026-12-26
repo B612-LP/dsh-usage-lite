@@ -1137,10 +1137,8 @@ window.__ModuleLoader__.load({
 				const left = (seconds) => quotaLeft(windows?.find((w) => w?.windowSeconds === seconds));
 				const at = p.lastSuccessAt ?? p.staleAt;
 				const five = view.five?.left ?? left(18000), week = view.week?.left ?? left(604800);
-				const fiveReset = view.five?.projected ? view.five.reset : null;
-				const weekReset = view.week?.projected ? view.week.reset : null;
 				const cached = (five != null || week != null) && (status === "unknown" || p.status === "stale" || at + quotaFreshMs <= now);
-				items.push({ id: p.id, name, active: p.account.active, status, five, week, at, cached, resetAt, fiveReset, weekReset });
+				items.push({ id: p.id, name, active: p.account.active, status, five, week, cached, resetAt });
 				counts[status]++;
 				expires = Math.min(expires, until ?? Infinity, status !== "unknown" && !cached ? at + quotaFreshMs : Infinity);
 			}
@@ -1259,11 +1257,8 @@ window.__ModuleLoader__.load({
 				return e("span", { className: "uli-recovery", role: "img", "aria-label": label, title: label },
 					leftBar(progress * 100), usageIcon("clock"));
 			};
-			const balance = (left, reset) => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
-				leftBar(left), e("b", null, reset ? `≈${leftText(left)}` : leftText(left)));
-			const description = item => [item.name, item.active && "当前", poolLabels[item.status], `额度缓存：${cacheTime(item.at)}`,
-				item.fiveReset && `5 小时按 ${cacheTime(item.fiveReset)} 重置推算`,
-				item.weekReset && `7 天按 ${cacheTime(item.weekReset)} 重置推算`].filter(Boolean).join(" · ");
+			const balance = left => e("span", { className: left != null && left <= 20 ? "uli-bar uli-low" : "uli-bar" },
+				leftBar(left), e("b", null, leftText(left)));
 			return e("div", { className: "uli-view" },
 				e("div", { className: "uli-filter", role: "group", "aria-label": "按账号状态筛选" },
 					["all", ...keys].map(k => e("button", { key: k, type: "button", "aria-pressed": active === k, onClick: () => select(k) },
@@ -1271,16 +1266,14 @@ window.__ModuleLoader__.load({
 				e("div", { className: "uli-item uli-top" }, e("span", null, "账号"), e("span", null, active === "cooling" ? "5 小时冷却" : active === "all" ? "5 小时" : "5 小时剩余"), e("span", null, "7 天剩余")),
 				e("div", { key: active, className: "uli-list", role: "list", "aria-label": "账号剩余额度" },
 					visible.length ? visible.map(item => e("div", { key: item.id, className: "uli-item", role: "listitem", "data-cached": item.cached,
-						title: description(item),
-						"aria-label": `${description(item)}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
+						"aria-label": `${item.name}${item.active ? "，当前" : ""}，${poolLabels[item.status]}${item.cached ? "，缓存" : ""}，5 小时剩余 ${leftText(item.five)}，7 天剩余 ${leftText(item.week)}` },
 						e("span", { className: "uli-name" }, poolDot(item.status), e("span", null, item.name),
 							item.active ? e("small", null, "当前") : null, item.cached ? e("small", { className: "uli-cache" }, "缓存") : null),
-						item.status === "cooling" ? recovery(item) : balance(item.five, item.fiveReset), balance(item.week, item.weekReset))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
+						item.status === "cooling" ? recovery(item) : balance(item.five), balance(item.week))) : e("div", { className: "uli-notice", role: "status" }, "暂无匹配账号")),
 				e("div", { className: "uli-caption" }, active === "cooling"
 					? "橙条越长，越接近重置。最先恢复的账号排在前面。"
 					: active === "all" && counts.cooling ? "带时钟的橙条越长，越接近重置。" : null,
 					pool.roster ? "仅统计参与名单。" : "统计全部账号。",
-					visible.some(item => item.fiveReset || item.weekReset) ? "≈ 表示按重置时间推算的余量。" : null,
 					active === "cooling" ? null : "有余量不代表已通过换号校验。备用账号 5 小时已用达 80% 时计入冷却。",
 					counts.unknown ? "待确认的账号可在管理中刷新额度。" : null));
 		}

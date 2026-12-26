@@ -157,7 +157,7 @@ test('crossing the ten-minute freshness boundary changes only the detail badge',
   assert.equal(app.requests.length, 0);
 });
 
-test('a live cooldown recovers locally, marking only the estimated balance without a request or leaked timer', () => {
+test('a live cooldown recovers to a plain percentage without a tooltip, request or leaked timer', () => {
   const current = card('current', 100);
   current.windows[0].resetAt = now + 3000;
   const app = setup([current]);
@@ -170,13 +170,25 @@ test('a live cooldown recovers locally, marking only the estimated balance witho
   overview[0].props.onClick({ currentTarget: { nextElementSibling: { showModal() {} }, focus() {} } });
   const sheet = app.render();
   const row = details(sheet)[0];
-  assert.match(text(row), /≈100%68%/);
-  assert.match(row.props.title, /额度缓存：.*5 小时按 .*重置推算/);
-  assert.doesNotMatch(row.props['aria-label'], /7 天按/);
-  assert.match(text(sheet), /≈ 表示按重置时间推算/);
+  assert.equal(text(row), 'current当前100%68%');
+  assert.equal(row.props.title, undefined);
+  assert.match(row.props['aria-label'], /5 小时剩余 100%，7 天剩余 68%/);
+  assert.doesNotMatch(text(sheet), /≈|推算/);
   dispose();
   assert.equal(app.timers.size, 0);
   assert.equal(app.requests.length, 0);
+});
+
+test('cached resets in both columns keep the cache badge without symbols or hover text', () => {
+  const spare = card('spare', 100, 100, { lastSuccessAt: now - 700_000 });
+  for (const window of spare.windows) window.resetAt = now;
+  const app = setup([spare]);
+  rows(app.render())[0].props.onClick({ currentTarget: { nextElementSibling: { showModal() {} }, focus() {} } });
+  const sheet = app.render();
+  const [row] = details(sheet);
+  assert.equal(text(row), 'spare缓存100%100%');
+  assert.equal(nodes(row, n => n.props?.title != null).length, 0);
+  assert.doesNotMatch(text(sheet), /≈|推算/);
 });
 
 test('pool sheet filters remaining balances, keeps management separate, and handles Escape locally', () => {
