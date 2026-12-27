@@ -99,7 +99,7 @@ export function registerCodexRecovery(ctx, auto, { egress, now = () => Date.now(
       }
     })();
   }, { prepend: true });
-  const error = ctx.on("agent/request-error", async ({ agent, signal, turn, step, provider, failure }, next) => {
+  async function recover({ agent, signal, turn, step }, provider, failure, next) {
     const request = failed.get(signal);
     if (provider === "openai-codex" && failure?.code === timeoutCode) return;
     if (!request?.sourceTag || lifetime.signal.aborted || provider !== "openai-codex" || signal.aborted
@@ -135,6 +135,14 @@ export function registerCodexRecovery(ctx, auto, { egress, now = () => Date.now(
     } catch { if (cancel.aborted) return; }
     finally { clearTimeout(timer); }
     return next();
+  }
+  // request-finish also runs on success. Never discard a completion or retry a cancellation.
+  const finish = ctx.on("agent/request-finish", (event, next) => {
+    if (event.reason?.kind !== "error" || !event.reason.failure) return next();
+    return recover(event, event.config?.provider, event.reason.failure, next);
   }, { prepend: true });
-  return () => { lifetime.abort(); egress?.dispose(); error?.(); stream?.(); };
+  // Older DSH releases only emit request-error. Both paths consume the same attempt.
+  const legacy = ctx.on("agent/request-error", (event, next) =>
+    recover(event, event.provider, event.failure, next), { prepend: true });
+  return () => { lifetime.abort(); egress?.dispose(); legacy?.(); finish?.(); stream?.(); };
 }

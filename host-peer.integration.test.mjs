@@ -33,10 +33,11 @@ function importHostPackage(name) {
 
 for (const [reason, failure] of [
   ['exhausted', { code: 'QUOTA', message: 'Codex error: usage_limit_reached' }],
+  ['exhausted', { code: 'RATE_LIMIT', status: 429, message: 'You have hit your ChatGPT usage limit (plus plan). Try again in ~10 min.' }],
   ['auth', { code: 'AUTH', status: 401, message: 'Encountered invalidated oauth token for user, failing request' }],
-]) test(`installed Cordis delivers a cloned ${reason} error and commits a local standby before retry`, { skip, timeout: 15_000 }, async (t) => {
-  const [{ Context }, { LocalCredentialProvider }] = await Promise.all([
-    importHostPackage("cordis"), importHostPackage("dsh-credentials-local"),
+]) test(`installed agent dispatch delivers ${failure.code} and commits a local standby before retry`, { skip, timeout: 15_000 }, async (t) => {
+  const [{ Context }, { LocalCredentialProvider }, { agentEvents }] = await Promise.all([
+    importHostPackage("cordis"), importHostPackage("dsh-credentials-local"), importHostPackage("dsh-agent"),
   ]);
   const ctx = new Context();
   const f = await fixture(t);
@@ -64,10 +65,11 @@ for (const [reason, failure] of [
     diagnosticLogger: { log: () => true },
     quotaRequest: async (url, { headers }) => {
       const model = url.includes("/codex/models");
-      upstream.push([headers.includes("chatgpt-account-id: second") ? "second" : "first", model ? "models" : "quota"]);
+      const second = headers.includes("chatgpt-account-id: second");
+      upstream.push([second ? "second" : "first", model ? "models" : "quota"]);
       return { status: 200, text: JSON.stringify(model ? { models: [{ slug: "mock", visibility: "list" }] } : {
-        plan_type: "plus", rate_limit: { allowed: true, limit_reached: false,
-          primary_window: { used_percent: 10, limit_window_seconds: 18000 },
+        plan_type: "plus", rate_limit: { allowed: second, limit_reached: !second,
+          primary_window: { used_percent: second ? 10 : 100, limit_window_seconds: 18000 },
           secondary_window: { used_percent: 3, limit_window_seconds: 604800 } },
       }) };
     },
@@ -79,21 +81,30 @@ for (const [reason, failure] of [
   const request = Object.freeze({ ...selection, sessionId: agent.session.id, signal });
   const stream = ctx.waterfall(ctx, "llm/stream", request, () => [{ type: "finish", reason: { kind: "error", failure } }]);
   for await (const chunk of stream) assert.equal(chunk.reason.failure, failure);
-  const payload = { provider: selection.provider, turn: 1, step: 8, signal, agent, failure: structuredClone(failure) };
+  const dispatch = agentEvents(ctx, agent);
+  const payload = { config: selection, turn: 1, step: 8, signal, reason: { kind: 'error', failure: structuredClone(failure) } };
   const start = performance.now();
-  const action = await ctx.waterfall(ctx, "agent/request-error", payload, async () => undefined);
+  const action = await dispatch.waterfall("agent/request-finish", payload, async () => undefined);
   t.diagnostic(`isolated Desktop error to retry: ${(performance.now() - start).toFixed(1)} ms`);
   assert.deepEqual(action, { kind: "retry" });
   assert.equal((await ctx.get("credentials").readRecord(key)).payload.accountId, "second");
   assert.equal(store.read().lastSwitch.reason, reason);
+  assert.equal(upstream.filter(([id]) => id === 'first').length, failure.code === 'RATE_LIMIT' ? 1 : 0);
   const limit = { status: 429, code: 'RATE_LIMIT', message: 'You have hit your ChatGPT usage limit.', providerRetryAfterMs: 1000 };
   const again = ctx.waterfall(ctx, 'llm/stream', request, () => [{ type: 'finish', reason: { kind: 'error', failure: limit } }]);
   for await (const chunk of again) assert.equal(chunk.reason.failure, limit);
   const retryPolicy = { mode: 'normal', retryableCodes: ['RATE_LIMIT'], maxRetries: 20, maxDelayMs: 60_000 };
-  const followup = await ctx.waterfall(ctx, 'agent/request-error', { ...payload, retryPolicy, failure: structuredClone(limit) }, async () => 'default');
+  const followup = await dispatch.waterfall('agent/request-finish', { ...payload, retryPolicy,
+    reason: { kind: 'error', failure: structuredClone(limit) } }, async () => 'default');
   assert.equal(followup, 'default', 'a second 429 belongs to the host, even immediately after handoff');
   assert.equal((await ctx.get('credentials').readRecord(key)).payload.accountId, 'second');
   assert.equal(upstream.filter(([id]) => id === "second").length, 2);
+  let sends = 0;
+  const success = { kind: 'stop' };
+  const completed = ctx.waterfall(ctx, 'llm/stream', request, () => { sends++; return [{ type: 'finish', reason: success }]; });
+  for await (const chunk of completed) assert.equal(chunk.reason, success);
+  assert.equal(await dispatch.waterfall('agent/request-finish', { ...payload, step: 9, reason: success }, async () => 'default'), 'default');
+  assert.equal(sends, 1);
   await tick();
 });
 

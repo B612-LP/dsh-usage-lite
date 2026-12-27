@@ -168,13 +168,14 @@ export function host(t, f, {
       agent = { session: { id: "fixture" } }, signal = new AbortController().signal,
       model = "gpt-test", turn = 1, step = 1, provider = "openai-codex", onDispatch, onDefault,
     } = {}) {
-      const stream = hooks.get("llm/stream"), error = hooks.get("agent/request-error");
-      if (!stream || !error) return false;
+      const stream = hooks.get("llm/stream"), dispatch = hooks.get("agent/request-finish");
+      if (!stream || !dispatch) return false;
       assert.equal((await f.store.read())?.payload.accountId, id);
       const options = { sessionId: agent.session.id, provider, model, signal };
       const finish = { type: "finish", reason: { kind: "error", failure } };
       for await (const chunk of stream(options, () => { onDispatch?.(); return [finish]; })) assert.equal(chunk, finish);
-      const result = await error({ agent, signal, provider, turn, step, failure: structuredClone(failure) }, async () => onDefault?.());
+      const result = await dispatch({ agent, signal, config: { provider, model }, turn, step,
+        reason: structuredClone(finish.reason) }, async () => onDefault?.());
       return result?.kind === "retry";
     },
     get auth() { return route.auth; },

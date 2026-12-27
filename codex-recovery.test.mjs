@@ -25,7 +25,7 @@ function setup(recover = async () => true, hooks = {}) {
     },
   }, { fingerprint: (grant) => `fixture:${grant.accountId}`,
     async recoverRequest(args) { calls.push(args); return await recover(args) ? 'retry' : 'pass'; } }, hooks);
-  const stream = handlers.get("llm/stream"), error = handlers.get("agent/request-error");
+  const stream = handlers.get("llm/stream"), finish = handlers.get("agent/request-finish");
   async function fail(failure = explicit, { provider = "openai-codex", signal = new AbortController().signal,
     agent = { session: { id: "session" } }, kind = "error", step = 1, turn = 1, prefix = [] } = {}) {
     const options = Object.freeze({ provider, signal, sessionId: agent.session?.id ?? agent.id, model: "codex-test" });
@@ -33,7 +33,8 @@ function setup(recover = async () => true, hooks = {}) {
     const result = [];
     for await (const item of stream(options, () => [...prefix, chunk])) result.push(item);
     assert.deepEqual(result, [...prefix, chunk]);
-    return (change = {}) => error({ agent, turn, step, provider, signal, failure: structuredClone(failure), ...change }, async () => "default");
+    return (change = {}) => finish({ agent, turn, step, config: { provider, model: options.model }, signal,
+      reason: structuredClone(chunk.reason), ...change }, async () => "default");
   }
   return { calls, dispose, fail, handlers, get reads() { return reads; }, change(value) { id = value; } };
 }
@@ -45,7 +46,7 @@ test("bind cloned failures to the initiating account across simultaneous turns a
   const second = await h.fail(friendly);
   assert.deepEqual(await second(), { kind: "retry" });
   assert.equal(await first({ agent: { session: { id: "other" } } }), "default");
-  assert.equal(await first({ failure: friendly }), "default");
+  assert.equal(await first({ reason: { kind: "error", failure: friendly } }), "default");
   assert.equal(await first({ signal: new AbortController().signal }), "default");
   assert.deepEqual(await first(), { kind: "retry" });
   assert.equal(await first(), "default");
@@ -54,6 +55,31 @@ test("bind cloned failures to the initiating account across simultaneous turns a
   ]);
   h.dispose();
   assert.equal(h.handlers.size, 0);
+});
+
+test("only an error from the matching provider can consume a pending failure", async () => {
+  const h = setup();
+  const dispatch = await h.fail();
+  for (const reason of [{ kind: "stop" }, { kind: "tool-calls" }, { kind: "length" },
+    { kind: "aborted", failure: explicit }, { kind: "error" }]) {
+    assert.equal(await dispatch({ reason }), "default");
+  }
+  assert.equal(await dispatch({ config: { provider: "other" } }), "default");
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(await dispatch(), { kind: "retry" });
+  h.dispose();
+});
+
+test("legacy request-error shares the attempt with request-finish", async () => {
+  const h = setup();
+  const agent = { id: "legacy" }, signal = new AbortController().signal;
+  const dispatch = await h.fail(explicit, { agent, signal });
+  const legacy = h.handlers.get("agent/request-error");
+  assert.deepEqual(await legacy({ agent, signal, turn: 1, step: 1, provider: "openai-codex", failure: explicit },
+    async () => "default"), { kind: "retry" });
+  assert.equal(await dispatch(), "default");
+  assert.equal(h.calls.length, 1);
+  h.dispose();
 });
 
 test("generic rate limits, network failures, other providers and aborts pass through unchanged", async () => {
@@ -109,7 +135,7 @@ test('timeout terminates locally before credential lookup and bypasses even an a
   const [finish] = await Array.fromAsync(h.handlers.get('llm/stream')({ sessionId: 's', provider, signal }, () => assert.fail('forwarded')));
   assert.equal(finish.reason.failure.code, 'CODEX_EGRESS_TIMEOUT');
   assert.equal(h.reads, 0);
-  assert.equal(await h.handlers.get('agent/request-error')({ provider, signal, failure: finish.reason.failure }, () => assert.fail('ordinary retry')), undefined);
+  assert.equal(await h.handlers.get('agent/request-finish')({ config: { provider }, signal, reason: finish.reason }, () => assert.fail('ordinary retry')), undefined);
   h.dispose();
 });
 
@@ -161,7 +187,7 @@ test("auth recovery rejects conflicting statuses, evidence substitutions, and pa
   const h = setup();
   for (const status of [403, 429, 503]) assert.equal(await (await h.fail({ ...invalidated, status }))(), "default");
   assert.equal(await (await h.fail({ ...generic, status: undefined }))(), "default");
-  assert.equal(await (await h.fail(generic))({ failure: invalidated }), "default");
+  assert.equal(await (await h.fail(generic))({ reason: { kind: "error", failure: invalidated } }), "default");
   for (const chunk of [
     { type: "block-start", blockType: "tool-call" }, { type: "tool-call-delta", argumentsDelta: "{}" },
     { type: "block-end", block: { type: "tool-call" } }, { type: "text-delta", text: "already delivered" },
