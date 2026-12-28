@@ -54,6 +54,16 @@ function text(tree) {
 const rows = tree => nodes(tree, n => n.props?.['aria-haspopup'] === 'dialog');
 const details = tree => nodes(tree, n => n.props?.role === 'listitem');
 
+test('dark surface and backdrop cover every inventory dialog, not just vendor rows', () => {
+  const tree = setup([card('current'), { id: 'zai-coding-cn' }, { id: 'minimax-cn' }]).render();
+  const dialogs = nodes(tree, n => n.type === 'dialog');
+  assert.equal(dialogs.length, 3);
+  assert.ok(dialogs.every(n => n.props.className === 'uli-dialog'));
+  const styles = text(nodes(tree, n => n.type === 'style'));
+  assert.match(styles, /\[data-ds-dark-theme\] \.ul-inventory \.uli-dialog\s*\{[^}]*var\(--ul-surface\)/);
+  assert.match(styles, /\[data-ds-dark-theme\] \.ul-inventory \.uli-dialog::backdrop\s*\{[^}]*var\(--ul-mask\)/);
+});
+
 test('counts unique participating accounts; current has no early cooldown, weekly exhaustion takes priority', () => {
   const { inventory } = setup();
   const current = card('current', 90), cool = card('warm', 80), weekly = card('week', 100, 100);
