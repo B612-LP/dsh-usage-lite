@@ -612,10 +612,10 @@ window.__ModuleLoader__.load({
 				className: refresh ? "uq-action uq-refresh" : "uq-action", "aria-busy": !!busy,
 			}, ...(refresh ? [e("svg", { width: 13, height: 13, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true },
 				e("path", { d: "M21 4v6h-6 M3 20v-6h6 M21 10a9 9 0 0 0-16-3 M3 14a9 9 0 0 0 16 3" }))] : []), busy ? "查询中…" : label) : null;
-			return e("div", embedded ? { className: "ur-detail" } : { className: "ul-quota", style: css.providerCard },
+			return e("div", embedded ? { className: "ur-detail" } : { className: "ul-quota" },
 				e("div", { className: "uq-head" },
 					e("div", { className: "uq-title" },
-						e("span", { style: css.providerName }, codex ? "Codex" : name),
+						e("span", { style: embedded ? css.providerName : undefined }, codex ? "Codex" : name),
 						plan ? e("span", { className: "uq-plan" }, plan) : null),
 					e("div", { className: "uq-tools" },
 						p.status === "ok" ? e("span", null, `额度缓存 · ${cacheTime(p.lastSuccessAt)}`) : null,
@@ -1215,6 +1215,23 @@ window.__ModuleLoader__.load({
 .ul-inventory .uli-window .uli-track{margin:10px 0 6px;height:7px}
 .ul-inventory .uli-window small{color:var(--ul-muted);font-size:12px}
 .ul-inventory .uli-provider{padding:0 22px 18px}
+.ul-inventory .uli-provider > .ul-quota{border-radius:${quotaSurface.borderRadius}px;background:${quotaSurface.background};border:${quotaSurface.border};padding:14px 16px}
+.ul-inventory .uli-provider .uq-title{font-size:15px;font-weight:650}
+/* Dark labels are nearly white. Use the host mask, not the text color, to dim settings. */
+[data-ds-dark-theme] .ul-inventory .uli-vendor + .uli-dialog{
+	background:var(--dsw-alias-bg-layer-2);
+	--uli-mask:var(--dsw-alias-bg-mask-1, var(--dsw-alias-bg-base));
+	box-shadow:0 18px 60px color-mix(in srgb,var(--uli-mask) 68%,transparent),var(--dsw-shadow-lv3,0 0 transparent);
+}
+[data-ds-dark-theme] .ul-inventory .uli-vendor + .uli-dialog::backdrop{background:color-mix(in srgb,var(--uli-mask) 76%,transparent);backdrop-filter:blur(1.5px)}
+[data-ds-dark-theme] .ul-inventory .uli-balance span{color:var(--ul-muted)}
+[data-ds-dark-theme] .ul-inventory .uli-balance b{font-weight:550}
+[data-ds-dark-theme] .ul-inventory .uli-window .uli-track{height:6px}
+[data-ds-dark-theme] .ul-inventory .uli-window[data-cached=false] .uli-track i{background:var(--ul-accent);opacity:.75}
+[data-ds-dark-theme] .ul-inventory .uli-provider > .ul-quota{background:none;border:0;border-top:1px solid var(--ul-line);border-radius:0;padding:14px 0 0}
+[data-ds-dark-theme] .ul-inventory .uli-provider .uq-title{font-size:13px;font-weight:500}
+[data-ds-dark-theme] .ul-inventory .uli-provider .uq-refresh{border:1px solid var(--dsw-alias-border-l2)}
+[data-ds-dark-theme] .ul-inventory .uli-provider .uq-refresh:not(:hover){background:transparent}
 .ul-inventory .uli-provider .uq-pair,.ul-inventory .uli-dialog:has(.uli-manage[open]) .uli-switch-report{display:none}
 .ul-inventory .ul-preview{display:block!important}
 .ul-inventory .ul-preview .ul-quota{display:flex;align-items:center;justify-content:space-between;min-height:40px;padding:0!important;border:none!important}
