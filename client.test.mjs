@@ -11,7 +11,7 @@ class FixedDate extends Date {
   constructor(...args) { super(...(args.length ? args : [now])); }
   static now() { return now; }
 }
-vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaWindow, QuotaProviderCard, humanizeReset, Summary, UsageRanking, UsageTrend, trendCurve, zh, apply });'), {
+vm.runInNewContext(source.replace('exports.apply = apply;', 'Object.assign(exports, { QuotaWindow, QuotaProviderCard, humanizeReset, Summary, UsageRanking, UsageTrend, usageStack, zh, apply });'), {
   window: { __ModuleLoader__: { load: ({ factory }) => { client = factory(() => React); } } },
   Date: FixedDate,
 });
@@ -127,39 +127,62 @@ test('ranking uses only selected-period rows, shares and session counts; models 
   assert.match(render('workspace', null), /没有用量/);
 });
 
-test('trend is safe on a single point and supports keyboard inspection of zero-use intervals', () => {
-  React.useId = () => 'id';
+test('stacks combine cache read/write and never inflate output or count reasoning twice', () => {
+  const stack = client.usageStack({ ...usage, total: 135 }, 1, 8, 135, 1);
+  assert.deepEqual(Array.from(stack, s => s.props.fill), ['var(--uv-cache)', 'var(--uv-input)', 'var(--uv-output)']);
+  assert.match(stack[0].props.d, /^M1,135V50/);
+  assert.match(stack[1].props.d, /^M1,50V30/);
+  assert.match(stack[2].props.d, /^M1,30V2q0,-2/);
+  const tiny = client.usageStack({ cacheRead: 0, cacheWrite: 0, input: 0, output: 1, total: 1 }, 1, 8, 100, .25);
+  assert.equal(tiny.filter(Boolean).length, 1);
+  assert.match(tiny[2].props.d, /^M1,100V100q0,-0.25/);
+});
+
+test('stacked usage supports keyboard and pointer inspection including zero and in-progress intervals', () => {
   React.useRef = () => ({ current: null });
   React.useEffect = () => {};
   let inspect = null;
   React.useState = initial => initial === null ? [inspect, n => { inspect = n; }] : [initial, () => {}];
   const days = Array.from({ length: 48 }, (_, i) => ({ from: now + i * 1800000, to: now + (i+1) * 1800000,
-    total: i ? 135 : 0, input: i ? 20 : 0, cacheRead: i ? 80 : 0 }));
+    ...(i ? { ...usage, total: 135 } : { total: 0, input: 0, cacheRead: 0, cacheWrite: 0, output: 0 }) }));
   const view = { range: '24h', stepMs: 1800000, from: now, to: now + 86400000, days };
   const render = () => client.UsageTrend({ view, t: client.zh });
+  const hover = (clientX, clientY = 70) => render().props.onPointerMove({clientX, clientY, currentTarget:{getBoundingClientRect:()=>({left:0, top:0})}});
+  const stacks = () => render().children[0].children.flat().filter(node => node?.props?.className === 'uv-stack');
+  assert.equal(stacks().length, 48);
+  assert.equal(stacks()[0].children.flat().filter(Boolean).length, 0);
+  assert.equal(stacks()[1].children.flat().filter(Boolean).length, 3);
+  hover(11); assert.equal(inspect, 0);
+  hover(12); assert.equal(inspect, 1);
+  hover(12, 155); assert.equal(inspect, null);
+  hover(530); assert.equal(inspect, null);
   assert.match(text(render()), /每 30 分钟/);
   assert.equal(render().props['aria-valuenow'], 48);
   render().props.onKeyDown({key:'Home', preventDefault() {}});
   assert.equal(render().props['aria-valuenow'], 1);
   assert.match(text(render()), /缓存命中率 —/);
   render().props.onKeyDown({key:'ArrowRight', preventDefault() {}});
-  assert.match(text(render()), /缓存命中率 80.0%/);
+  assert.match(text(render().children[2]), /Tokens 135 未缓存输入 20 输出 30 缓存命中率 80.0%/);
+  assert.doesNotMatch(text(render()), /缓存读|缓存写/);
+  assert.match(render().props['aria-valuetext'], /输出 30/);
   view.days = [days[1]];
-  view.range = 'today';
+  view.range = 'all';
+  assert.equal(stacks().length, 1);
   assert.doesNotMatch(JSON.stringify(render()), /NaN|Infinity/);
-  assert.equal(client.trendCurve([{x:1,y:3}]), 'M1,3');
+  view.range = 'today';
   const start = new Date(now).setHours(0,0,0,0);
   Object.assign(view, { from: start, to: now, dayEnd: start + 86400000,
     days: days.slice(0,24).map(d => ({...d, from:d.from-43200000, to:d.to-43200000})) });
-  const hover = clientX => render().props.onPointerMove({clientX, currentTarget:{getBoundingClientRect:()=>({left:0})}});
   hover(400);
   assert.equal(inspect, null);
   const today = render();
   assert.match(text(today), /每 30 分钟.*00:00.*24:00/);
-  assert.equal(today.children[0].children.find(n=>n?.props?.className==='uv-halo').props.cx, 253.5);
+  assert.equal(stacks().length, 24);
   hover(251);
   assert.equal(inspect, 23);
   assert.match(text(render()), /11:30 – 12:00/);
+  view.to = view.days[23].to = now - 600000;
+  assert.match(text(render()), /11:30 – 11:50 · 进行中/);
 });
 
 test('paired quota meters show exact usage, resets and the 80% warning boundary', () => {

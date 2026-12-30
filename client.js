@@ -63,6 +63,9 @@ window.__ModuleLoader__.load({
 				--ul-line:var(--dsw-alias-border-l1); --ul-soft:color-mix(in srgb,var(--ul-ink) 4%,transparent);
 				--ul-track:color-mix(in srgb,var(--ul-ink) 7%,transparent);
 				--ul-accent:var(--dsw-alias-brand-primary);
+				--uv-cache:color-mix(in srgb,var(--ul-accent) 84%,var(--dsw-alias-bg-layer-1));
+				--uv-input:color-mix(in srgb,var(--dsw-alias-state-success-primary) 80%,var(--ul-accent));
+				--uv-output:var(--dsw-alias-state-warn-primary);
 				container-type:inline-size; min-width:0; width:100%; color:var(--ul-ink); font-size:13px;
 				line-height:1.45; overflow-wrap:anywhere; font-variant-numeric:tabular-nums;
 				display:flex; flex-direction:column; gap:21px; padding-block:3px 10px;
@@ -103,10 +106,9 @@ window.__ModuleLoader__.load({
 			.ul-overview .uv-plot svg { width:100%; height:140px; display:block; overflow:visible; }
 			.ul-overview .uv-plot text { font-size:11px; fill:var(--ul-muted); }
 			.ul-overview .uv-plot .uv-now { fill:var(--ul-accent); font-weight:600; }
-			@media (prefers-reduced-motion:no-preference) {
-				.ul-overview .uv-halo { transform-box:fill-box; transform-origin:center; animation:uv-breathe 4.2s ease-in-out infinite; }
-				@keyframes uv-breathe { 0%,100% { transform:scale(.83); opacity:.10 } 50% { transform:scale(1.32); opacity:.19 } }
-			}
+			.ul-overview .uv-legend { display:flex; justify-content:center; gap:4px 16px; flex-wrap:wrap; margin-top:9px; font-size:12px; color:var(--ul-muted); cursor:default; }
+			.ul-overview .uv-legend span { display:flex; gap:5px; align-items:center; white-space:nowrap; }
+			.ul-overview .uv-legend i { width:9px; height:9px; border-radius:2px; }
 			.ul-overview .uv-tip { position:absolute; z-index:2; top:1px; pointer-events:none; padding:11px 13px; width:min(184px,92%); box-sizing:border-box; font-size:12px;
 				border-radius:12px; background:var(--ul-surface,var(--dsw-alias-bg-overlay)); border:1px solid var(--ul-line); box-shadow:0 6px 25px var(--ul-shadow,var(--ul-track)); color:var(--ul-muted); }
 			.ul-overview .uv-tip time { display:block; font-size:11px; margin-bottom:6px; }
@@ -389,20 +391,20 @@ window.__ModuleLoader__.load({
 					metric(t("缓存命中率", "Cache hit rate"), hitRate(totals), `${t("缓存读", "Cache read")} ${formatInt(cacheRead)} · ${t("缓存写", "Cache write")} ${formatInt(cacheWrite)}`)));
 		}
 
-		// Keep peaks at the sampled values. In particular, a zero-usage interval must never dip below the axis.
-		function trendCurve(points) {
-			const slopes = points.slice(1).map((p, i) => p.y - points[i].y);
-			const tangent = i => {
-				if (!i) return slopes[0];
-				if (i === slopes.length) return slopes[i - 1];
-				const a = slopes[i - 1], b = slopes[i];
-				return a * b > 0 ? 2 * a * b / (a + b) : 0;
-			};
-			return points.reduce((path, p, i) => {
-				if (!i) return `M${p.x},${p.y}`;
-				const prev = points[i - 1], dx = (p.x - prev.x) / 3;
-				return path + `C${prev.x + dx},${prev.y + tangent(i - 1) / 3} ${p.x - dx},${p.y - tangent(i) / 3} ${p.x},${p.y}`;
-			}, "");
+		const stackColors = ["var(--uv-cache)", "var(--uv-input)", "var(--uv-output)"];
+		function usageStack(day, x, width, base, unit) {
+			const parts = [day.cacheRead + day.cacheWrite, day.input, day.output];
+			let sum = 0;
+			return parts.map((value, j) => {
+				if (!value) return null;
+				const bottom = base - sum * unit;
+				sum += value;
+				const y = base - sum * unit;
+				// Round only the outside corners; never inflate small output segments.
+				const r = sum === day.total ? Math.min(2, width / 2, bottom - y) : 0;
+				return e("path", { key: j, fill: stackColors[j],
+					d: `M${x},${bottom}V${y+r}q0,${-r} ${r},${-r}h${width-2*r}q${r},0 ${r},${r}V${bottom}Z` });
+			});
 		}
 		const hhmm = ms => {
 			const d = new Date(ms);
@@ -419,7 +421,6 @@ window.__ModuleLoader__.load({
 			const [width, setWidth] = React.useState(550);
 			const [selected, select] = React.useState(null);
 			const plot = React.useRef(null);
-			const gradient = React.useId();
 			React.useEffect(() => {
 				const node = plot.current;
 				if (!node) return;
@@ -434,16 +435,14 @@ window.__ModuleLoader__.load({
 			const max = Math.max(1, ...days.map(d => d.total));
 			const scale = 10 ** Math.floor(Math.log10(max)) / 2;
 			const ceiling = Math.ceil(max * 1.06 / scale) * scale;
-			const x = i => 1 + (end - 1) * (n === 1 ? .5 : i / (n - 1));
 			const dayLength = today ? (view.dayEnd ?? new Date(from).setHours(24, 0, 0, 0)) - from : 0;
 			const dayX = ms => 1 + (end - 1) * (ms - from) / dayLength;
-			const points = days.map((d, i) => ({
-				x: today ? dayX(i === n - 1 ? to : (d.from + d.to) / 2) : x(i), y: base - 104 * d.total / ceiling,
-			}));
-			const curve = trendCurve(points), last = points[n - 1];
-			const path = today ? `M1,${points[0].y}L${curve.slice(1)}` : curve;
-			const split = today && n > 1 && to - days[n - 1].from < stepMs ? path.lastIndexOf("C") : -1;
-			const index = Math.min(n - 1, selected ?? n - 1), point = points[index], sample = days[index];
+			const pitch = (end - 1) / (today ? dayLength / stepMs : n);
+			const barWidth = Math.min(36, pitch - Math.min(3, pitch * .22));
+			const center = i => 1 + (i + .5) * pitch;
+			const nowX = today ? dayX(to) : end;
+			const index = Math.min(n - 1, selected ?? n - 1), sample = days[index];
+			const tipX = center(index) + (center(index) < width / 2 ? 1 : -1) * (barWidth / 2 + 9);
 			const period = today ? `${hhmm(sample.from)} – ${hhmm(sample.to)}${sample.to - sample.from < stepMs ? t(" · 进行中", " · In progress") : ""}` : periodLabel(sample, daily);
 			const step = stepMs / 60000;
 			const duration = daily ? t("每天", "Daily") : step < 60 ? t(`每 ${step} 分钟`, `Per ${step} min`) : t(`每 ${step / 60} 小时`, `Per ${step / 60} h`);
@@ -454,52 +453,47 @@ window.__ModuleLoader__.load({
 				const text = daily ? monthDay(days[Math.round(frac * (n - 1))].from)
 					: i === marks ? t("现在", "Now") : step >= 240 ? monthDay(ms)
 					: (range === "24h" && !i && !small ? t("昨天 ", "Yesterday ") : "") + hhmm(ms);
-				return e("text", { key: i, x: x(frac * (n - 1)), y: 138, textAnchor: !marks ? "middle" : !i ? "start" : i === marks ? "end" : "middle" }, text);
+				const x = daily ? center(Math.round(frac * (n - 1))) : 1 + frac * (end - 1);
+				return e("text", { key: i, x, y: 138, textAnchor: !marks ? "middle" : !i ? "start" : i === marks ? "end" : "middle" }, text);
 			});
 			if (today) {
 				for (let hour = 0; hour <= 24; hour += small ? 8 : 6) {
 					const pos = dayX(new Date(from).setHours(hour, 0, 0, 0));
-					if (Math.abs(pos - last.x) < (hour === 0 || hour === 24 ? 56 : 44)) continue;
+					if (Math.abs(pos - nowX) < (hour === 0 || hour === 24 ? 56 : 44)) continue;
 					labels.push(e("text", { key: hour, x: pos, y: 138, textAnchor: !hour ? "start" : hour === 24 ? "end" : "middle" }, `${String(hour).padStart(2, "0")}:00`));
 				}
-				labels.push(e("text", { key: "now", className: "uv-now", x: Math.max(17, Math.min(end - 17, last.x)), y: 138, textAnchor: "middle" }, hhmm(to)));
+				labels.push(e("text", { key: "now", className: "uv-now", x: Math.max(17, Math.min(end - 17, nowX)), y: 138, textAnchor: "middle" }, hhmm(to)));
 			}
 			const pointer = event => {
-				const position = event.clientX - event.currentTarget.getBoundingClientRect().left;
-				if (today && position > last.x + 4) return select(null);
-				const fraction = (position - 1) / (end - 1);
-				const bucket = today ? Math.floor(fraction * dayLength / stepMs) : Math.round(fraction * (n - 1));
-				select(Math.max(0, Math.min(n - 1, bucket)));
+				const bounds = event.currentTarget.getBoundingClientRect();
+				const bucket = Math.floor((event.clientX - bounds.left - 1) / pitch);
+				select(bucket < 0 || bucket >= n || event.clientY - bounds.top > 140 ? null : bucket);
 			};
 			const keyDown = event => {
 				if (event.key === "Escape" && selected !== null) { event.stopPropagation(); select(null); return; }
 				const next = { Home: 0, End: n - 1, ArrowLeft: index - 1, ArrowRight: index + 1, ArrowDown: index - 1, ArrowUp: index + 1 }[event.key];
 				if (typeof next === "number") { event.preventDefault(); select(Math.max(0, Math.min(n - 1, next))); }
 			};
-			const dot = (p, r) => e("circle", { cx: p.x, cy: p.y, r, fill: "var(--ul-accent)", stroke: "var(--dsw-alias-bg-layer-1)", strokeWidth: 2 });
+			const legend = [t("缓存", "Cached"), t("未缓存输入", "Uncached"), t("输出", "Output")];
+			const metrics = [["Tokens", compact(sample.total)], [legend[1], compact(sample.input)],
+				[legend[2], compact(sample.output)], [t("缓存命中率", "Cache hit rate"), hitRate(sample)]];
 			const tipRow = (label, value) => e("div", null, label, e("b", null, value));
 			return e("div", { className: "uv-plot", ref: plot, tabIndex: 0, role: "slider", "aria-label": t("分时用量，方向键查看", "Usage by time, use arrow keys"),
 				"aria-valuemin": 1, "aria-valuemax": n, "aria-valuenow": index + 1,
-				"aria-valuetext": `${period} · ${compact(sample.total)} Tokens · ${t("缓存命中率", "Cache hit rate")} ${hitRate(sample)}`,
+				"aria-valuetext": [period, ...metrics.map(row => row.join(" "))].join(" · "),
 				onPointerMove: pointer, onPointerDown: pointer, onPointerLeave: event => { if (event.pointerType !== "touch") select(null); },
 				onPointerCancel: () => select(null), onBlur: () => select(null), onKeyDown: keyDown },
 				e("svg", { viewBox: `0 0 ${width} 140`, "aria-hidden": true },
-					e("defs", null, e("linearGradient", { id: gradient, x1: 0, x2: 0, y1: 0, y2: 1 },
-						e("stop", { offset: "0%", stopColor: "var(--ul-accent)", stopOpacity: .25 }),
-						e("stop", { offset: "100%", stopColor: "var(--ul-accent)", stopOpacity: .015 }))),
 					e("text", { x: 1, y: 12 }, duration),
 					[0, .5, 1].map(f => e("g", { key: f },
 						e("line", { x1: f === 1 ? 70 : 1, x2: end + 4, y1: base - 104 * f, y2: base - 104 * f, stroke: "var(--ul-line)", strokeDasharray: "3 4" }),
 						e("text", { x: width, y: base - 104 * f + 3, textAnchor: "end" }, compact(ceiling * f)))),
-					(today || n > 1) && e("path", { d: `${path}L${last.x},${base}L1,${base}Z`, fill: `url(#${gradient})` }),
-					e("path", { d: split < 0 ? path : path.slice(0, split), fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinejoin: "round", strokeLinecap: "round" }),
-					split >= 0 && e("path", { d: `M${points[n-2].x},${points[n-2].y}${path.slice(split)}`, fill: "none", stroke: "var(--ul-accent)", strokeWidth: 2.4, strokeLinecap: "round", strokeDasharray: "3 4" }),
-					today && e("line", { x1: last.x, x2: last.x, y1: last.y + 4, y2: base + 5, stroke: "var(--ul-accent)", strokeDasharray: "2 3", opacity: .34 }),
-					e("circle", { className: today ? "uv-halo" : undefined, cx: last.x, cy: last.y, r: today ? 8.5 : 7, fill: "var(--ul-accent)", opacity: .13 }), dot(last, 4.4), labels,
-					selected !== null && e("g", null, e("line", { x1: point.x, x2: point.x, y1: 10, y2: base, stroke: "var(--ul-accent)", strokeDasharray: "3 3", opacity: .55 }), dot(point, 5))),
-				selected !== null && e("div", { className: "uv-tip", role: "tooltip", style: { left: Math.max(0, Math.min(width - 184, point.x + (point.x < width / 2 ? 13 : -197))) } },
-					e("time", null, period), tipRow("Tokens", compact(sample.total)),
-					tipRow(t("未缓存输入", "Uncached"), compact(sample.input)), tipRow(t("缓存命中率", "Cache hit rate"), hitRate(sample))));
+					selected !== null && e("rect", { x: center(index) - barWidth / 2 - 1, y: 9, width: barWidth + 2, height: base - 8, rx: 2, fill: "var(--ul-accent)", opacity: .14 }),
+					days.map((day, i) => e("g", { key: i, className: "uv-stack" }, usageStack(day, center(i) - barWidth / 2, barWidth, base, 104 / ceiling))),
+					today && e("line", { x1: nowX, x2: nowX, y1: base + 1, y2: base + 7, stroke: "var(--ul-accent)" }), labels),
+				e("div", { className: "uv-legend" }, legend.map((label, i) => e("span", { key: i }, e("i", { style: { background: stackColors[i] } }), label))),
+				selected !== null && e("div", { className: "uv-tip", role: "tooltip", style: { left: Math.max(0, Math.min(width - 184, tipX - (center(index) < width / 2 ? 0 : 184))) } },
+					e("time", null, period), ...metrics.map(row => tipRow(...row))));
 		}
 
 		function UsageRanking({ view, t, by, setBy }) {
